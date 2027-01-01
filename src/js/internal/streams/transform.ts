@@ -130,12 +130,27 @@ Transform.prototype._transform = function (_chunk, _encoding, _callback) {
   throw $ERR_METHOD_NOT_IMPLEMENTED("_transform()");
 };
 
+/** The rest of the callback of `_transform()`, for a stream that is destroyed. Nothing can read its value any more. */
+const callBackDestroyed = USES_THREADS
+  ? function (this: any, callback, err, length) {
+      const { _readableState: rState, _writableState: wState } = this;
+      if (err || rState.ended || wState.ended || length === rState.length || rState.length < rState.highWaterMark)
+        require("internal/threads").finishLateWrite.$call(this, err, callback);
+      else this[kCallback] = callback;
+    }
+  : undefined;
+
 Transform.prototype._write = function (chunk, encoding, callback) {
   const rState = this._readableState;
   const wState = this._writableState;
   const length = rState.length;
 
   this._transform(chunk, encoding, (err, val) => {
+    if (
+      USES_THREADS &&
+      require("internal/threads").checkOwnerOrLeaveCallToIt(this, callBackDestroyed, callback, err, length)
+    )
+      return;
     if (err) {
       callback(err);
       return;

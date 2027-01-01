@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e3268540b773fe2f2ab4634cf969a4d200892400c818a2e17a03cfef573c59e2.
+// Written against that file with the SHA-256 fd93ea13140392398cbb03dbc22921f7f59765312d25a02c7f4ee4c419774f98.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 let OSRelease: string[] | undefined;
 
@@ -74,6 +74,7 @@ function warnOnDeactivatedColors(env: Record<string, string | undefined>) {
   }
 
   if (name !== "") {
+    if (USES_THREADS && require("internal/threads").hasWarned("FORCE_COLOR")) return;
     process.emitWarning(`The '${name}' env is ignored due to the 'FORCE_COLOR' env being set.`, "Warning");
     warned = true;
   }

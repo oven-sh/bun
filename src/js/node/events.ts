@@ -195,6 +195,15 @@ function applyHandlers(handlers, emitter, args) {
 }
 
 function addCatch(emitter, promise, type, args) {
+  if (USES_THREADS && require("internal/threads").isEventOfOwnStream(emitter, args[0])) {
+    promise.then(
+      undefined,
+      require("internal/threads").onThisThread(err =>
+        process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args),
+      ),
+    );
+    return;
+  }
   promise.then(undefined, function (err) {
     // The callback is called with nextTick to avoid a follow-up rejection from this promise.
     process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args);
@@ -204,6 +213,8 @@ function addCatch(emitter, promise, type, args) {
 function emitUnhandledRejectionOrErr(emitter, err, type, args) {
   if (typeof emitter[kRejection] === "function") {
     emitter[kRejection](err, type, ...args);
+  } else if (USES_THREADS) {
+    require("internal/shared_events").emitRejection(emitter, err);
   } else {
     // If the error handler throws, it is not catchable and it will end up in 'uncaughtException'.
     // We restore the previous value of kCapture in case the uncaughtException is present
@@ -340,8 +351,29 @@ const emitWithRejectionCapture = function emit(type, ...args) {
 
 EventEmitterPrototype.emit = emitWithoutRejectionCapture;
 
+const keepsKeys = USES_THREADS
+  ? function keepsKeys(emitter) {
+      return emitter[kShapeMode];
+    }
+  : (undefined as never);
+
+const addListenerAmongThreads = USES_THREADS
+  ? function addListenerAmongThreads(target, type, fn, prepend): void {
+      const { add } = require("internal/shared_events");
+      let handlers = add(target, type, fn, prepend, false);
+      if (handlers === false) {
+        target.emit("newListener", type, fn.listener ?? fn);
+        handlers = add(target, type, fn, prepend, true);
+      }
+      if (!handlers) return;
+      const m = _getMaxListeners(target);
+      if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
+    }
+  : (undefined as never);
+
 function _addListener(target, type, fn, prepend) {
   checkListener(fn);
+  if (USES_THREADS) return addListenerAmongThreads(target, type, fn, prepend);
   var events = target._events;
   if (!events) {
     events = target._events = Object.create(null);
@@ -421,6 +453,14 @@ function _onceWrap(target, type, listener) {
   // Named `onceWrapper` so inspect/rawListeners() output tracks node's.
   const wrapped = function onceWrapper() {
     if (!fired) {
+      if (USES_THREADS) {
+        const { lock, unlock } = require("internal/threads");
+        lock(wrapped);
+        const hasFiredMeanwhile = fired;
+        fired = true;
+        unlock(wrapped);
+        if (hasFiredMeanwhile) return;
+      }
       fired = true;
       // Drop closure refs so anything that retains the fired wrapper (a cached
       // rawListeners() result, the COW array emit() is iterating) does not
@@ -453,6 +493,12 @@ EventEmitterPrototype.prependOnceListener = function prependOnceListener(type, f
 
 EventEmitterPrototype.removeListener = function removeListener(type, listener) {
   checkListener(listener);
+
+  if (USES_THREADS) {
+    const removed = require("internal/shared_events").remove(this, type, listener as $Node.Listener, keepsKeys);
+    if (removed !== undefined) this.emit("removeListener", type, removed);
+    return this;
+  }
 
   const events = this._events;
   if (events === undefined) return this;
@@ -505,11 +551,17 @@ EventEmitterPrototype.removeListener = function removeListener(type, listener) {
 EventEmitterPrototype.off = EventEmitterPrototype.removeListener;
 
 EventEmitterPrototype.removeAllListeners = function removeAllListeners(type) {
-  const events = this._events;
+  const events = USES_THREADS
+    ? (require("internal/shared_events").removeAllUnheard(this, arguments.length === 0, type) as typeof this._events)
+    : this._events;
   if (events === undefined) return this;
+  if (USES_THREADS && events === null) {
+    this[kShapeMode] = false;
+    return this;
+  }
 
   // Not listening for removeListener, no need to emit
-  if (events.removeListener === undefined) {
+  if (!USES_THREADS && events.removeListener === undefined) {
     if (arguments.length === 0) {
       this._events = Object.create(null);
       this._eventsCount = 0;
@@ -528,8 +580,12 @@ EventEmitterPrototype.removeAllListeners = function removeAllListeners(type) {
       this.removeAllListeners(key);
     }
     this.removeAllListeners("removeListener");
-    this._events = Object.create(null);
-    this._eventsCount = 0;
+    if (USES_THREADS) {
+      require("internal/shared_events").clear(this);
+    } else {
+      this._events = Object.create(null);
+      this._eventsCount = 0;
+    }
     this[kShapeMode] = false;
     return this;
   }
@@ -605,18 +661,21 @@ async function once(emitter, type, options = kEmptyObject) {
     throw $makeAbortError(undefined, { cause: signal?.reason });
   }
   const promise = $newPromise();
+  const wait = USES_THREADS ? new (require("internal/shared_events").Wait)() : undefined!;
   const errorListener = err => {
+    if (USES_THREADS) wait.end();
     emitter.removeListener(type, resolver);
-    if (signal != null) {
+    if (!USES_THREADS && signal != null) {
       eventTargetAgnosticRemoveListener(signal, "abort", abortListener);
     }
     $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, err);
   };
   const resolver = (...args) => {
+    if (USES_THREADS) wait.end();
     if (typeof emitter.removeListener === "function") {
       emitter.removeListener("error", errorListener);
     }
-    if (signal != null) {
+    if (!USES_THREADS && signal != null) {
       eventTargetAgnosticRemoveListener(signal, "abort", abortListener);
     }
     $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, args);
@@ -627,6 +686,10 @@ async function once(emitter, type, options = kEmptyObject) {
     // EventTarget does not have `error` event semantics like Node
     // EventEmitters, we listen to `error` events only on EventEmitters.
     emitter.once("error", errorListener);
+    // Another thread can have emitted the event before that.
+    if (USES_THREADS && wait.isOver && typeof emitter.removeListener === "function") {
+      emitter.removeListener("error", errorListener);
+    }
   }
   function abortListener() {
     eventTargetAgnosticRemoveListener(emitter, type, resolver);
@@ -635,6 +698,9 @@ async function once(emitter, type, options = kEmptyObject) {
   }
   if (signal != null) {
     eventTargetAgnosticAddListener(signal, "abort", abortListener, opts);
+    if (USES_THREADS) {
+      wait.didListenToSignal(() => eventTargetAgnosticRemoveListener(signal, "abort", abortListener));
+    }
   }
 
   return promise;
@@ -666,10 +732,13 @@ function on(emitter, event, options = kEmptyObject) {
   let error = null;
   let finished = false;
   let size = 0;
+  const sharedQueue = USES_THREADS ? new (require("internal/shared_events").EventQueue)(emitter) : undefined!;
 
   const iterator = Object.setPrototypeOf(
     {
       next() {
+        if (USES_THREADS) return sharedQueue.next(emitter, lowWatermark);
+
         // First, we consume all unread events
         if (size) {
           const value = unconsumedEvents.shift();
@@ -701,10 +770,12 @@ function on(emitter, event, options = kEmptyObject) {
       },
 
       return() {
+        if (USES_THREADS) sharedQueue.checkThread();
         return closeHandler();
       },
 
       throw(err) {
+        if (USES_THREADS) sharedQueue.checkThread();
         if (!err || !(err instanceof Error)) {
           throw $ERR_INVALID_ARG_TYPE("EventEmitter.AsyncIterator", "Error", err);
         }
@@ -715,7 +786,7 @@ function on(emitter, event, options = kEmptyObject) {
       },
       [kWatermarkData]: {
         get size() {
-          return size;
+          return USES_THREADS ? sharedQueue.size : size;
         },
         get low() {
           return lowWatermark;
@@ -724,7 +795,7 @@ function on(emitter, event, options = kEmptyObject) {
           return highWatermark;
         },
         get isPaused() {
-          return paused;
+          return USES_THREADS ? sharedQueue.paused : paused;
         },
       },
     },
@@ -733,6 +804,7 @@ function on(emitter, event, options = kEmptyObject) {
 
   // Adding event handlers
   const { addEventListener, removeAll } = listenersController();
+  if (USES_THREADS && types.isEventTarget(emitter)) sharedQueue.didListenToEventTarget(removeAll);
   addEventListener(
     emitter,
     event,
@@ -748,11 +820,23 @@ function on(emitter, event, options = kEmptyObject) {
   const closeEvents = options?.close;
   if (closeEvents?.length) {
     for (let i = 0; i < closeEvents.length; i++) {
-      addEventListener(emitter, closeEvents[i], closeHandler);
+      addEventListener(
+        emitter,
+        closeEvents[i],
+        USES_THREADS && signal ? () => (sharedQueue.isAbortDue(signal) ? removeAll() : closeHandler()) : closeHandler,
+      );
     }
   }
 
-  const abortListenerDisposable = signal ? addAbortListener(signal, abortListener) : null;
+  const abortListenerDisposable = !USES_THREADS && signal ? addAbortListener(signal, abortListener) : null;
+  if (USES_THREADS) {
+    if (signal) {
+      const disposable = addAbortListener(signal, abortListener);
+      sharedQueue.didListenToSignal(() => disposable[Symbol.dispose]());
+    }
+    // Another thread can have closed it before all of these were there.
+    if (sharedQueue.hasEnded()) removeAll();
+  }
 
   return iterator;
 
@@ -761,7 +845,8 @@ function on(emitter, event, options = kEmptyObject) {
   }
 
   function eventHandler(value) {
-    if (unconsumedPromises.isEmpty()) {
+    if (USES_THREADS) sharedQueue.push(value, emitter, highWatermark);
+    else if (unconsumedPromises.isEmpty()) {
       size++;
       if (!paused && size > highWatermark) {
         paused = true;
@@ -772,13 +857,21 @@ function on(emitter, event, options = kEmptyObject) {
   }
 
   function errorHandler(err) {
-    if (unconsumedPromises.isEmpty()) error = err;
+    if (USES_THREADS) sharedQueue.fail(err);
+    else if (unconsumedPromises.isEmpty()) error = err;
     else unconsumedPromises.shift().reject(err);
 
     closeHandler();
   }
 
   function closeHandler() {
+    if (USES_THREADS) {
+      const doneResult = createIterResult(undefined, true);
+      sharedQueue.end();
+      sharedQueue.removeListeners(removeAll);
+      sharedQueue.close(doneResult);
+      return Promise.$resolve(doneResult);
+    }
     abortListenerDisposable?.[Symbol.dispose]();
     removeAll();
     finished = true;
@@ -803,7 +896,10 @@ function listenersController() {
     },
     removeAll() {
       while (listeners.length > 0) {
-        const [emitter, event, handler, flags] = listeners.pop()!;
+        const last = listeners.pop()!;
+        // Two threads can do this at the same time.
+        if (USES_THREADS && last === undefined) return;
+        const [emitter, event, handler, flags] = last;
         eventTargetAgnosticRemoveListener(emitter, event, handler, flags);
       }
     },
@@ -903,7 +999,7 @@ Object.defineProperty(getMaxListeners, "name", { value: "getMaxListeners" });
 
 let EventEmitterReferencingAsyncResource;
 function lazyLoadAsyncResource() {
-  if (!AsyncResource) {
+  if (!AsyncResource || (USES_THREADS && !EventEmitterReferencingAsyncResource)) {
     AsyncResource = require("node:async_hooks").AsyncResource;
     EventEmitterReferencingAsyncResource = class EventEmitterReferencingAsyncResource extends AsyncResource {
       #eventEmitter;
@@ -968,7 +1064,10 @@ class EventEmitterAsyncResource extends EventEmitter {
     // from this[kCapture]. The default branch reads super.emit at call time
     // (Node routes through super.emit) so a userland monkeypatch of
     // EventEmitter.prototype.emit is observed like it is for plain emitters.
-    const emit = this[kCapture] ? emitWithRejectionCapture : super.emit;
+    const emit =
+      this[kCapture] && !(USES_THREADS && require("internal/shared_events").isEmittingRejection(this))
+        ? emitWithRejectionCapture
+        : super.emit;
     ArrayPrototypeUnshift.$call(args, emit, this, event);
     return asyncResource.runInAsyncScope.$apply(asyncResource, args);
   }

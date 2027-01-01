@@ -40,7 +40,7 @@ export function collectSyntaxUses(bunRoot: string, engineFiles: readonly ModelEn
   const bunNames = fs.readFileSync(path.join(bunRoot, "src/js/builtins/BunBuiltinNames.h"), "utf8");
   return {
     names,
-    prefixedGlobals: [...globalsToPrefix, ...errorKinds],
+    prefixedGlobals: [...globalsToPrefix, ...errorKinds, "USES_THREADS"],
     privateNames: [
       ...jscNames.private,
       ...Array.from(bunNames.matchAll(/^\s*macro\((\w+)\)/gm), match => match[1]),

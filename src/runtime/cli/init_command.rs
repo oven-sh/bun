@@ -61,6 +61,7 @@ impl InitCommand {
         }
     }
 
+    #[optimize(size)]
     fn process_radio_button<C: RadioChoice>(label: &[u8]) -> Result<C, Error> {
         let colors = Output::enable_ansi_colors_stdout();
         let choices: Vec<&str> = (0..C::COUNT).map(|i| C::from_index(i).fmt()).collect();
@@ -286,6 +287,7 @@ impl InitCommand {
         new
     }
 
+    #[optimize(size)]
     pub(crate) fn exec(init_args: &[&ZStr]) -> Result<(), Error> {
         // --minimal is a special preset to create only empty package.json + tsconfig.json
         let mut minimal = false;

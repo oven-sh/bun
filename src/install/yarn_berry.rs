@@ -569,6 +569,7 @@ fn package_json<'a>(
         .map_err(|_| Error::InvalidPackageJSON)
 }
 
+#[optimize(size)]
 pub(crate) fn migrate_yarn_berry_lockfile(
     manager: &mut PackageManager,
     log: &bun_ast::Log,

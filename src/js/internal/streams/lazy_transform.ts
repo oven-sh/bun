@@ -10,11 +10,14 @@ const ObjectDefineProperties = Object.defineProperties;
 
 function LazyTransform(options) {
   this._options = options;
+  if (USES_THREADS) this.$owningThread = require("internal/threads").becomeOwnerThatMayMove();
 }
 $toClass(LazyTransform, "LazyTransform", Transform);
 
 function makeGetter(name) {
   return function () {
+    // Only the owner builds the state. Other threads see that of an unused stream.
+    if (USES_THREADS && require("internal/threads").refusesThisThread(this)) return new Transform()[name];
     Transform.$call(this, this._options);
     this._writableState.decodeStrings = false;
     return this[name];

@@ -225,7 +225,15 @@ impl Search<'_, '_> {
             .and_then(|source| source.builtins.builtin_of_expression(callee));
         match builtin {
             Some(
-                BuiltinId::ObjectAssign
+                BuiltinId::AtomicsAdd
+                | BuiltinId::AtomicsAnd
+                | BuiltinId::AtomicsCompareExchange
+                | BuiltinId::AtomicsExchange
+                | BuiltinId::AtomicsOr
+                | BuiltinId::AtomicsStore
+                | BuiltinId::AtomicsSub
+                | BuiltinId::AtomicsXor
+                | BuiltinId::ObjectAssign
                 | BuiltinId::ObjectDefineProperties
                 | BuiltinId::ObjectDefineProperty
                 | BuiltinId::Proxy

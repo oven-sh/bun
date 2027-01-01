@@ -216,7 +216,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let module = lowering.file.module_id();
             let object = (lowering.builder).instance_import_meta(instance, layout, module);
             (lowering.builder).put_environment_field(instance, layout, field, object);
-            object
+            if !lowering.file.inputs.options.uses_threads {
+                return object;
+            }
+            let kept = (lowering.builder).get_environment_field(instance, layout, field);
+            lowering.emit_first_object(kept, TypeTable::ABSENT, object)
         })
     }
 

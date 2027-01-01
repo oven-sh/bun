@@ -5,6 +5,7 @@
 #include "ModuleLoader.h"
 #include "BunCompiledModules.h"
 #include "JSCommonJSModule.h"
+#include <JavaScriptCore/ModuleThreads.h>
 
 namespace Bun {
 using namespace JSC;
@@ -177,8 +178,11 @@ void onAssign(Zig::GlobalObject* globalObject, JSC::PropertyName propertyName, J
     NodeModuleModule__onRequireExtensionModify(globalObject, &ext, loader, value);
 }
 
+// These lock the object first, as some callers have. ModuleLocker alone can be lent between the two changes.
 bool JSCommonJSExtensions::defineOwnProperty(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, const JSC::PropertyDescriptor& descriptor, bool shouldThrow)
 {
+    JSC::CellLocker threadLocker { object };
+    JSC::ModuleLocker moduleLocker;
     if (!isAllowedToMutateExtensions(globalObject)) return true;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSValue value = descriptor.value();
@@ -194,16 +198,23 @@ bool JSCommonJSExtensions::defineOwnProperty(JSC::JSObject* object, JSC::JSGloba
 
 bool JSCommonJSExtensions::put(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, JSC::JSValue value, JSC::PutPropertySlot& slot)
 {
-    if (!isAllowedToMutateExtensions(globalObject)) return true;
+    JSC::CellLocker threadLocker { cell };
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    onAssign(defaultGlobalObject(globalObject), propertyName, value);
-    RETURN_IF_EXCEPTION(scope, false);
+    {
+        // Not held in Base::put(), which locks the receiver.
+        JSC::ModuleLocker moduleLocker;
+        if (!isAllowedToMutateExtensions(globalObject)) return true;
+        onAssign(defaultGlobalObject(globalObject), propertyName, value);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
     scope.release();
     return Base::put(cell, globalObject, propertyName, value, slot);
 }
 
 bool JSCommonJSExtensions::deleteProperty(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, JSC::DeletePropertySlot& slot)
 {
+    JSC::CellLocker threadLocker { cell };
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!isAllowedToMutateExtensions(globalObject)) return true;
@@ -224,6 +235,7 @@ bool JSCommonJSExtensions::deleteProperty(JSC::JSCell* cell, JSC::JSGlobalObject
 // - Returns `undefined`
 JSC::EncodedJSValue builtinLoader(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, BunLoaderType loaderType)
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     Zig::GlobalObject* global = defaultGlobalObject(globalObject);
     JSC::JSObject* modValue = callFrame->argument(0).getObject();

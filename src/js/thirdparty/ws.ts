@@ -4,6 +4,7 @@
 // ported from ws 8.22.0 (MIT). Framing (upstream's Sender and Receiver) is native.
 
 const EventEmitter = require("node:events");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 
 const createWebSocket = $bindgen("WebSocket.bind.ts", "createWebSocket") as NativeClientBinding["createWebSocket"];
 const createWebSocketOverStream = $bindgen(
@@ -1100,6 +1101,7 @@ class WebSocket extends EventEmitter {
   constructor(address: string | URL, protocols?: string | string[] | ClientOptions, options?: ClientOptions);
   constructor(address: string | URL | null, protocols?: string | string[] | ClientOptions, options?: ClientOptions) {
     super();
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
     this._binaryType = BINARY_TYPES[0];
     this._bufferedAmount = 0;
@@ -1185,6 +1187,7 @@ class WebSocket extends EventEmitter {
   // Sends `options[kHandshake]` and attaches `socket`. Returns false without sending anything if `socket` is a
   // node:http connection that can no longer be upgraded.
   setSocket(socket: ServerSocket, head: Buffer, options: SetSocketOptions): boolean {
+    if (USES_THREADS) checkCaller(this, "A WebSocket");
     const maxPayload = Math.max(options.maxPayload | 0, 0);
 
     // The native WebSocket only sees what arrives after it adopts the connection. The stream transport takes frames that are in `head` or in the socket's buffer.
@@ -1251,6 +1254,7 @@ class WebSocket extends EventEmitter {
   }
 
   emitClose(): void {
+    if (USES_THREADS) checkCaller(this, "A WebSocket");
     this._readyState = CLOSED;
     // In npm ws the callbacks and 'close' come from separate events of the socket, so a callback that throws doesn't
     // skip 'close'.
@@ -1263,6 +1267,7 @@ class WebSocket extends EventEmitter {
   }
 
   close(code?: number, data?: string | Uint8Array): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CLOSED) return;
     if (this.readyState === CONNECTING) {
       const msg = "WebSocket was closed before the connection was established";
@@ -1307,6 +1312,7 @@ class WebSocket extends EventEmitter {
   }
 
   pause(): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CONNECTING || this.readyState === CLOSED) {
       return;
     }
@@ -1317,14 +1323,17 @@ class WebSocket extends EventEmitter {
   }
 
   ping(data?: any, mask?: boolean | SendCallback, cb?: SendCallback): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     sendControl(this, 0x09, data, mask, cb);
   }
 
   pong(data?: any, mask?: boolean | SendCallback, cb?: SendCallback): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     sendControl(this, 0x0a, data, mask, cb);
   }
 
   resume(): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CONNECTING || this.readyState === CLOSED) {
       return;
     }
@@ -1335,6 +1344,17 @@ class WebSocket extends EventEmitter {
   }
 
   send(data: any, options?: SendOptions | SendCallback, cb?: SendCallback): void {
+    if (USES_THREADS) {
+      try {
+        require("internal/threads").checkOwner(this, "A WebSocket");
+      } catch (error) {
+        // engine.io waits for `cb` before it sends anything else, so a reply that reports this error never leaves.
+        require("internal/process/shared_stdio").warnOnce(
+          'A WebSocket of the "ws" package refused a message because it belongs to another thread. With Socket.IO, call emit() on the thread of the connection',
+        );
+        throw error;
+      }
+    }
     if (this.readyState === CONNECTING) {
       throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
     }
@@ -1411,6 +1431,7 @@ class WebSocket extends EventEmitter {
   }
 
   terminate(): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CLOSED) return;
     if (this.readyState === CONNECTING) {
       const msg = "WebSocket was closed before the connection was established";
@@ -3185,6 +3206,7 @@ class WebSocketServer extends EventEmitter {
     }
 
     if (port != null) {
+      if (USES_THREADS) require("internal/threads").takeOwnership(this);
       const http = lazyHttp();
       server = http.createServer((req, res) => {
         const body = http.STATUS_CODES[426]!;
@@ -3231,6 +3253,7 @@ class WebSocketServer extends EventEmitter {
   }
 
   close(cb?: (err?: Error) => void): void {
+    if (USES_THREADS && this.options.port != null) checkCaller(this, "A WebSocketServer with a port");
     if (this._state === SERVER_CLOSED) {
       if (cb) {
         this.once("close", () => {
@@ -3291,6 +3314,7 @@ class WebSocketServer extends EventEmitter {
   }
 
   handleUpgrade(req: ServerRequest, socket: ServerSocket, head: Buffer, cb: UpgradeCallback): void {
+    if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
     socket.on("error", serverSocketOnError);
 
     const key = req.headers["sec-websocket-key"];
@@ -3399,6 +3423,7 @@ class WebSocketServer extends EventEmitter {
     head: Buffer,
     cb: UpgradeCallback,
   ): ServerSocket | void {
+    if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
     // While the body of the request is incomplete, node:http gives 'upgrade' a wrapper that hides what arrives. The WebSocket takes the connection itself.
     const requestSocket = req.socket;
     if (wrapsNativeConnection(requestSocket, socket)) socket = requestSocket;
@@ -3599,6 +3624,7 @@ function duplexOnError(this: WebSocketDuplex, err: Error): void {
 }
 
 function createWebSocketStream(ws: WebSocket, options?: $Node.DuplexOptions): Duplex {
+  if (USES_THREADS) checkCaller(ws, "A WebSocket");
   const { Duplex } = require("node:stream");
   let terminateOnDestroy = true;
 

@@ -950,7 +950,10 @@ pub(crate) fn pbkdf2_sync<'a>(
         return Err(global_this.throw_out_of_memory());
     };
 
-    if !data.run(password, salt, output.slice_mut()) {
+    let derived = bun_jsc::js_threads::blocking_on([password, salt], |[password, salt]| {
+        data.run(password, salt, output.slice_mut())
+    });
+    if !derived {
         boringssl::c::ERR_clear_error();
         let err = global_this.create_error_instance(format_args!("PBKDF2 derivation failed"));
         return Err(global_this.throw_value(err));
@@ -1042,7 +1045,10 @@ pub(crate) fn scrypt_sync<'a>(
     let ctx = Scrypt::new(global, keylen, options)?;
     let password = &Password::new(heap, password)?;
     let (buf, bytes) = ArrayBuffer::alloc::<{ JSType::ArrayBuffer }>(global, ctx.keylen)?;
-    if ctx.run_task_impl(password, salt, bytes).is_some() {
+    let error = bun_jsc::js_threads::blocking_on([password, salt], |[password, salt]| {
+        ctx.run_task_impl(password, salt, bytes)
+    });
+    if error.is_some() {
         return Err(global
             .err(
                 ErrorCode::CRYPTO_OPERATION_FAILED,
@@ -1227,20 +1233,25 @@ pub(crate) fn argon2_sync<'a>(
 ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
     let message: &[u8] = &Password::new(heap, message)?;
     let secret: &[u8] = &Password::new(heap, secret)?;
-    let mut ctx = Argon2::new(
-        message,
-        nonce,
-        parallelism,
-        tag_length,
-        memory,
-        passes,
-        secret,
-        associated_data,
-        variant,
-    );
-    ctx.run();
-    if ctx.failed {
+    let inputs = [message, nonce, secret, associated_data];
+    let (output, failed) =
+        bun_jsc::js_threads::blocking_on(inputs, |[message, nonce, secret, associated_data]| {
+            let mut ctx = Argon2::new(
+                message,
+                nonce,
+                parallelism,
+                tag_length,
+                memory,
+                passes,
+                secret,
+                associated_data,
+                variant,
+            );
+            ctx.run();
+            (ctx.output, ctx.failed)
+        });
+    if failed {
         return Err(heap.error(format_args!("Argon2 derivation failed")));
     }
-    heap.create_buffer_from_box(ctx.output.into_boxed_slice())
+    heap.create_buffer_from_box(output.into_boxed_slice())
 }

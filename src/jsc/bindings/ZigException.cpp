@@ -661,7 +661,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         populateStackTrace(vm, *stackTrace, except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
 
-    } else if (err->stackTrace() != nullptr && err->stackTrace()->size() > 0) {
+    } else if (JSC::CellLocker locker { err }; err->stackTrace() != nullptr && err->stackTrace()->size() > 0) {
         except.stack.frames_source = ZigStackTraceSource::Error;
         populateStackTrace(vm, *err->stackTrace(), except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
@@ -1043,6 +1043,7 @@ static void toZigException(JSC::JSValue value, JSC::JSGlobalObject* global, ZigE
             {
                 // The frames of an error go away when one of its properties is read, or in a collection.
                 JSC::DeferGC deferGC(vm);
+                JSC::CellLocker locker { error };
                 const auto* frames = framesOfException(vm, global, jscException, error);
                 isThrownElsewhere = frames != &thrown && !(frames && isSameStackFurtherUp(vm, thrown.span(), frames->span()));
                 if (frames && !frames->isEmpty()) {
@@ -1100,6 +1101,7 @@ extern "C" void ZigException__collectSourceLines(JSC::EncodedJSValue jsException
         auto* error = dynamicDowncast<JSC::ErrorInstance>(unwrapped);
         {
             JSC::DeferGC deferGC(global->vm());
+            JSC::CellLocker locker { error };
             const Vector<JSC::StackFrame>* frames = nullptr;
             switch (exception->stack.frames_source) {
             case ZigStackTraceSource::None:
@@ -1121,6 +1123,7 @@ extern "C" void ZigException__collectSourceLines(JSC::EncodedJSValue jsException
     }
 
     if (JSC::ErrorInstance* error = dynamicDowncast<JSC::ErrorInstance>(value)) {
+        JSC::CellLocker locker { error };
         if (exception->stack.frames_source == ZigStackTraceSource::Error && error->stackTrace() != nullptr && error->stackTrace()->size() > 0) {
             populateStackTrace(global->vm(), *error->stackTrace(), exception->stack, PopulateStackTraceFlags::OnlySourceLines);
         }

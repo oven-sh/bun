@@ -113,11 +113,13 @@ class BodyReadable extends ReadableFromWeb {
 
   // https://github.com/nodejs/undici/blob/v6.21.3/lib/api/readable.js#L158-L199
   async dump(opts?: { limit?: number; signal?: AbortSignal | null }) {
+    if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
     const signal = opts?.signal;
     if (signal != null && (typeof signal !== "object" || !("aborted" in signal))) {
       throw new InvalidArgumentError("signal must be an AbortSignal");
     }
     const limit = Number.isFinite(opts?.limit) ? opts!.limit! : 128 * 1024;
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     signal?.throwIfAborted();
     this.#bodyUsed = true;
     if (this._readableState.closeEmitted) return null;
@@ -587,6 +589,7 @@ function serializeAMimeType() {
 }
 
 let globalDispatcher: Dispatcher | undefined;
+if (USES_THREADS) globalDispatcher = new Dispatcher();
 
 // Add missing dispatcher functions
 function setGlobalDispatcher(dispatcher: Dispatcher) {

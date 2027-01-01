@@ -245,6 +245,7 @@ extern "C" fn Bun__willSendSignalToSelf(number: i32) {
 
 impl PosixSignalTask {
     pub fn run_from_js_thread(number: u8, global_object: &JSGlobalObject) {
+        bun_core::js_threads::SIGNALS.did_receive();
         let fired = Bun__onSignalForJS(i32::from(number), global_object);
         #[cfg(unix)]
         if END_SIGNALS.contains(&i32::from(number)) {

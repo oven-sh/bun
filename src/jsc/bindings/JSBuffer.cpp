@@ -14,6 +14,7 @@
 #include "JavaScriptCore/JSCJSValue.h"
 
 #include "JSBuffer.h"
+#include "OwnBytes.h"
 
 #include "JavaScriptCore/ArgList.h"
 #include "JavaScriptCore/ExceptionScope.h"
@@ -21,6 +22,7 @@
 #include "ExtendedDOMClientIsoSubspaces.h"
 #include "ExtendedDOMIsoSubspaces.h"
 #include "IDLTypes.h"
+#include "SharedNative.h"
 // #include "JSBlob.h"
 #include "JSDOMBinding.h"
 #include "JSDOMConvertBase.h"
@@ -413,13 +415,24 @@ bool Bun::rejectBytesNoCopyAboveArrayBufferLimit(JSC::JSGlobalObject* globalObje
     return true;
 }
 
-JSC::ArrayBufferDestructorFunction Bun::destructorForBytesNoCopy(JSTypedArrayBytesDeallocator deallocator, void* deallocatorContext)
+static ALWAYS_INLINE Ref<SharedTask<void(void*)>> taskForDeallocator(JSTypedArrayBytesDeallocator deallocator, void* deallocatorContext)
 {
-    if (!deallocator)
-        return nullptr;
+    ASSERT(deallocator);
     return createSharedTask<void(void*)>([=](void* bytes) {
         deallocator(bytes, deallocatorContext);
     });
+}
+
+JSC::ArrayBufferDestructorFunction Bun::destructorForBytesNoCopy(JSTypedArrayBytesDeallocator deallocator, void* deallocatorContext)
+{
+    return destructorForOwnBytes(taskForDeallocator(deallocator, deallocatorContext));
+}
+
+JSC::ArrayBufferDestructorFunction Bun::destructorForForeignBytes(JSTypedArrayBytesDeallocator deallocator, void* deallocatorContext)
+{
+    if (!deallocator)
+        return nullptr;
+    return taskForDeallocator(deallocator, deallocatorContext);
 }
 
 WTF::MallocSpan<uint8_t, WTF::StringImplMalloc> Bun::copySharedBytes(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, std::span<const uint8_t> bytes)
@@ -435,7 +448,8 @@ WTF::MallocSpan<uint8_t, WTF::StringImplMalloc> Bun::copySharedBytes(JSC::JSGlob
     return copy;
 }
 
-static JSC::EncodedJSValue bufferFromPointer(JSC::JSGlobalObject* lexicalGlobalObject, char* ptr, size_t length, void* ctx, JSTypedArrayBytesDeallocator bytesDeallocator, decltype(&ArrayBuffer::createFromBytes) createFromBytes)
+template<auto createFromBytes, auto destructorFor>
+static JSC::EncodedJSValue bufferFromPointer(JSC::JSGlobalObject* lexicalGlobalObject, char* ptr, size_t length, void* ctx, JSTypedArrayBytesDeallocator bytesDeallocator)
 {
     JSC::JSUint8Array* uint8Array = nullptr;
 
@@ -447,7 +461,7 @@ static JSC::EncodedJSValue bufferFromPointer(JSC::JSGlobalObject* lexicalGlobalO
         if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(lexicalGlobalObject, scope, ptr, length, bytesDeallocator, ctx)) [[unlikely]]
             return {};
 
-        auto buffer = createFromBytes({ reinterpret_cast<const uint8_t*>(ptr), length }, Bun::destructorForBytesNoCopy(bytesDeallocator, ctx));
+        auto buffer = createFromBytes({ reinterpret_cast<const uint8_t*>(ptr), length }, destructorFor(bytesDeallocator, ctx));
 
         uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), 0, length);
     } else {
@@ -473,13 +487,13 @@ static JSC::EncodedJSValue bufferFromPointer(JSC::JSGlobalObject* lexicalGlobalO
 JSC::EncodedJSValue JSBuffer__bufferFromPointerAndLengthAndDeinit(JSC::JSGlobalObject* globalObject, char* ptr, size_t length, void* ctx, JSTypedArrayBytesDeallocator bytesDeallocator)
 {
     ASSERT(!length || bytesDeallocator);
-    return bufferFromPointer(globalObject, ptr, length, ctx, bytesDeallocator, &ArrayBuffer::createFromBytes);
+    return bufferFromPointer<ArrayBuffer::createFromBytes, Bun::destructorForBytesNoCopy>(globalObject, ptr, length, ctx, bytesDeallocator);
 }
 
 // For bun:ffi, whose libraries go on using the bytes.
 extern "C" JSC::EncodedJSValue JSBuffer__bufferFromPointerInPlace(JSC::JSGlobalObject* globalObject, char* ptr, size_t length, void* ctx, JSTypedArrayBytesDeallocator bytesDeallocator)
 {
-    return bufferFromPointer(globalObject, ptr, length, ctx, bytesDeallocator, &ArrayBuffer::createFromBytesInPlace);
+    return bufferFromPointer<ArrayBuffer::createFromBytesInPlace, Bun::destructorForForeignBytes>(globalObject, ptr, length, ctx, bytesDeallocator);
 }
 
 namespace WebCore {
@@ -590,13 +604,20 @@ extern "C" JSC::EncodedJSValue JSBuffer__bufferFromLength(JSC::JSGlobalObject* l
     return JSC::JSValue::encode(JSBuffer__bufferFromLengthAsArray(lexicalGlobalObject, length));
 }
 
+static ALWAYS_INLINE void validateSize(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSValue size)
+{
+    static_assert(Bun::Buffer::kMaxLength >= std::numeric_limits<int32_t>::max());
+    if (!size.isUInt32()) [[unlikely]]
+        Bun::V::validateNumber(scope, globalObject, size, "size"_s, jsNumber(0), jsNumber(Bun::Buffer::kMaxLength));
+}
+
 // https://github.com/nodejs/node/blob/v22.9.0/lib/buffer.js#L404
 static JSC::EncodedJSValue jsBufferConstructorFunction_allocUnsafeBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     JSValue lengthValue = callFrame->argument(0);
-    Bun::V::validateNumber(throwScope, lexicalGlobalObject, lengthValue, "size"_s, jsNumber(0), jsNumber(Bun::Buffer::kMaxLength));
+    validateSize(throwScope, lexicalGlobalObject, lengthValue);
     RETURN_IF_EXCEPTION(throwScope, {});
     size_t length = lengthValue.toLength(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -730,7 +751,7 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_allocBody(JSC::JSGlobalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue lengthValue = callFrame->argument(0);
-    Bun::V::validateNumber(scope, lexicalGlobalObject, lengthValue, "size"_s, jsNumber(0), jsNumber(Bun::Buffer::kMaxLength));
+    validateSize(scope, lexicalGlobalObject, lengthValue);
     RETURN_IF_EXCEPTION(scope, {});
     size_t length = lengthValue.toLength(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -2199,10 +2220,25 @@ JSC::EncodedJSValue jsBufferToString(JSC::JSGlobalObject* lexicalGlobalObject, T
     }
 
     auto bytes = castedThis->span().subspan(offset, length);
-    if (castedThis->isShared() && encoding == BufferEncodingType::utf8) [[unlikely]] {
-        auto copy = Bun::copySharedBytes(lexicalGlobalObject, scope, bytes);
-        RETURN_IF_EXCEPTION(scope, {});
-        return jsBufferToStringFromBytes(lexicalGlobalObject, scope, copy.span(), encoding);
+    if (Bun::hasRacyBytes(castedThis) && encoding == BufferEncodingType::utf8) [[unlikely]] {
+        if (!JSC::threadsEnabled()) {
+            auto copy = Bun::copySharedBytes(lexicalGlobalObject, scope, bytes);
+            RETURN_IF_EXCEPTION(scope, {});
+            return jsBufferToStringFromBytes(lexicalGlobalObject, scope, copy.span(), encoding);
+        }
+        if (bytes.size() > WTF::String::MaxLength) [[unlikely]]
+            return Bun::ERR::STRING_TOO_LONG(scope, lexicalGlobalObject);
+        // Most text is ASCII, and then the copy is the string.
+        std::span<Latin1Character> copy;
+        auto text = String::tryCreateUninitialized(bytes.size(), copy);
+        if (text.isNull()) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, scope);
+            return {};
+        }
+        memcpySpan(copy, byteCast<Latin1Character>(bytes));
+        if (WTF::charactersAreAllASCII(std::span<const Latin1Character> { copy }))
+            return JSValue::encode(jsString(vm, text.releaseImpl()));
+        return jsBufferToStringFromBytes(lexicalGlobalObject, scope, byteCast<uint8_t>(copy), encoding);
     }
     return jsBufferToStringFromBytes(lexicalGlobalObject, scope, bytes, encoding);
 }
@@ -2307,7 +2343,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_sliceBody(JSC::JSGlobalObje
         return {};
     }
 
-    RefPtr<ArrayBuffer> buffer = castedThis->possiblySharedBuffer();
+    ArrayBuffer* buffer = castedThis->possiblySharedBuffer();
     if (!buffer) {
         throwOutOfMemoryError(globalObject, throwScope);
         return {};
@@ -2315,7 +2351,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_sliceBody(JSC::JSGlobalObje
 
     if (castedThis->isResizableOrGrowableShared()) {
         auto* subclassStructure = globalObject->JSResizableOrGrowableSharedBufferSubclassStructure();
-        auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset + startOffset, newLength);
+        auto* uint8Array = JSC::JSUint8Array::createOnLiveBuffer(lexicalGlobalObject, subclassStructure, buffer, byteOffset + startOffset, newLength);
         RETURN_IF_EXCEPTION(throwScope, {});
         if (!uint8Array) [[unlikely]] {
             throwOutOfMemoryError(globalObject, throwScope);
@@ -2325,7 +2361,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_sliceBody(JSC::JSGlobalObje
     }
 
     auto* subclassStructure = globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset + startOffset, newLength);
+    auto* uint8Array = JSC::JSUint8Array::createOnLiveBuffer(lexicalGlobalObject, subclassStructure, buffer, byteOffset + startOffset, newLength);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!uint8Array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, throwScope);
@@ -2700,9 +2736,9 @@ extern "C" JSC::EncodedJSValue JSBuffer__fromMmap(Zig::GlobalObject* globalObjec
 
     auto* structure = globalObject->JSBufferSubclassStructure();
 
-    auto buffer = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), length }, createSharedTask<void(void*)>([lengthAsContext](void* p) {
+    auto buffer = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), length }, Bun::destructorForOwnBytes(createSharedTask<void(void*)>([lengthAsContext](void* p) {
         unmapBufferBytes(p, lengthAsContext);
-    }));
+    })));
 
     auto* view = JSC::JSUint8Array::create(globalObject, structure, WTF::move(buffer), 0, length);
     RETURN_IF_EXCEPTION(scope, {});
@@ -3885,7 +3921,8 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
 
     auto* jsBuffer = uncheckedDowncast<JSC::JSArrayBuffer>(arrayBufferValue.asCell());
-    RefPtr<ArrayBuffer> buffer = jsBuffer->impl();
+    JSC::EnsureStillAliveScope keepAlive { jsBuffer };
+    ArrayBuffer* buffer = jsBuffer->impl();
     if (buffer->isDetached()) {
         return throwVMTypeError(globalObject, throwScope, "Buffer is detached"_s);
     }
@@ -3927,7 +3964,7 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
         // Node only returns a length-tracking Buffer when no explicit length is given.
         std::optional<size_t> viewLength;
         if (!lengthValue.isUndefined()) viewLength = length;
-        auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), offset, viewLength);
+        auto* uint8Array = JSC::JSUint8Array::createOnLiveBuffer(lexicalGlobalObject, subclassStructure, buffer, offset, viewLength);
         RETURN_IF_EXCEPTION(throwScope, {});
         if (!uint8Array) [[unlikely]] {
             throwOutOfMemoryError(globalObject, throwScope);
@@ -3936,7 +3973,7 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
         RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
     }
     auto* subclassStructure = globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), offset, length);
+    auto* uint8Array = JSC::JSUint8Array::createOnLiveBuffer(lexicalGlobalObject, subclassStructure, buffer, offset, length);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!uint8Array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, throwScope);
@@ -3968,7 +4005,7 @@ static JSC::EncodedJSValue createJSBufferFromJS(JSC::JSGlobalObject* lexicalGlob
         RELEASE_AND_RETURN(throwScope, JSValue::encode(allocBuffer(lexicalGlobalObject, anyint)));
     } else if (distinguishingArg.isNumber()) {
         JSValue lengthValue = distinguishingArg;
-        Bun::V::validateNumber(throwScope, lexicalGlobalObject, lengthValue, "size"_s, jsNumber(0), jsNumber(Bun::Buffer::kMaxLength));
+        validateSize(throwScope, lexicalGlobalObject, lengthValue);
         RETURN_IF_EXCEPTION(throwScope, {});
         size_t length = lengthValue.toLength(lexicalGlobalObject);
         RETURN_IF_EXCEPTION(throwScope, {});

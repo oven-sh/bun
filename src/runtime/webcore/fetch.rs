@@ -295,6 +295,7 @@ pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> 
 
     // A request to an origin the environment proxies never dials it.
     let vm = VirtualMachine::get();
+    vm.take_realm_settings();
     if vm.env_loader().get_http_proxy_for(&url).is_some() {
         return Ok(());
     }
@@ -397,6 +398,7 @@ fn fetch_impl(
     let global_this = ctx;
     bun_core::analytics::Features::FETCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let vm = VirtualMachine::get();
+    vm.take_realm_settings();
 
     let mut upgraded_connection = false;
 
@@ -431,6 +433,7 @@ fn fetch_impl(
         break 'brk None;
     };
 
+    crate::webcore::body::refuse_if_of_another_thread(global_this, first_arg)?;
     let request = first_arg.as_direct::<Request>();
     let request = request.as_deref();
 
@@ -781,7 +784,7 @@ fn fetch_impl(
                     ))
                 })
             },
-            |req| Ok(Some(req.abort_signal().map(|signal| signal.ref_()))),
+            |req| Ok(Some(req.abort_signal())),
         )?
         .flatten();
 
@@ -815,6 +818,12 @@ fn fetch_impl(
 
                 BodyMixin::copy_content_type_to_headers(req, global_this)?;
                 let body_value = req.get_body_value();
+                if jsc::js_threads::enabled()
+                    && let BodyValue::Error(err) = body_value
+                {
+                    // Of a copy, or the body would keep the error alive.
+                    return Err(global_this.throw_value(err.dupe(global_this).to_js(global_this)));
+                }
                 body_value.to_blob_if_in_memory();
                 if matches!(*body_value, BodyValue::Locked(_)) {
                     if let Some(readable) = req.get_body_readable_stream() {
@@ -1067,8 +1076,7 @@ fn fetch_impl(
     // after body/header extraction so Request-constructor errors (GET+body,
     // already-used body) win and `request.bodyUsed` is set, matching Node.
     if let Some(sig) = &signal {
-        if sig.aborted() {
-            let reason = sig.js_reason(global_this);
+        if let Some(reason) = sig.js_reason_if_aborted(global_this) {
             return reject_before_send(global_this, &body, reason);
         }
     }

@@ -59,6 +59,7 @@ struct Placed {
 
 /// `format`: `None` if nothing is bundled. Returns the paths of the files that they import and that are in `outdir`
 /// already.
+#[optimize(size)]
 pub(crate) fn add_declaration_files(
     declarations: Vec<DeclarationFile>,
     root_directory: &[u8],

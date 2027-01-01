@@ -77,14 +77,9 @@ class WeakRef {
     WTF_MAKE_TZONE_ALLOCATED(WeakRef);
 
 public:
-    WeakRef(JSC::VM& vm, JSC::JSValue value, WeakRefType kind, void* ctx = nullptr)
+    WeakRef(JSC::VM&, JSC::JSValue value, WeakRefType kind, void* ctx)
+        : m_cell(targetOf(value.getObject()), getWeakRefOwner(kind), ctx)
     {
-
-        JSC::JSObject* object = value.getObject();
-        if (object->type() == JSC::JSType::GlobalProxyType)
-            object = uncheckedDowncast<JSC::JSGlobalProxy>(object)->target();
-
-        this->m_cell = JSC::Weak<JSC::JSObject>(object, getWeakRefOwner(kind), ctx);
     }
 
     WeakRef()
@@ -92,6 +87,12 @@ public:
     }
 
     JSC::Weak<JSC::JSObject> m_cell;
+
+private:
+    static JSC::JSObject* targetOf(JSC::JSObject* object)
+    {
+        return object->type() == JSC::JSType::GlobalProxyType ? uncheckedDowncast<JSC::JSGlobalProxy>(object)->target() : object;
+    }
 };
 
 }

@@ -43,6 +43,7 @@ interface Binding {
 }
 
 var tmpdir = function (): string {
+  if (USES_THREADS && tmpdir !== firstTmpdir) return tmpdir();
   var env: Record<string, string | undefined> = Bun.env;
 
   tmpdir = function () {
@@ -66,6 +67,8 @@ var tmpdir = function (): string {
 
   return tmpdir();
 };
+// Its first call stores another `tmpdir`, which a thread could read before it has its Symbol.toPrimitive.
+const firstTmpdir = tmpdir;
 
 // os.cpus() is super expensive
 // Specifically: getting the CPU speed on Linux is very expensive
@@ -129,6 +132,25 @@ function lazyCpus({ cpus, hostCpuCount }: Binding) {
   };
 }
 
+function eagerCpus({ cpus, hostCpuCount }: Binding) {
+  return (): CpuInfo[] => {
+    try {
+      return cpus();
+    } catch (error) {
+      // As with the lazy list, the length is there, and the error goes to whoever uses the details.
+      const { message, code, errno } = error as NodeJS.ErrnoException;
+      // A new error each time: the compiler does not know that threads could share one through the list.
+      const fail = () => {
+        throw Object.assign(new Error(message), { code, errno });
+      };
+      const detail = { get: fail, set: fail, enumerable: true, configurable: true };
+      return Array.from({ length: hostCpuCount }, () =>
+        Object.defineProperties({} as CpuInfo, { model: detail, speed: detail, times: detail }),
+      );
+    }
+  };
+}
+
 // all logic based on `process.platform` and `process.arch` is inlined at bundle time
 function bound(binding: Binding) {
   return {
@@ -138,7 +160,8 @@ function bound(binding: Binding) {
     arch: function () {
       return process.arch;
     },
-    cpus: lazyCpus(binding),
+    // A read of a lazy entry writes to the list.
+    cpus: USES_THREADS ? eagerCpus(binding) : lazyCpus(binding),
     endianness: function () {
       return process.arch === "arm64" || process.arch === "x64" //
         ? "LE"
@@ -169,7 +192,7 @@ function bound(binding: Binding) {
       return binding.setPriority(pid, priority!);
     },
     get tmpdir() {
-      return tmpdir;
+      return USES_THREADS ? firstTmpdir : tmpdir;
     },
     totalmem: binding.totalmem,
     type: function () {

@@ -140,6 +140,7 @@ pub enum ManifestSource {
 }
 
 /// Fills `manager.lockfile`.
+#[optimize(size)]
 pub fn detect_and_load_other_lockfile(
     manager: &mut PackageManager,
     dir: Fd,

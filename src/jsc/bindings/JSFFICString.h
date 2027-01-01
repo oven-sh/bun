@@ -29,4 +29,7 @@ private:
     void finishCreation(JSC::VM&);
 };
 
+// With threads. Binds a function of cc() to a private symbol, which no script can pass, so that it copies its cstring result itself.
+JSC_DECLARE_HOST_FUNCTION(jsReturningCString);
+
 }

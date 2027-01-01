@@ -1,0 +1,2 @@
+export {};
+globalThis.callOnThread();

@@ -1051,10 +1051,19 @@ impl<'a> Repl<'a> {
         SignalsEnabled(self)
     }
 
+    fn tick_between_lines(vm: &VirtualMachine) {
+        // A download yields between its chunks, and nothing polls here.
+        if jsc::js_threads::enabled() {
+            vm.event_loop().promote_yield_tasks();
+        }
+        vm.tick();
+    }
+
     /// Drive the loop until `promise` settles; `true` if a SIGINT (see `sigint_handler`) cut the wait short.
     fn wait_for_promise_or_sigint(vm: &VirtualMachine, promise: &jsc::JSPromise) -> bool {
         use core::sync::atomic::Ordering;
         SIGINT_DURING_WAIT.store(false, Ordering::Release);
+        vm.wake_when_settled(promise);
         while promise.status() == PromiseStatus::Pending {
             if SIGINT_DURING_WAIT.swap(false, Ordering::AcqRel) {
                 return true;
@@ -1608,7 +1617,7 @@ impl<'a> Repl<'a> {
                         let exc = global.take_exception(err);
                         self.set_last_error(exc);
                         self.print_js_error(exc);
-                        vm.tick();
+                        Self::tick_between_lines(vm);
                         return;
                     }
                 };
@@ -1638,7 +1647,7 @@ impl<'a> Repl<'a> {
         }
 
         // Tick the event loop to handle any pending work
-        vm.tick();
+        Self::tick_between_lines(vm);
     }
 
     /// Evaluate a script from `bun repl -e/--eval` or `-p/--print` non-interactively.
@@ -1775,7 +1784,7 @@ impl<'a> Repl<'a> {
         }
 
         if let Some(vm) = self.vm {
-            vm.tick();
+            Self::tick_between_lines(vm);
         }
     }
 
@@ -1833,7 +1842,7 @@ impl<'a> Repl<'a> {
                         let exc = global.take_exception(err);
                         self.set_last_error(exc);
                         self.print_js_error(exc);
-                        vm.tick();
+                        Self::tick_between_lines(vm);
                         return;
                     }
                 };
@@ -1853,7 +1862,7 @@ impl<'a> Repl<'a> {
             self.set_last_error(exc);
             self.print_js_error(exc);
         }
-        vm.tick();
+        Self::tick_between_lines(vm);
     }
 
     /// Format a JS value as a string suitable for clipboard.
@@ -2133,6 +2142,7 @@ impl<'a> Repl<'a> {
     // Main Loop
     // ========================================================================
 
+    #[optimize(size)]
     pub(super) fn run_with_vm(&mut self, vm: Option<&'a VirtualMachine>) {
         self.vm = vm;
         if let Some(v) = vm {

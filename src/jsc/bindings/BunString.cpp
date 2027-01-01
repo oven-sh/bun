@@ -148,7 +148,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createUT
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    scope.assertNoException();
+    scope.assertNoExceptionExceptTermination();
     return JSValue::encode(jsString(vm, str.releaseImpl()));
 }
 
@@ -1077,7 +1077,7 @@ extern "C" WTF::StringImpl* WTFStringImpl__shareInPlace(WTF::StringImpl& string,
 {
     if (bytesOf(string).size() < Bun::minBytesOfSharedString || !WTFStringImpl__isThreadIsolated(&string))
         return nullptr;
-    if (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()))
+    if (string.isExternal() && (JSC::threadsEnabled() || WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data())))
         return nullptr;
     return &Bun::makeThreadShareable(string).leakRef();
 }

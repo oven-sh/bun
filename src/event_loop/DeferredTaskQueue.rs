@@ -56,9 +56,19 @@ pub struct DeferredTaskQueue {
     /// The slot whose callback is running. 0 outside of `run`.
     cursor: Cell<usize>,
     passes: Cell<u32>,
+    /// For a task that [`swap`](Self::swap) has taken out.
+    pub unregister_elsewhere: Cell<Option<fn(Option<NonNull<c_void>>) -> bool>>,
 }
 
 impl DeferredTaskQueue {
+    pub fn swap(&self, other: &Self) {
+        // SAFETY: no borrow of either map lasts across a call.
+        unsafe { core::ptr::swap(self.map.get(), other.map.get()) };
+        self.posted_since_run.swap(&other.posted_since_run);
+        self.cursor.swap(&other.cursor);
+        self.passes.swap(&other.passes);
+    }
+
     pub fn post_task(&self, ctx: Option<NonNull<c_void>>, task: DeferredRepeatingTask) -> bool {
         // SAFETY: no callback runs in this borrow, and `run` holds none while it calls one.
         let map = unsafe { &mut *self.map.get() };
@@ -80,7 +90,7 @@ impl DeferredTaskQueue {
         // SAFETY: no callback runs in this borrow, and `run` holds none while it calls one.
         let map = unsafe { &mut *self.map.get() };
         let Some(index) = map.get_index(&ctx) else {
-            return false;
+            return (self.unregister_elsewhere.get()).is_some_and(|unregister| unregister(ctx));
         };
         if index < self.cursor.get() {
             // The swap moves the last task to a slot that `run` has passed.
@@ -95,20 +105,40 @@ impl DeferredTaskQueue {
         self.posted_since_run.set(true);
     }
 
+    pub fn is_empty(&self) -> bool {
+        // SAFETY: a read of the length.
+        unsafe { &*self.map.get() }.is_empty()
+    }
+
     /// Whether the last pass may have left a task unrun. A task that only kept its entry did run.
     pub fn may_have_unrun_tasks(&self) -> bool {
         // SAFETY: a read of the length.
         self.posted_since_run.get() && !unsafe { &*self.map.get() }.is_empty()
     }
 
-    /// How often `run` was called. It changes once the script that is running has returned.
+    /// How often a pass began, also one without a task. It changes once the script that is running has returned.
     pub fn passes(&self) -> u32 {
         self.passes.get()
     }
 
     pub fn run(&self) {
+        if self.begin_pass() {
+            self.run_pass();
+        }
+    }
+
+    /// Whether there is a task for [`run_pass`](Self::run_pass), which has to come next then.
+    #[must_use]
+    #[inline(always)]
+    pub fn begin_pass(&self) -> bool {
         self.passes.update(|passes| passes.wrapping_add(1));
         self.posted_since_run.set(false);
+        // SAFETY: a read of the length.
+        !unsafe { &*self.map.get() }.is_empty()
+    }
+
+    /// The rest of [`run`](Self::run), after [`begin_pass`](Self::begin_pass).
+    pub fn run_pass(&self) {
         let outer_cursor = self.cursor.get();
         // Callbacks may re-entrantly mutate `self.map` (see the re-entrancy
         // note in the file doc), so re-read `len()` every iteration and

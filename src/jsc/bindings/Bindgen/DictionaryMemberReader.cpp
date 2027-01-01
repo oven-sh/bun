@@ -3,6 +3,7 @@
 #include "ObjectBindings.h"
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <wtf/UnalignedAccess.h>
 
 namespace Bun::Bindgen {
 using namespace JSC;
@@ -14,10 +15,18 @@ static ALWAYS_INLINE bool canSkipPrototypeChain(JSGlobalObject* globalObject, JS
     return prototype == globalObject->objectPrototype() || prototype.isNull();
 }
 
+// Thread.restrict() keeps the type and sets flags. One comparison tests both bytes.
+static ALWAYS_INLINE bool isFinalObjectWithoutFlags(JSObject* object)
+{
+    static_assert(JSCell::typeInfoFlagsOffset() == JSCell::typeInfoTypeOffset() + 1 && std::endian::native == std::endian::little);
+    static_assert(!static_cast<TypeInfo::InlineTypeFlags>(JSFinalObject::StructureFlags));
+    return WTF::unalignedLoad<uint16_t>(reinterpret_cast<const uint8_t*>(object) + JSCell::typeInfoTypeOffset()) == FinalObjectType;
+}
+
 JSValue DictionaryMemberReader::get(unsigned index)
 {
     // Asked per member: converting one can run JavaScript.
-    if (m_object->type() == FinalObjectType && canSkipPrototypeChain(m_globalObject, m_object)) [[likely]] {
+    if (isFinalObjectWithoutFlags(m_object) && canSkipPrototypeChain(m_globalObject, m_object)) [[likely]] {
         unsigned attributes = 0;
         JSValue value = m_object->getDirect(m_vm, m_memberNames[index], attributes);
         if (!value)

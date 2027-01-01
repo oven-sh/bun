@@ -18,7 +18,9 @@
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/Structure.h>
 #include <JavaScriptCore/PropertyNameArray.h>
+#include <JavaScriptCore/JSCustomGetterFunction.h>
 #include "ZigGlobalObject.h"
+#include "InternalThreads.h"
 #include "ObjectBindings.h"
 #include "JavaScriptCore/DateInstance.h"
 #if ENABLE(AOT)
@@ -215,6 +217,34 @@ static const Identifier& identifier(JSC::VM& vm, DateFieldType dateField)
     ASSERT_NOT_REACHED();
 }
 
+// Another thread may have given the object this property since the caller found the getter.
+static NEVER_INLINE JSValue keepDateWithThreads(JSGlobalObject* globalObject, JSObject* object, PropertyName propertyName, JSValue date)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::CellLocker threadLocker { object };
+    {
+        PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
+        bool hasProperty = object->methodTable()->getOwnPropertySlot(object, globalObject, propertyName, slot);
+        RETURN_IF_EXCEPTION(scope, {});
+        // A Proxy, or an object that another thread has just restricted.
+        if (slot.isTaintedByOpaqueObject())
+            return date;
+        if (hasProperty && slot.isValue()) {
+            JSValue current = slot.getValue(globalObject, propertyName);
+            RETURN_IF_EXCEPTION(scope, {});
+            // Threads that have made the same date have to share one object.
+            return current.inherits<DateInstance>() ? current : date;
+        }
+        // A native getter is this one, copied from the prototype.
+        if (hasProperty && slot.isAccessor() && !slot.getterSetter()->getter()->inherits<JSCustomGetterFunction>())
+            return date;
+    }
+    putDirectOrThrow(globalObject, object, propertyName, date, 0);
+    RETURN_IF_EXCEPTION(scope, {});
+    return date;
+}
+
 template<DateFieldType field, bool isBigInt>
 inline JSC::JSValue getDateField(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName)
 {
@@ -226,7 +256,7 @@ inline JSC::JSValue getDateField(JSC::JSGlobalObject* globalObject, JSC::Encoded
         return JSC::jsUndefined();
 
     JSValue value;
-    if (thisObject->structureID() == getStructure<isBigInt>(defaultGlobalObject(globalObject))->id()) {
+    if (thisObject->structureID() == getStructure<isBigInt>(defaultGlobalObject(globalObject))->id() && !JSC::threadsEnabled()) {
         value = thisObject->getDirect(static_cast<int>(field));
         ASSERT(thisObject->getDirectOffset(vm, identifier(vm, field)) == static_cast<int>(field));
     } else {
@@ -239,6 +269,8 @@ inline JSC::JSValue getDateField(JSC::JSGlobalObject* globalObject, JSC::Encoded
 
     JSValue result = JSC::DateInstance::create(vm, globalObject->dateStructure(), internalNumber);
     if (!thisObject->structure()->mayBePrototype()) {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            RELEASE_AND_RETURN(scope, keepDateWithThreads(globalObject, thisObject, propertyName, result));
         putDirectOrThrow(globalObject, thisObject, propertyName, result, 0);
         RETURN_IF_EXCEPTION(scope, {});
     }
@@ -281,7 +313,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_atime, (JSGlobalObject * g
     return JSValue::encode(getDateField<DateFieldType::atime, true>(globalObject, thisValue, propertyName));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(jsStatsPrototypeFunction_DatePutter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName propertyName))
+static ALWAYS_INLINE bool putDate(JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName propertyName)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -293,6 +325,13 @@ JSC_DEFINE_CUSTOM_SETTER(jsStatsPrototypeFunction_DatePutter, (JSGlobalObject * 
         RELEASE_AND_RETURN(scope, putDirectOrThrow(globalObject, thisObject, propertyName, JSValue::decode(encodedValue), 0));
     // putDirect needs a structure transition, which a WebAssembly GC object doesn't support.
     RELEASE_AND_RETURN(scope, thisObject->createDataProperty(globalObject, propertyName, JSValue::decode(encodedValue), true));
+}
+
+JSC_DEFINE_CUSTOM_SETTER(jsStatsPrototypeFunction_DatePutter, (JSGlobalObject * globalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName name))
+{
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return setUnlessRestricted(globalObject, thisValue, value, name, putDate);
+    return putDate(globalObject, thisValue, value, name);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsStatsPrototypeFunction_isBlockDevice, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
@@ -607,6 +646,14 @@ JSC::Structure* createJSBigIntStatsObjectStructure(JSC::VM& vm, JSC::JSGlobalObj
     return structure;
 }
 
+// The same value as jsNumber(). The hint keeps the compiler from computing the double ahead of the test.
+static ALWAYS_INLINE JSC::JSValue statNumber(uint64_t value)
+{
+    if (value <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) [[likely]]
+        return JSC::jsNumber(static_cast<int32_t>(value));
+    return JSC::jsNumber(value);
+}
+
 extern "C" JSC::EncodedJSValue Bun__createJSStatsObject(Zig::GlobalObject* globalObject, uint64_t dev,
     uint64_t ino,
     uint64_t mode,
@@ -615,16 +662,16 @@ extern "C" JSC::EncodedJSValue Bun__createJSStatsObject(Zig::GlobalObject* globa
 {
     auto& vm = globalObject->vm();
 
-    JSC::JSValue js_dev = JSC::jsNumber(dev);
-    JSC::JSValue js_ino = JSC::jsNumber(ino);
-    JSC::JSValue js_mode = JSC::jsNumber(mode);
-    JSC::JSValue js_nlink = JSC::jsNumber(nlink);
-    JSC::JSValue js_uid = JSC::jsNumber(uid);
-    JSC::JSValue js_gid = JSC::jsNumber(gid);
-    JSC::JSValue js_rdev = JSC::jsNumber(rdev);
-    JSC::JSValue js_size = JSC::jsNumber(size);
-    JSC::JSValue js_blksize = JSC::jsNumber(blksize);
-    JSC::JSValue js_blocks = JSC::jsNumber(blocks);
+    JSC::JSValue js_dev = statNumber(dev);
+    JSC::JSValue js_ino = statNumber(ino);
+    JSC::JSValue js_mode = statNumber(mode);
+    JSC::JSValue js_nlink = statNumber(nlink);
+    JSC::JSValue js_uid = statNumber(uid);
+    JSC::JSValue js_gid = statNumber(gid);
+    JSC::JSValue js_rdev = statNumber(rdev);
+    JSC::JSValue js_size = statNumber(size);
+    JSC::JSValue js_blksize = statNumber(blksize);
+    JSC::JSValue js_blocks = statNumber(blocks);
     JSC::JSValue js_atimeMs = JSC::jsNumber(atimeMs);
     JSC::JSValue js_mtimeMs = JSC::jsNumber(mtimeMs);
     JSC::JSValue js_ctimeMs = JSC::jsNumber(ctimeMs);

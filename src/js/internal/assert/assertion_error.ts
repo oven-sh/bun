@@ -276,7 +276,7 @@ class AssertionError extends Error {
 
     // NOTE: stack trace is always writable.
     const limit = Error.stackTraceLimit;
-    Error.stackTraceLimit = 0;
+    if (!USES_THREADS) Error.stackTraceLimit = 0;
 
     if (message != null) {
       if (kMethodsWithCustomMessageDiff.has(operator)) {
@@ -369,7 +369,7 @@ class AssertionError extends Error {
       }
     }
 
-    Error.stackTraceLimit = limit;
+    if (!USES_THREADS) Error.stackTraceLimit = limit;
 
     this.generatedMessage = !message;
     ObjectDefineProperty(this, "name", {

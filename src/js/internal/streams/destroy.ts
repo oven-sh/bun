@@ -39,6 +39,11 @@ function checkError(err, w, r) {
 // Backwards compat. cb() is undocumented and unused in core but
 // unfortunately might be used by modules.
 function destroy(err, cb) {
+  if (USES_THREADS && require("internal/threads").checkOwnerUnlessDestroyed(this)) {
+    if (typeof cb === "function") cb();
+    return this;
+  }
+  if (USES_THREADS && !err && this?.$abortSignals) err = require("internal/threads").errorForWithheldEnd(this) ?? err;
   const r = this._readableState;
   const w = this._writableState;
   // With duplex streams we use the writable side for state.
@@ -51,6 +56,8 @@ function destroy(err, cb) {
 
     return this;
   }
+
+  if (USES_THREADS) require("internal/threads").takeLateCalls(this);
 
   // We set destroyed to true before firing error callbacks in order
   // to make it re-entrance safe in case destroy() is called within callbacks
@@ -79,6 +86,7 @@ function _destroy(self, err, cb) {
   let called = false;
 
   function onDestroy(err) {
+    if (USES_THREADS && require("internal/threads").checkOwnerOrLeaveCallToIt(self, onDestroy, err)) return;
     if (called) {
       return;
     }
@@ -277,6 +285,7 @@ function constructNT(stream) {
 
   try {
     stream._construct(err => {
+      if (USES_THREADS && require("internal/threads").checkOwnerOrLeaveCallToIt(stream, onConstruct, err)) return;
       ProcessNextTick(onConstruct, err);
     });
   } catch (err) {
@@ -309,6 +318,7 @@ function destroyer(stream, err) {
 
   // TODO: Remove isRequest branches.
   if (isServerRequest(stream)) {
+    if (USES_THREADS) require("internal/threads").checkGivenStream(stream);
     stream.socket = null;
     stream.destroy(err);
   } else if (isRequest(stream)) {

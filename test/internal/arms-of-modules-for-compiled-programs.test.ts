@@ -22,6 +22,7 @@ const namesConstant = new RegExp("\\b(?:" + constants.join("|") + ")\\b");
 const arm = (program: string) => "parallel/arms-of-the-library/" + program;
 const callsOfLibrary = "the-library-calls-the-same-built-ins-compiled-as-plain.test.ts";
 const unpublishedChannels = "the-console-and-the-loader-of-an-executable-publish-to-no-diagnostics-channel.test.ts";
+const eventsWithThreads = "../js/bun/threads/compiled-events.test.ts";
 
 // The line of the arm as it is written, without the blanks around it, and what reaches it. A line that stands twice in a file is listed twice.
 const witnessed: Record<string, [line: string, witness: string][]> = {
@@ -68,6 +69,7 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ],
   ],
   "ahead-of-time/internal/streams/end-of-stream.ts": [
+    ["if (IS_COMPILED_AHEAD_OF_TIME && USES_THREADS) {", "../js/bun/threads/nodejs.test.ts"],
     ["IS_COMPILED_AHEAD_OF_TIME &&", arm("plain-streams-and-their-sides.cjs")],
     ["IS_COMPILED_AHEAD_OF_TIME && sides !== Sides.Unknown", arm("plain-streams-and-their-sides.cjs")],
     [
@@ -247,6 +249,23 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     [
       "readingMore: IS_COMPILED_AHEAD_OF_TIME",
       "parallel/node-http/what-lies-under-reading-more-of-the-state-of-a-request-takes-the-store.cjs",
+    ],
+  ],
+  "internal/shared_events.ts": [
+    ["if (IS_COMPILED_AHEAD_OF_TIME && count === 2) return list[1 - position];", eventsWithThreads],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) $lockForLibrary(emitter);", eventsWithThreads],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) $unlockForLibrary(emitter);", eventsWithThreads],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) $lockForLibrary(emitter);", eventsWithThreads],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) $unlockForLibrary(emitter);", eventsWithThreads],
+  ],
+  "internal/threads.ts": [
+    [
+      "const lock = IS_COMPILED_AHEAD_OF_TIME ? (object: unknown): void => $lockForLibrary(object) : callLock;",
+      eventsWithThreads,
+    ],
+    [
+      "const unlock = IS_COMPILED_AHEAD_OF_TIME ? (object: unknown): void => $unlockForLibrary(object) : callUnlock;",
+      eventsWithThreads,
     ],
   ],
   "internal/util/inspect.ts": [

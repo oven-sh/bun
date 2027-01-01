@@ -1167,6 +1167,10 @@ impl SendQueue {
         vm: &VirtualMachine,
         fd: Fd,
     ) -> bun_sys::Result<Attached<SendQueue>> {
+        // Like a file poll, it outlives its Thread. The child has none if the waiter thread watches it.
+        if vm.is_js_thread() {
+            bun_core::js_threads::DID_MAKE_FILE_POLL.set(true);
+        }
         let group = vm.rare_data().spawn_ipc_group(vm.uws_loop());
         let (kind, fd) = (bun_uws::SocketKind::SpawnIpc, fd.native());
         let target = bun_uws::ConnectTarget::Fd { fd, ipc: true };
@@ -1803,6 +1807,20 @@ impl SendQueue {
         SerializeAndSendResult::Success
     }
 
+    /// For a message that another thread has serialized.
+    pub(crate) fn send_serialized(
+        this: Option<&Self>,
+        global: &JSGlobalObject,
+        message: SendHandle,
+    ) -> JsResult<()> {
+        let Some(this) = this.filter(|this| this.is_connected()) else {
+            return message.call_back(global, Some(broken_pipe_error(global)));
+        };
+        this.queue.with_mut(|queue| queue.push_back(message));
+        this.continue_send(global, ContinueSendReason::NewMessageAppended);
+        Ok(())
+    }
+
     fn debug_log_message_queue(&self) {
         if !cfg!(debug_assertions) {
             return;
@@ -2344,6 +2362,8 @@ fn decode_next_advanced(adv_buf: &mut MessageBuffer, global: &JSGlobalObject) ->
 }
 
 fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
+    #[cfg(windows)]
+    bun_core::js_threads::did_receive_input();
     let mut data = all_data;
 
     // In the VirtualMachine case, `globalThis` is an optional, in case

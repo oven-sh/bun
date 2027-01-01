@@ -108,9 +108,23 @@ function v8Column(kind: EnvOpKind, file: string, line: number, key: string | nul
   return -1;
 }
 
+const captureStack: ((extraFrames: number) => string) | undefined = USES_THREADS
+  ? $newCppFunction("FormatStackTraceForJS.cpp", "jsFunctionCaptureStack", 1)
+  : undefined;
+
+function newEnvTrace() {
+  return { isPrinting: false };
+}
+
 function printEnvTrace(kind: EnvOpKind, key: string | null): void {
-  if (inEnvTrace) return;
-  inEnvTrace = true;
+  if (USES_THREADS) {
+    const trace = require("internal/threads").ofThread(newEnvTrace);
+    if (trace.isPrinting) return;
+    trace.isPrinting = true;
+  } else {
+    if (inEnvTrace) return;
+    inEnvTrace = true;
+  }
   try {
     let out = "";
     if (envTracePrintMessage) {
@@ -123,9 +137,9 @@ function printEnvTrace(kind: EnvOpKind, key: string | null): void {
       // proxy trap, and the Error line); widen the limit so the user still
       // sees `Error.stackTraceLimit` real frames.
       const limit = Error.stackTraceLimit;
-      Error.stackTraceLimit = limit + 3;
-      const stack = new Error().stack!.split("\n");
-      Error.stackTraceLimit = limit;
+      if (!USES_THREADS) Error.stackTraceLimit = limit + 3;
+      const stack = (USES_THREADS ? captureStack!(3) : new Error().stack!).split("\n");
+      if (!USES_THREADS) Error.stackTraceLimit = limit;
       // stack[0] = "Error", [1] = printEnvTrace, [2] = the proxy trap.
       let corrected = false;
       for (let i = 3; i < stack.length; i++) {
@@ -146,7 +160,8 @@ function printEnvTrace(kind: EnvOpKind, key: string | null): void {
     }
     if (out !== "") writeStderr(out);
   } finally {
-    inEnvTrace = false;
+    if (USES_THREADS) require("internal/threads").ofThread(newEnvTrace).isPrinting = false;
+    else inEnvTrace = false;
   }
 }
 

@@ -1425,11 +1425,13 @@ fn loop_limit_error(global: &JSGlobalObject, limit: u32) -> JsResult<JSValue> {
 
 const NOT_ACTIVE_MESSAGE: core::fmt::Arguments<'static> =
     format_args!("Fake timers are not active. Call useFakeTimers() first.");
+const NOT_ON_MAIN_THREAD_MESSAGE: &str = "Fake timers can only be used on the main thread";
 
 fn error_unless_fake_timers(global: &JSGlobalObject) -> JsResult<()> {
     if is_active() {
         return Ok(());
     }
+    error_if_on_spawned_thread(global)?;
     Err(global.throw(NOT_ACTIVE_MESSAGE))
 }
 
@@ -1465,6 +1467,17 @@ fn rethrow(
 ) -> JsResult<JSValue> {
     throw_what_it_threw(global, ran)?;
     Ok(chainable_this(global, this_value))
+}
+
+/// The fake clock is the VM's, and would take the timers of its other Threads too.
+fn error_if_on_spawned_thread(global: &JSGlobalObject) -> JsResult<()> {
+    if global.bun_vm().is_js_thread() {
+        return Err(bun_jsc::js_threads::throw_concurrent_access_error(
+            global,
+            NOT_ON_MAIN_THREAD_MESSAGE,
+        ));
+    }
+    Ok(())
 }
 
 /// `vi.useFakeTimers()` of "vitest".
@@ -1511,6 +1524,7 @@ fn use_fake_timers(
     options: JsLocal<'_>,
     flavor: Flavor,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(global)?;
     let faked = match flavor {
         Flavor::Vi | Flavor::Jest => ApiSet::DEFAULT,
         Flavor::ViOfVitest => ApiSet(ApiSet::DEFAULT.0 | ApiSet::IMMEDIATES.0),
@@ -1537,6 +1551,7 @@ fn use_fake_timers(
 }
 
 pub(crate) fn use_real_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_if_reading_globals(global)?;
     AsyncDrive::settle_all(global, FakeTimers::uninstall(global, Restore::Always))?;
@@ -1751,6 +1766,7 @@ pub(crate) fn set_timer_tick_mode(
     mode: JsLocal<'_>,
     interval: JsLocal<'_>,
 ) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     let (mut mode, mut interval) = (mode.to_js(), interval.to_js());
     if mode.is_object() {
@@ -1783,6 +1799,9 @@ pub(crate) fn set_timer_tick_mode(
 }
 
 pub(crate) fn get_timer_count<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, usize> {
+    if VirtualMachine::get().is_js_thread() {
+        return Err(heap.concurrent_access_error(NOT_ON_MAIN_THREAD_MESSAGE));
+    }
     if !is_active() {
         return Err(heap.error(NOT_ACTIVE_MESSAGE));
     }
@@ -1791,6 +1810,7 @@ pub(crate) fn get_timer_count<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, usiz
 }
 
 pub(crate) fn clear_all_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
+    error_if_on_spawned_thread(cx.global())?;
     // As in Jest and Vitest: a shared `afterEach` also calls this after a test that faked no timers.
     if is_active() {
         timer_all().fake_timers.clear();

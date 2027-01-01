@@ -8,6 +8,7 @@
 
 const { jest } = Bun;
 const { kEmptyObject, throwNotImplemented, builtinChannel } = require("internal/shared");
+const storeUnderLock = USES_THREADS ? require("internal/threads").storeUnderLock : (undefined as never);
 const AsyncContextFrame = require("internal/async_context_frame");
 const {
   validateBoolean,
@@ -389,7 +390,10 @@ async function runFiles(opts: ReturnType<typeof validateRunOptions>, reporter: T
   await Promise.resolve();
 
   try {
-    if (typeof opts.setup === "function") await (opts.setup as (reporter: TestsStream) => unknown)(reporter);
+    if (typeof opts.setup === "function")
+      await (USES_THREADS
+        ? require("internal/threads").here((opts.setup as (reporter: TestsStream) => unknown)(reporter))
+        : (opts.setup as (reporter: TestsStream) => unknown)(reporter));
 
     const files = opts.files ?? [];
     let i = 0;
@@ -1287,7 +1291,8 @@ class MockTracker {
     this.#syncEntryFile();
     if (this.#timers === undefined) {
       const { MockTimers } = require("internal/test_runner/mock_timers");
-      this.#timers = new MockTimers();
+      if (USES_THREADS) storeUnderLock(this, new MockTimers(), it => (this.#timers ??= it));
+      else this.#timers = new MockTimers();
     }
     return this.#timers;
   }
@@ -1524,6 +1529,10 @@ let asyncLocalStorage: { getStore(): TestNode | undefined; run<T>(store: TestNod
 function getAsyncLocalStorage() {
   if (asyncLocalStorage === undefined) {
     const { AsyncLocalStorage } = require("node:async_hooks");
+    if (USES_THREADS) {
+      const made = new AsyncLocalStorage();
+      return require("internal/threads").exclusively(() => (asyncLocalStorage ??= made));
+    }
     asyncLocalStorage = new AsyncLocalStorage();
   }
   return asyncLocalStorage;
@@ -1631,10 +1640,11 @@ class TestNode {
       } else {
         const merged = new Set<string>(parentTags);
         for (const tag of own) merged.add(tag);
-        this.#tags = Object.freeze(Array.from(merged));
+        if (USES_THREADS) storeUnderLock(this, Object.freeze(Array.from(merged)), it => (this.#tags ??= it));
+        else this.#tags = Object.freeze(Array.from(merged));
       }
     }
-    return this.#tags;
+    return this.#tags!;
   }
 
   get fullName(): string {
@@ -1721,9 +1731,10 @@ class TestContext {
 
   get signal(): AbortSignal {
     if (this.#abortController === undefined) {
-      this.#abortController = new AbortController();
+      if (USES_THREADS) storeUnderLock(this, new AbortController(), it => (this.#abortController ??= it));
+      else this.#abortController = new AbortController();
     }
-    return this.#abortController.signal;
+    return this.#abortController!.signal;
   }
 
   get name(): string {
@@ -1771,12 +1782,15 @@ class TestContext {
   }
 
   get assert() {
+    if (USES_THREADS && !this.#assert)
+      storeUnderLock(this, buildContextAssert(this.#node, this), it => (this.#assert ??= it));
     this.#assert ??= buildContextAssert(this.#node, this);
     return this.#assert;
   }
 
   get mock(): MockTracker {
     const node = this.#node;
+    if (USES_THREADS && !node.mockTracker) storeUnderLock(node, new MockTracker(), it => (node.mockTracker ??= it));
     node.mockTracker ??= new MockTracker();
     return node.mockTracker;
   }
@@ -1882,9 +1896,10 @@ class SuiteContext {
 
   get signal(): AbortSignal {
     if (this.#abortController === undefined) {
-      this.#abortController = new AbortController();
+      if (USES_THREADS) storeUnderLock(this, new AbortController(), it => (this.#abortController ??= it));
+      else this.#abortController = new AbortController();
     }
-    return this.#abortController.signal;
+    return this.#abortController!.signal;
   }
 
   get name(): string {
@@ -2726,7 +2741,7 @@ function createTopLevelTestRunner(node: TestNode, fn: TestFn, declaredTodo = fal
     // the flag was only inherited; under a run() child the suite registers as a
     // plain describe so bun:test has no todo scope to consult.
     const todoBefore = node.todoFlag;
-    executeTestNode(node, fn).then(
+    (USES_THREADS ? require("internal/threads").here(executeTestNode(node, fn)) : executeTestNode(node, fn)).then(
       failure => {
         // A runtime t.skip()/t.todo() overrides bun:test's pass/fail accounting
         // (Node counts these as skip/todo even when the body threw); a declared

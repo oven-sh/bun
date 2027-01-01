@@ -134,6 +134,7 @@ impl InstallCompletionsCommand {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn exec() -> Result<(), crate::Error> {
         // Fail silently on auto-update.
         let fail_exit_code = u32::from(!env_var::IS_BUN_AUTO_UPDATE.get().unwrap_or(false));

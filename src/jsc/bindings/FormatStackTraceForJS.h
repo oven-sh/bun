@@ -75,6 +75,8 @@ void ensureErrorHasStack(JSC::VM& vm, JSC::JSValue error);
 
 // JSC Host Functions - Error constructor methods
 JSC_DECLARE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionCaptureCallSites);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionCaptureStack);
 JSC_DECLARE_HOST_FUNCTION(errorConstructorFuncAppendStackTrace);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionDefaultErrorPrepareStackTrace);
 

@@ -5,6 +5,7 @@
 
 #include <JavaScriptCore/SamplingProfiler.h>
 #include <JavaScriptCore/VM.h>
+#include <JavaScriptCore/VMGroup.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/ScriptExecutable.h>
 #include <JavaScriptCore/SourceProvider.h>
@@ -86,6 +87,7 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, int64_t start
     }
 
     JSC::JSLockHolder jsLock(vm);
+    std::optional<JSC::StopOtherThreadsScope> stopOtherThreads { std::in_place, vm };
     JSC::DeferGC deferGC(vm);
 
     WTF::Vector<JSC::SamplingProfiler::StackTrace> stackTraces;
@@ -93,6 +95,7 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, int64_t start
         WTF::Locker locker { sampler->getLock() };
         stackTraces = sampler->releaseStackTraces();
     }
+    stopOtherThreads.reset();
 
     CpuProfileNodeImpl* root = makeRoot();
 

@@ -2441,6 +2441,23 @@ test.skipIf(totalmem() < 10 * 1024 ** 3)(
   30_000,
 );
 
+test.skipIf(totalmem() < 10 * 1024 ** 3)(
+  "a constructor whose name is too long for the word new does not abort the process",
+  async () => {
+    const src = `
+      function F() { this.error = new Error("m"); }
+      Object.defineProperty(F, "name", { value: "q".repeat(2 ** 31 - 2) });
+      console.log(new F().error.stack);
+      Error.prepareStackTrace = (_, [site]) => { try { return site.toString().length; } catch (e) { return e.name; } };
+      console.log(new F().error.stack);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "Error: m\nRangeError\n", stderr: "", exitCode: 0 });
+  },
+  30_000,
+);
+
 test.each([
   ["a Proxy", () => new Proxy({}, {})],
   ["a Proxy of an Error", () => new Proxy(new Error("target"), {})],

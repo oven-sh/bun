@@ -183,6 +183,8 @@ enum {
      * for connects, and ignored for TLS sockets: the handshake needs the reads, the owner pauses
      * those sockets itself. */
     LIBUS_SOCKET_OPEN_PAUSED = 256,
+    /* With LIBUS_LISTEN_REUSE_PORT, on Linux: see accept_turns.c. */
+    LIBUS_LISTEN_TAKE_TURNS = 512,
 };
 
 /* Library types publicly available */
@@ -409,6 +411,8 @@ struct us_listen_socket_t *us_socket_group_listen_fd(us_socket_group_r group,
     LIBUS_SOCKET_DESCRIPTOR fd, int backlog, int options, int socket_ext_size, int *error)
     __attribute__((nonnull(1, 8)));  /* ssl_ctx nullable */
 void us_listen_socket_close(struct us_listen_socket_t *ls) nonnull_fn_decl;
+/* Before a graceful close: opens the connections that it was handed. on_open must not close it. */
+void us_listen_socket_stop_taking_turns(struct us_listen_socket_t *ls) nonnull_fn_decl;
 
 /* SNI: the names outlive us_listen_socket_close() for the connections already
  * accepted. ssl_ctx is up_ref'd. The last registration of a name replaces the
@@ -603,6 +607,17 @@ void *us_socket_session_sink(us_socket_r s);
 /* Returns a new event loop with user data extension */
 struct us_loop_t *us_create_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
 
+/* It cannot fail, because it takes its descriptors with its first poll, or when it is opened. */
+struct us_loop_t *us_create_unopened_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
+#ifndef _WIN32
+int us_loop_try_open(us_loop_r loop);
+/* Undoes that for a loop without polls. Other threads may be waking it. One from us_create_loop stays open. */
+void us_loop_close_descriptors(us_loop_r loop);
+#endif
+/* For a loop without sockets. Until they are allocated again it can be woken or freed, but not run. */
+void us_loop_free_buffers(us_loop_r loop);
+void us_loop_allocate_buffers(us_loop_r loop);
+
 /* Frees the loop immediately */
 void us_loop_free(us_loop_r loop) nonnull_fn_decl;
 
@@ -729,6 +744,10 @@ struct us_socket_t *us_socket_close_fin_then_reset(us_socket_r s) nonnull_fn_dec
 /* For an owner that has sent its last byte: sends the FIN, drops input, and closes at the peer's FIN or after LIBUS_LINGER_SECONDS. close(2) over input that is unread or still arrives would reset the connection, and a reset can take what the peer hasn't read yet. No us_socket_timeout() moves that deadline. The owner of a plain socket only gets on_close. Over TLS it has to drop what comes ahead of the peer's close_notify. */
 /* Sooner if the peer is idle and a listener has run out of descriptors. */
 struct us_socket_t *us_socket_close_lingering(us_socket_r s) nonnull_fn_decl;
+int us_socket_is_lingering(us_socket_r s) nonnull_fn_decl;
+/* Gives `append` the bytes that have yet to go on the wire for the stream to end with `last`. Returns 0 if it has not got them all.
+ * The socket must send nothing afterwards: close it with us_internal_socket_close_raw. */
+int us_socket_take_output(us_socket_r s, const struct us_iovec_t *last, void *out, int (*append)(void *out, const struct us_iovec_t *bytes)) nonnull_fn_decl;
 /* The owner queued the end of the stream and calls us_socket_close_lingering once it is sent. Closing the group before that resets the connection. */
 void us_socket_set_owner_holds_tail(us_socket_r s) nonnull_fn_decl;
 

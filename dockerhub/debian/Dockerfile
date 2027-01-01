@@ -37,6 +37,7 @@ RUN apt-get update -qq \
     && curl "https://github.com/oven-sh/bun/releases/$release/bun-linux-$build.zip" \
       -fsSLO \
       --compressed \
+      --connect-timeout 10 \
       --retry 5 \
       || (echo "error: failed to download: $tag" && exit 1) \
     && printf '%s\n' \
@@ -57,6 +58,7 @@ RUN apt-get update -qq \
     && curl "https://github.com/oven-sh/bun/releases/$release/SHASUMS256.txt.asc" \
       -fsSLO \
       --compressed \
+      --connect-timeout 10 \
       --retry 5 \
       --retry-all-errors \
     && gpg --batch --assert-signer F3DCC08A8572C0749B3E18888EAB4D40A7B22B59 \

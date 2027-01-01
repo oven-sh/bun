@@ -23,6 +23,7 @@ let addAbortListener: $BunModules["internal/abort_listener"]["addAbortListener"]
 class Interface extends _Interface {
   question(query: string, options: { signal?: AbortSignal } = kEmptyObject) {
     return new Promise<string>((resolve, reject) => {
+      if (USES_THREADS) require("internal/threads").checkCaller(this, "A readline interface");
       let cb: (answer: string) => void = resolve;
 
       if (options?.signal) {

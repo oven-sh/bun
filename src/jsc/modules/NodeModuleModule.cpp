@@ -3,8 +3,10 @@
 #include "NodeModuleModule.h"
 #include "CodeGenerationFromStrings.h"
 #include "BunCompiledModules.h"
+#include "BunProcess.h"
 #include "ModuleGraph.h"
 #include "Path.h"
+#include "SharedNative.h"
 #include "WebCoreJSBuiltins.h"
 
 #include <JavaScriptCore/JSCInlines.h>
@@ -416,8 +418,8 @@ JSC_DEFINE_CUSTOM_GETTER(nodeModuleResolveFilename,
         PropertyName propertyName))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    if (globalObject->hasOverriddenModuleResolveFilenameFunction) [[unlikely]] {
-        return JSValue::encode(globalObject->m_moduleResolveFilenameOverride.get());
+    if (JSValue overrideHandler = globalObject->m_moduleResolveFilenameOverride.get()) [[unlikely]] {
+        return JSValue::encode(overrideHandler);
     }
     return JSValue::encode(
         globalObject->m_moduleResolveFilenameFunction.getInitializedOnMainThread(
@@ -429,6 +431,7 @@ JSC_DEFINE_CUSTOM_SETTER(setNodeModuleResolveFilename,
         EncodedJSValue thisValue, EncodedJSValue encodedValue,
         PropertyName propertyName))
 {
+    JSC::ModuleLocker moduleLocker;
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto value = JSValue::decode(encodedValue);
     bool isOriginal = false;
@@ -705,6 +708,7 @@ static JSValue getGlobalPathsObject(VM& vm, JSObject* moduleObject)
 // A wrapper that is not the default is a string compiled around every CommonJS module.
 static void setModuleWrapper(Zig::GlobalObject* global, JSC::ThrowScope& scope, String&& start, String&& end)
 {
+    JSC::ModuleLocker moduleLocker;
     bool isOverride = start != commonJSDefaultWrapperStart || end != commonJSDefaultWrapperEnd;
     // A compiled program that runs nothing but its own code compiles no module from text: the wrapper goes around nothing.
     if (isOverride && !Bun::isCodeGenerationDisallowedByCompiledProgram()) [[unlikely]] {
@@ -823,6 +827,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRunMain, (JSGlobalObject * globalObject, JSC:
 
     auto* promise = JSC::loadAndEvaluateModule(globalObject, key.string(), nullptr, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
+    if (isSpawnedThread(vm)) [[unlikely]] {
+        // The loader's promise counts as handled, and no Thread waits for it.
+        auto* report = JSFunction::create(vm, globalObject, 1, emptyString(), jsFunctionReportUncaughtException, ImplementationVisibility::Private);
+        promise->performPromiseThenExported(vm, globalObject, jsUndefined(), report, JSPromise::create(vm, globalObject->promiseStructure()));
+        RELEASE_AND_RETURN(scope, JSValue::encode(jsUndefined()));
+    }
     Bun__VirtualMachine__setOverrideModuleRunMainPromise(defaultGlobalObject(globalObject)->bunVM(), promise);
 
     return JSC::JSValue::encode(JSC::jsUndefined());
@@ -873,6 +883,7 @@ JSC_DEFINE_CUSTOM_SETTER(setModuleRunMain,
                 }
             }
         }
+        JSC::ModuleLocker moduleLocker;
         Bun__VirtualMachine__setOverrideModuleRunMain(globalObject->bunVM(), !isOriginal);
         globalObject->m_moduleRunMainFunction.set(
             lexicalGlobalObject->vm(), globalObject, value.asCell());
@@ -939,17 +950,31 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    // One thread at a time, or an older value could be stored over a newer one.
+    JSC::ModuleClaim claim;
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        claim.acquire(vm, Identifier::fromString(vm, "node:module.syncBuiltinESMExports"_s));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+
+    const auto isMocked = [&](const String& key) {
+        auto* mocks = defaultGlobalObject(globalObject)->onLoadPlugins.virtualModules.get();
+        return mocks && (mocks->contains(key) || mocks->contains(key.substring("node:"_s.length())));
+    };
+
     // The getters of a module can load other modules.
     MarkedArgumentBuffer records;
-    auto* mocks = defaultGlobalObject(globalObject)->onLoadPlugins.virtualModules.get();
-    for (auto& entry : testFileModuleLoader(defaultGlobalObject(globalObject))->moduleMap().values()) {
-        auto* record = entry->record() ? dynamicDowncast<SyntheticModuleRecord>(entry->record()) : nullptr;
-        if (!record || !record->moduleEnvironmentMayBeNull())
-            continue;
-        String key = record->moduleKey().string();
-        if (!key.startsWith("node:"_s) || (mocks && (mocks->contains(key) || mocks->contains(key.substring("node:"_s.length())))))
-            continue;
-        records.append(record);
+    {
+        JSC::ModuleLocker moduleLocker;
+        for (auto& entry : testFileModuleLoader(defaultGlobalObject(globalObject))->moduleMap().values()) {
+            auto* record = entry->recordOfAnyThread() ? dynamicDowncast<SyntheticModuleRecord>(entry->recordOfAnyThread()) : nullptr;
+            if (!record || !record->moduleEnvironmentMayBeNull())
+                continue;
+            String key = record->moduleKey().string();
+            if (!key.startsWith("node:"_s) || isMocked(key))
+                continue;
+            records.append(record);
+        }
     }
     if (records.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
@@ -981,6 +1006,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,
             RETURN_IF_EXCEPTION(scope, {});
             if (!value)
                 continue;
+            JSC::ModuleLocker moduleLocker;
+            // Another thread may have mocked it meanwhile.
+            if (JSC::threadsEnabled() && isMocked(record->moduleKey().string())) [[unlikely]]
+                break;
             moduleNamespace->overrideExportValue(globalObject, name, value);
             RETURN_IF_EXCEPTION(scope, {});
         }

@@ -5,10 +5,10 @@
 //! TODO: add a inspect method (under `Symbol.for("nodejs.util.inspect.custom")`).
 //! Requires updating bindgen.
 
-use core::cell::OnceCell;
 use core::ffi::c_int;
 use core::mem::{self, MaybeUninit};
 use core::net::{IpAddr, Ipv4Addr};
+use std::sync::OnceLock;
 
 use bun_core::ip_address::{self, IpText};
 use bun_core::{CStrRef, String as BunString, strings};
@@ -28,7 +28,9 @@ pub(crate) struct SocketAddress {
     /// - `.Empty` is used for default ipv4 and ipv6 addresses (`127.0.0.1` and `::`, respectively).
     ///
     /// @internal
-    _presentation: OnceCell<BunString>,
+    ///
+    /// Once there is a wrapper, only `"locked"` members use it.
+    _presentation: OnceLock<BunString>,
 }
 
 pub(crate) struct Options {
@@ -218,7 +220,7 @@ impl SocketAddress {
         if options.is_undefined() {
             return Ok(SocketAddress {
                 _addr: sockaddr::LOOPBACK_V4,
-                _presentation: OnceCell::from(BunString::EMPTY),
+                _presentation: OnceLock::from(BunString::EMPTY),
                 // ._presentation = WellKnownAddress::loopback_v4(),
             });
         }
@@ -233,7 +235,7 @@ impl SocketAddress {
         {
             return Ok(SocketAddress {
                 _addr: sockaddr::ANY_V6,
-                _presentation: OnceCell::from(BunString::EMPTY),
+                _presentation: OnceLock::from(BunString::EMPTY),
                 // ._presentation = WellKnownAddress::any_v6(),
             });
         }
@@ -297,7 +299,7 @@ impl SocketAddress {
 
         Ok(SocketAddress {
             _addr: addr,
-            _presentation: presentation.map_or_default(OnceCell::from),
+            _presentation: presentation.map_or_default(OnceLock::from),
         })
     }
 }
@@ -330,7 +332,7 @@ impl SocketAddress {
         // TODO: make sure casting doesn't swap byte order on us.
         SocketAddress {
             _addr: sockaddr::v4(port_.to_be(), u32::from_ne_bytes(addr)),
-            _presentation: OnceCell::new(),
+            _presentation: OnceLock::new(),
         }
     }
 
@@ -347,7 +349,7 @@ impl SocketAddress {
     ) -> SocketAddress {
         SocketAddress {
             _addr: sockaddr::v6(port_.to_be(), addr, flowinfo, scope_id),
-            _presentation: OnceCell::new(),
+            _presentation: OnceLock::new(),
         }
     }
 }
@@ -438,7 +440,7 @@ impl SocketAddress {
     /// ### TODO
     /// - replace `addressToString` in the dns module with this
     /// - use this impl in the server module
-    pub(crate) fn address(&self) -> &BunString {
+    fn address(&self) -> &BunString {
         self._presentation.get_or_init(|| self.fmt_presentation())
     }
 

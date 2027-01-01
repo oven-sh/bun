@@ -136,7 +136,11 @@ function urlParse(url: string | $Node.Url, parseQueryString?: boolean, slashesDe
   // Once-per-process and never from library code, matching node v26.3.0
   // lib/url.js urlParse. The latch stays unset on suppressed calls so a
   // later first-party caller still gets the warning, like node.
-  if (!urlParseWarned && !isInsideNodeModules(4)) {
+  if (
+    !urlParseWarned &&
+    !isInsideNodeModules(4) &&
+    !(USES_THREADS && require("internal/threads").hasWarned("DEP0169"))
+  ) {
     urlParseWarned = true;
     process.emitWarning(
       "`url.parse()` behavior is not standardized and prone to " +
@@ -504,8 +508,9 @@ const noEscapeAuth = new Int8Array([
 let hexTable: string[] | undefined;
 function getHexTable() {
   if (hexTable === undefined) {
-    hexTable = new Array(256);
-    for (let i = 0; i < 256; ++i) hexTable[i] = "%" + ((i < 16 ? "0" : "") + i.toString(16)).toUpperCase();
+    const table: string[] = new Array(256);
+    for (let i = 0; i < 256; ++i) table[i] = "%" + ((i < 16 ? "0" : "") + i.toString(16)).toUpperCase();
+    hexTable = table;
   }
   return hexTable;
 }
@@ -590,7 +595,11 @@ function getHostname(self: $Node.Url, rest: string, hostname: string, url: strin
       // If leftover starts with :, then it represents an invalid port.
       // But url.parse() is lenient about it for now.
       // Issue a warning and continue.
-      if (warnInvalidPort && code === Char.COLON) {
+      if (
+        warnInvalidPort &&
+        code === Char.COLON &&
+        !(USES_THREADS && require("internal/threads").hasWarned("DEP0170"))
+      ) {
         const detail = `The URL ${url} is invalid. Future versions of Node.js will throw an error.`;
         process.emitWarning(detail, "DeprecationWarning", "DEP0170");
         warnInvalidPort = false;

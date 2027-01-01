@@ -163,6 +163,21 @@ ObjectDefineProperty(IncomingMessage.prototype, "aborted", {
   },
 });
 
+// Before an empty object is stored, which the owner would then keep. To take it back would lose what the owner has put in it.
+const refuseAnotherThread = USES_THREADS
+  ? function (message: any) {
+      if (
+        $isProxyObject(message) ||
+        message[kRawHeaders] !== null ||
+        !require("internal/threads").isOfAnotherThread(message[kHeaderSource])
+      )
+        return;
+      // A trap or a getter of the program may read the headers.
+      for (let link = message; link !== null; link = $getPrototypeOf(link)) if ($isProxyObject(link)) return;
+      if (ObjectPrototypeLookupGetter.$call(message, "rawHeaders") === getRawHeaders) void message.rawHeaders;
+    }
+  : (undefined as never);
+
 // Materializes on first read from the bytes captured on the native handle
 // (takeRawHeaders). Assignment (the client path, or user code)
 // short-circuits materialization through the setter.
@@ -207,6 +222,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "headers", {
         const built = this[kHeaderSource]?.headersObject();
         if (built !== undefined) return (this[kHeaders] = built);
       }
+      if (USES_THREADS) refuseAnotherThread(this);
       dst = this[kHeaders] = {};
 
       const src = this.rawHeaders;
@@ -227,6 +243,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "headersDistinct", {
   __proto__: null,
   get: function () {
     if (!this[kHeadersDistinct]) {
+      if (USES_THREADS) refuseAnotherThread(this);
       this[kHeadersDistinct] = { __proto__: null };
 
       const src = this.rawHeaders;
@@ -306,6 +323,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "signal", {
 // underlying socket; the 'timeout' event itself reaches the request through
 // the server's socket timeout handling.
 IncomingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
+  if (USES_THREADS) require("internal/threads").checkCallerIfOwned(this, "An HTTP message");
   if (callback) this.on("timeout", callback);
   this.socket?.setTimeout(msecs);
   return this;
@@ -648,6 +666,37 @@ function matchKnownFields(field, lowercased?) {
   return matchKnownFields(field.toLowerCase(), true);
 }
 
+// What matchKnownFields() leaves in `matchedFieldFlag` when it answers `field`, which another thread may have overwritten.
+function flagOfField(field: string) {
+  switch (field) {
+    case "age":
+    case "host":
+    case "from":
+    case "etag":
+    case "server":
+    case "referer":
+    case "expires":
+    case "location":
+    case "user-agent":
+    case "retry-after":
+    case "content-type":
+    case "max-forwards":
+    case "authorization":
+    case "last-modified":
+    case "content-length":
+    case "if-modified-since":
+    case "proxy-authorization":
+    case "if-unmodified-since":
+      return kFieldUnique;
+    case "cookie":
+      return kFieldCookie;
+    case "set-cookie":
+      return kFieldSetCookie;
+    default:
+      return kFieldList;
+  }
+}
+
 // Add the given (field, value) pair to the message
 //
 // Per RFC2616, section 4.2 it is acceptable to join multiple instances of the
@@ -664,7 +713,7 @@ function matchKnownFields(field, lowercased?) {
 IncomingMessage.prototype._addHeaderLine = _addHeaderLine;
 function _addHeaderLine(this: any, field, value, dest) {
   field = matchKnownFields(field);
-  const flag = matchedFieldFlag;
+  const flag = USES_THREADS ? flagOfField(field) : matchedFieldFlag;
   if (flag === kFieldList || flag === kFieldCookie) {
     // Make a delimited list
     if (typeof dest[field] === "string") {

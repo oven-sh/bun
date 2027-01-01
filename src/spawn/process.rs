@@ -152,7 +152,7 @@ impl From<EventLoopHandle> for OwnerLoop {
         match handle {
             EventLoopHandle::Js { owner } => Self::Js {
                 owner,
-                poster: owner.js_poster(),
+                poster: owner.poster_to_owner(),
             },
             EventLoopHandle::Mini(mini) => Self::Mini(mini),
         }
@@ -277,11 +277,13 @@ impl Process {
     #[cfg(unix)]
     #[must_use]
     pub fn wait_posix(&self, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
+        let blocking = sync_.then(bun_core::js_threads::Blocking::enter);
         let waitpid_result = posix_spawn::wait4(
             self.pid,
             if sync_ { 0 } else { libc::WNOHANG },
             Some(rusage),
         );
+        drop(blocking);
         self.on_wait_pid(&waitpid_result)
     }
 
@@ -562,6 +564,14 @@ impl Process {
         }
     }
 
+    /// [`Self::kill`] for a child that has just been spawned, which nothing can have reaped.
+    pub fn kill_before_watching(&self, signal: u8) -> Maybe<()> {
+        #[cfg(unix)]
+        return self.send_signal(signal);
+        #[cfg(windows)]
+        return self.kill(signal);
+    }
+
     pub fn kill(&self, signal: u8) -> Maybe<()> {
         // It takes no signal anymore, and something else may have reaped it.
         #[cfg(target_os = "macos")]
@@ -776,7 +786,11 @@ impl Process {
 
     fn wait_windows(self: &RefPtr<Self>, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         let timeout_ms = if sync_ { w::INFINITE } else { 0 };
-        if w::kernel32::WaitForSingleObject(self.os_handle()?, timeout_ms) == w::WAIT_OBJECT_0 {
+        let handle = self.os_handle()?;
+        let blocking = sync_.then(bun_core::js_threads::Blocking::enter);
+        let waited = w::kernel32::WaitForSingleObject(handle, timeout_ms);
+        drop(blocking);
+        if waited == w::WAIT_OBJECT_0 {
             return self.collect_exit(rusage);
         }
         let err = self.watch_windows().err()?;
@@ -871,12 +885,15 @@ pub mod waiter_thread_posix {
 
     pub struct NewQueue<T: ProcessLike> {
         pub(crate) queue: ConcurrentQueue<T>,
+        /// Entries in `queue` and in the waiter thread's `active`, plus the threads of `reap_on_thread`. Each counts until its exit is posted.
+        pub(crate) watched: AtomicU32,
     }
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) const fn new() -> Self {
             Self {
                 queue: ConcurrentQueue::new(),
+                watched: AtomicU32::new(0),
             }
         }
     }
@@ -978,6 +995,7 @@ pub mod waiter_thread_posix {
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) fn append(&self, process: RefPtr<T>) {
+            self.watched.fetch_add(1, Ordering::SeqCst);
             self.queue.push(Box::new(TaskQueueEntry {
                 process: SendPtr(process),
                 next: bun_threading::Link::new(),
@@ -1004,6 +1022,7 @@ pub mod waiter_thread_posix {
                     }
                     post_wait_result(active.remove(i), result, &rusage);
                 }
+                self.watched.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -1053,6 +1072,8 @@ pub mod waiter_thread_posix {
     pub(crate) fn reap_on_thread(process: RefPtr<Process>) -> Result<(), std::io::Error> {
         let pid = process.pid;
         let process = SendPtr(process);
+        let watched = &INSTANCE.js_process.watched;
+        watched.fetch_add(1, Ordering::SeqCst);
         let thread = std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(move || {
@@ -1060,6 +1081,10 @@ pub mod waiter_thread_posix {
                 let mut rusage = rusage_zeroed();
                 let result = posix_spawn::wait4(pid, 0, Some(&mut rusage));
                 post_wait_result(process.get(), result, &rusage);
+                watched.fetch_sub(1, Ordering::SeqCst);
+            })
+            .inspect_err(|_| {
+                watched.fetch_sub(1, Ordering::SeqCst);
             })?;
         drop(thread); // detach
         Ok(())
@@ -1083,6 +1108,11 @@ pub mod waiter_thread_posix {
         #[inline]
         pub(crate) fn should_use_waiter_thread() -> bool {
             bun_spawn_sys::waiter_thread_flag::get()
+        }
+
+        /// True while any thread's child has an exit still to post. After `false`, the caller must still check its task queue.
+        pub fn is_watching() -> bool {
+            INSTANCE.js_process.watched.load(Ordering::SeqCst) > 0
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]

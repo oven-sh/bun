@@ -13,7 +13,7 @@ impl Expect {
         let Some(utils) = ExpectMatcherUtils::from_js(&utils_value) else { return Ok(None) };
 
         let file = Jest::file_generation();
-        let same_file = utils.testers_file.replace(file) == file;
+        let same_file = global.bun_vm().is_js_thread() || utils.testers_file.replace(file) == file;
         let Some(testers) = js::equality_testers_get_cached(utils_value) else { return Ok(None) };
         if same_file || !utils.testers_of_file.get().contains(&true) {
             return Ok(Some(testers));

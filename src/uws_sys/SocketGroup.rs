@@ -11,11 +11,13 @@ use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
-use bun_core::{ZBox, ZStr};
+use bun_core::{Fd, ZBox, ZStr};
 
+use crate::web_socket::{AnyWebSocket, c::uws_socket_next};
 use crate::{
-    ConnectingSocket, InternalSocket, LIBUS_SOCKET_DESCRIPTOR, ListenSocket, Loop,
-    NewSocketHandler, OwnedListenSocket, SocketKind, SslCtx, us_bun_verify_error_t, us_socket_t,
+    CloseCode, ConnectingSocket, InternalSocket, LIBUS_SOCKET_DESCRIPTOR, ListenSocket, Loop,
+    NewSocketHandler, OwnedListenSocket, SocketKind, SslCtx, UsIoVec, us_bun_verify_error_t,
+    us_socket_t,
 };
 
 /// The size of the ext of every socket that Rust opens, accepts or adopts.
@@ -148,6 +150,15 @@ impl SocketGroup {
 
     pub fn has_sockets(&self) -> bool {
         !self.head_sockets.get().is_null()
+    }
+
+    /// Not to be kept across a tick of the loop.
+    pub fn closing_sockets(&self) -> Vec<ClosingSocket<'_>> {
+        // SAFETY: a socket that is linked in a group is alive.
+        let get = |socket: *mut us_socket_t| unsafe { socket.as_ref() };
+        core::iter::successors(get(self.head_sockets.get()), |it| get(uws_socket_next(it)))
+            .filter_map(ClosingSocket::new)
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -327,6 +338,18 @@ unsafe extern "C" {
         ext: *mut c_void,
     );
     fn us_socket_group_deinit(group: *const SocketGroup);
+    safe fn us_socket_is_lingering(socket: &us_socket_t) -> c_int;
+    fn us_socket_take_output(
+        socket: &us_socket_t,
+        last: &UsIoVec<'_>,
+        out: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, &UsIoVec<'_>) -> c_int,
+    ) -> c_int;
+    fn us_internal_socket_close_raw(
+        socket: &us_socket_t,
+        code: CloseCode,
+        reason: *mut c_void,
+    ) -> *mut us_socket_t;
     /// SAFETY: the owners of the listen sockets drop them before the tick ends.
     pub fn us_socket_group_close_all(group: *const SocketGroup);
     fn us_socket_group_close_all_ex(
@@ -397,4 +420,64 @@ unsafe extern "C" {
         options: c_int,
         ipc: c_int,
     ) -> *mut us_socket_t;
+}
+
+/// A connection of an HTTP server that has been closed gracefully and waits for its peer. It calls no more script.
+pub struct ClosingSocket<'a> {
+    socket: &'a us_socket_t,
+    web_socket: Option<&'a AnyWebSocket>,
+}
+
+impl<'a> ClosingSocket<'a> {
+    fn new(socket: &'a us_socket_t) -> Option<Self> {
+        let (web_socket, is_closing) = match socket.kind() {
+            SocketKind::UwsWs | SocketKind::UwsWsTls => {
+                // SAFETY: it has that kind.
+                let ws = unsafe { AnyWebSocket::from_us_socket(socket.as_mut_ptr()) };
+                (Some(ws), ws.is_closing())
+            }
+            // HTTP/2 is `Dynamic`.
+            SocketKind::UwsHttp | SocketKind::UwsHttpTls | SocketKind::Dynamic => {
+                (None, us_socket_is_lingering(socket) != 0)
+            }
+            _ => return None,
+        };
+        is_closing.then_some(Self { socket, web_socket })
+    }
+
+    /// None if it has been closed since.
+    pub fn fd(&self) -> Option<Fd> {
+        (!self.socket.is_closed()).then(|| self.socket.get_fd())
+    }
+
+    /// See `us_socket_take_output`. [`close`](Self::close) must follow.
+    pub fn take_output(&self) -> Option<Vec<u8>> {
+        unsafe extern "C" fn append(out: *mut c_void, bytes: &UsIoVec<'_>) -> c_int {
+            // SAFETY: it is `out` below.
+            let (out, bytes) = (unsafe { &mut *out.cast::<Vec<u8>>() }, bytes.as_slice());
+            if out.try_reserve(bytes.len()).is_err() {
+                return 0;
+            }
+            out.extend_from_slice(bytes);
+            1
+        }
+        let mut out = Vec::<u8>::new();
+        // SAFETY: the call leaves the buffer alone, and only `append` uses `out`.
+        let is_whole = unsafe {
+            let last = UsIoVec::new(self.web_socket.map_or(&[], |ws| ws.buffered_bytes()));
+            us_socket_take_output(self.socket, &last, (&raw mut out).cast(), append)
+        };
+        (is_whole != 0).then_some(out)
+    }
+
+    /// Only closes the descriptor if a copy of that has all the output. Otherwise it resets the connection.
+    pub fn close(self, has_copy: bool) {
+        let code = if has_copy {
+            CloseCode::normal
+        } else {
+            CloseCode::failure
+        };
+        // SAFETY: the reason may be null.
+        unsafe { us_internal_socket_close_raw(self.socket, code, ptr::null_mut()) };
+    }
 }

@@ -98,6 +98,15 @@ public:
         return getLazyLoop();
     }
 
+    static Loop *createUnopened() {
+        return ((Loop *) us_create_unopened_loop(preCb, postCb, sizeof(LoopData)))->init();
+    }
+
+    /* The caller keeps the loop that the thread had. */
+    static void set(Loop *loop) {
+        getLazyLoop() = loop;
+    }
+
     /* Like get(), but null with errno set if the loop cannot be created. */
     static Loop *tryGet() {
         if (!getLazyLoop()) {

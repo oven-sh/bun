@@ -79,19 +79,21 @@ function dataProperty(value: unknown, enumerable: boolean): PropertyDescriptor {
   return { __proto__: null, value, writable: true, enumerable, configurable: true } as PropertyDescriptor;
 }
 
+const NOT_OVERRIDDEN = {};
+
 function windowProperty(win: any, key: string): PropertyDescriptor {
   const initial = win[key];
   const first = key.$charCodeAt(0);
   const bound = typeof initial === "function" && first >= 97 /* a */ && first <= 122 /* z */ && initial.bind(win);
-  let isOverridden = false;
-  let override: unknown;
+  // No flag beside it: a Thread could see that before the value.
+  let override: unknown = NOT_OVERRIDDEN;
   return {
     __proto__: null,
     get() {
-      return isOverridden ? override : bound || win[key];
+      const value = override;
+      return value === NOT_OVERRIDDEN ? bound || win[key] : value;
     },
     set(value) {
-      isOverridden = true;
       override = value;
       // Read-only window properties like `document` throw here. The override on globalThis still applies.
       try {
@@ -685,7 +687,9 @@ function forwarder(key: string) {
     descriptor = {
       __proto__: null,
       get() {
-        if (currentWindowProperties) return currentWindowProperties.$get(key)?.get?.$call(this);
+        // Read once: a Thread can get here while the next file is set up.
+        const properties = currentWindowProperties;
+        if (properties) return properties.$get(key)?.get?.$call(this);
         const original = originalDescriptors.$get(key);
         return original?.get ? original.get.$call(this) : original?.value;
       },

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20b231d3ac06f49b0bc42d984313e9160654655c50e9808bf8a5f60a08ae1e82.
+// Written against that file with the SHA-256 7fd9e64332fa1c2e2194e3f3a7264012e0b49fc69639847e87248372f485f626.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -148,6 +148,13 @@ function onceWithError(callback: $Node.ErrorCallback | undefined): $Node.ErrorCa
   return function (this: unknown, error?: Error | null) {
     const fn = callback;
     if (fn === undefined) return;
+    if (IS_COMPILED_AHEAD_OF_TIME && USES_THREADS) {
+      $lockForLibrary(fn);
+      const wasCalledMeanwhile = callback === undefined;
+      callback = undefined;
+      $unlockForLibrary(fn);
+      if (wasCalledMeanwhile) return;
+    }
     callback = undefined;
     if (arguments.length === 0) fn.$call(this);
     else fn.$call(this, error);
@@ -310,6 +317,14 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
   // null means "finished without error": invoke with no error argument at all,
   // not an explicit null/undefined.
   const invokeImmediate = () => {
+    // An end that is withheld looks like one that is over.
+    if (USES_THREADS && immediateResult === null && (stream as any).$abortSignals) {
+      const lookAgain = () => {
+        immediateResult = getEosErrored(stream);
+        invokeImmediate();
+      };
+      if (require("internal/threads").putsOff(stream, lookAgain)) return;
+    }
     if (immediateResult === null) {
       callback!.$call(stream);
     } else {
@@ -453,6 +468,7 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
       disposable[SymbolDispose]();
       originalCallback.$apply(stream, args);
     });
+    if (USES_THREADS) callback = require("internal/threads").unlessAbortIsDue(signal, callback);
   }
 
   return cleanup;
@@ -483,6 +499,7 @@ function eosWeb(stream: ReadableStream | WritableStream, options: EosOptions, ca
         disposable[SymbolDispose]();
         originalCallback.$apply(stream, args);
       });
+      if (USES_THREADS) callback = require("internal/threads").unlessAbortIsDue(signal, callback);
     }
   }
   const resolverFn = (...args: [error?: Error | null]) => {
@@ -507,6 +524,7 @@ function finished(stream: $Node.AnyStream | ReadableStream | WritableStream, opt
     autoCleanup = opts.cleanup;
   }
   return new Promise<void>((resolve, reject) => {
+    if (USES_THREADS) require("internal/threads").checkForFinished(stream);
     const cleanup = eos(stream, opts, err => {
       if (autoCleanup) {
         cleanup();

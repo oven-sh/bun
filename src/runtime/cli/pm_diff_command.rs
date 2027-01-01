@@ -72,6 +72,7 @@ struct Tree {
 
 /// `original_cwd` is the folder the user ran the command from; inside a workspace the manager has since `chdir`ed
 /// to its root, so relative paths and the no-argument form resolve against it.
+#[optimize(size)]
 pub(crate) fn exec(
     pm: &mut PackageManager,
     positionals: &[&[u8]],
@@ -505,6 +506,7 @@ impl Drop for Status {
     }
 }
 
+#[optimize(size)]
 fn materialize(
     pm: &mut PackageManager,
     spec: &Spec,
@@ -1556,6 +1558,7 @@ fn compare_all(
 }
 
 /// Decides what changed between the two sides of a file, and renders it.
+#[optimize(size)]
 fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads: Threads) {
     let FileChange { path, old, new, .. } = *change;
     let [old_binary, new_binary] = [old, new].map(|side| side.map(|side| is_binary(path, side)));
@@ -1875,6 +1878,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     }
 }
 
+#[optimize(size)]
 fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
     let style = Style::detect(flags);
     let mut changes: Vec<FileChange> = Vec::new();
@@ -2324,6 +2328,7 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
 }
 
 /// The changes worth a second look, as colour-tagged strings (user text already escaped).
+#[optimize(size)]
 fn collect_notes(
     left: &Tree,
     right: &Tree,

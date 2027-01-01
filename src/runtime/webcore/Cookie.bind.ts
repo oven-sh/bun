@@ -35,6 +35,9 @@ const creates = { returns: b.self, configurable: false } as const;
 
 export const Cookie = b.class({
   rustPath: "crate::webcore::Cookie",
+  threads: "locked",
+  ownLock: true,
+  ownerMayMove: true,
   webIDL: true,
   jsType: "WebCore::JSAsJSONType",
   outlivesFeature: true,
@@ -80,6 +83,9 @@ const iterates = { returns: b.instance(() => CookieMapIterator), capability: "he
 
 export const CookieMap = b.class({
   rustPath: "crate::webcore::CookieMap",
+  threads: "locked",
+  ownLock: true,
+  ownerMayMove: true,
   webIDL: true,
   jsType: "WebCore::JSAsJSONType",
   outlivesFeature: true,
@@ -103,6 +109,8 @@ export const CookieMap = b.class({
 
 export const CookieMapIterator = b.class({
   rustPath: "crate::webcore::CookieMapIterator",
+  threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   className: "CookieMap Iterator",
   prototypeBase: "Iterator",

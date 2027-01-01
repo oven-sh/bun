@@ -397,6 +397,7 @@ impl Tracer<'_, '_, '_> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn find_handovers(&mut self, links: &Links<'_>) -> Handovers {
         let (tree, hir) = (self.tree, self.tree.hir);
         let mut handovers = Vec::new();

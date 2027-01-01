@@ -403,6 +403,7 @@ impl UpdateInteractiveCommand {
         Self::save_package_json(package_json, package_json_path, log)
     }
 
+    #[optimize(size)]
     fn update_interactive(
         ctx: Command::Context,
         original_cwd: &[u8],
@@ -912,6 +913,7 @@ impl UpdateInteractiveCommand {
     }
 
     /// Returns false if the user cancelled.
+    #[optimize(size)]
     fn process_multi_select(
         state: &mut MultiSelectState<'_>,
         initial_terminal_size: TerminalSize,

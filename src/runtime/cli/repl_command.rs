@@ -82,6 +82,7 @@ impl ReplCommand {
             ..Default::default()
         };
         let vm = VirtualMachine::init(ctx.log, options)?;
+        jsc::js_threads::runner::IS_REPL.store(true, core::sync::atomic::Ordering::Relaxed);
 
         vm.preload.set(core::mem::take(&mut ctx.preloads));
         vm.dns_result_order.set(dns_order as u8);

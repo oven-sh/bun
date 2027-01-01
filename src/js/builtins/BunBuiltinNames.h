@@ -40,9 +40,11 @@ using namespace JSC;
     macro(WritableStreamDefaultWriter) \
     macro(_events) \
     macro(abort) \
+    macro(abortSignals) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(asymmetricMatch) \
+    macro(asyncContextOfThisThread) \
     macro(atimeMs) \
     macro(attributes) \
     macro(autoAllocateChunkSize) \
@@ -66,6 +68,7 @@ using namespace JSC;
     macro(data) \
     macro(decode) \
     macro(defaultTimeout) \
+    macro(defineIfStillLazy) \
     macro(dest) \
     macro(detail) \
     macro(dirname) \
@@ -96,6 +99,7 @@ using namespace JSC;
     macro(globScan) \
     macro(globScanSync) \
     macro(handleEvent) \
+    macro(hashOfProperty) \
     macro(headers) \
     macro(highWaterMark) \
     macro(host) \
@@ -105,7 +109,6 @@ using namespace JSC;
     macro(ignoresNonReadEvents) \
     macro(importer) \
     macro(inherits) \
-    macro(initialExports) \
     macro(internal) \
     macro(internalMessage) \
     macro(internalModuleRegistry) \
@@ -144,12 +147,13 @@ using namespace JSC;
     macro(nodeType) \
     macro(normalize) \
     macro(onClose) \
-    macro(onDrain) \
     macro(onEndCallbacks) \
+    macro(opensUnrefed) \
     macro(originalColumn) \
     macro(originalLine) \
     macro(overridableRequire) \
     macro(ownReadableState) \
+    macro(owningThread) \
     macro(parse) \
     macro(path) \
     macro(paths) \
@@ -195,9 +199,11 @@ using namespace JSC;
     macro(storage) \
     macro(stream) \
     macro(syscall) \
+    macro(takesLateCalls) \
     macro(text) \
     macro(textDecoderStreamDecoder) \
     macro(textEncoderStreamEncoder) \
+    macro(threadBehindStandIn) \
     macro(toClass) \
     macro(toNamespacedPath) \
     macro(traceRequire) \
@@ -205,6 +211,7 @@ using namespace JSC;
     macro(type) \
     macro(updateRef) \
     macro(url) \
+    macro(usesThreads) \
     macro(vmErrorDecorated) \
     macro(warning) \
     macro(webStreamClosedPromise) \
@@ -220,13 +227,16 @@ using namespace JSC;
 // Among the names above: those that only src/js reads and writes, never native code. A property under one of them is an
 // ordinary property that nothing lists: a Proxy reads and writes it on its target, without a trap. Keep this list sorted.
 #define BUN_MODULE_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(macro) \
+    macro(abortSignals) \
     macro(exchange) \
     macro(ignoresNonReadEvents) \
     macro(isOpen) \
     macro(isPrepared) \
     macro(ownReadableState) \
+    macro(owningThread) \
     macro(requestListener) \
-    macro(resumeUnlessFlowing)
+    macro(resumeUnlessFlowing) \
+    macro(takesLateCalls)
 
 class BunBuiltinNames {
     WTF_MAKE_NONCOPYABLE(BunBuiltinNames);

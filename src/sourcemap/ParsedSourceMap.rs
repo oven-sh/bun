@@ -1,17 +1,13 @@
-use core::ffi::c_void;
 use core::fmt;
 use std::borrow::Cow;
-
-use bun_core::LosslessFrom;
+use std::sync::Arc;
 
 use crate::Ordinal;
 use crate::internal_source_map::ObjectBrace;
 
 use crate::mapping;
 use crate::vlq::VLQ;
-use crate::{
-    InternalSourceMap, Mapping, ParseUrl, ParseUrlResultHint, SourceMapLoadHint, SourceProvider,
-};
+use crate::{InternalSourceMap, Mapping, RegisteredSource, SourceMapLoadHint};
 
 /// ParsedSourceMap can be acquired by different threads via the thread-safe
 /// source map store (SavedSourceMap), so the reference count must be thread-safe.
@@ -30,10 +26,14 @@ pub struct ParsedSourceMap {
     /// a handle to the underlying source provider is stored, along with a
     /// load hint recording whether the map is known to be inline or external.
     ///
-    /// Source contents are large, we don't preserve them in memory. This has
+    /// Source contents are large, we don't preserve them in memory once they
+    /// are decoded. This has
     /// the downside of repeatedly re-decoding sourcemaps if multiple errors
     /// are emitted (specifically with Bun.inspect / unhandled; the ones that
     /// rely on source contents)
+    ///
+    /// For a bundled file this shares the text of the module, with an inline map in it, which
+    /// `memory_cost()` does not count.
     pub underlying_provider: SourceContentPtr,
 
     /// Set for a map of the standalone module graph: what its source code is read from.
@@ -52,113 +52,29 @@ impl Default for ParsedSourceMap {
     }
 }
 
-/// Type-erased `get_source_map` dispatch for a provider handle stored in a
-/// [`SourceContentPtr`]: one monomorphization of [`erased_get_source_map`]
-/// per [`SourceProvider`] impl. The handle round-trips as a plain pointer
-/// without this module naming any concrete provider type.
-type ErasedGetSourceMap = unsafe fn(
-    provider: *mut c_void,
-    source_filename: &[u8],
-    load_hint: SourceMapLoadHint,
-    result: ParseUrlResultHint,
-) -> Option<ParseUrl>;
-
-/// # Safety
-/// `provider` must be the pointer packed by
-/// [`SourceContentPtr::from_source_provider`] for the same `P`, still live.
-unsafe fn erased_get_source_map<P: SourceProvider>(
-    provider: *mut c_void,
-    source_filename: &[u8],
-    load_hint: SourceMapLoadHint,
-    result: ParseUrlResultHint,
-) -> Option<ParseUrl> {
-    // SAFETY: caller contract — `provider` originates from
-    // `SourceContentPtr::from_source_provider::<P>`, so it is a live
-    // `*const P` for the duration of this call.
-    let provider = unsafe { &*provider.cast::<P>() };
-    crate::get_source_map_impl(provider, source_filename, load_hint, result)
-}
-
-/// An erased source provider: the raw FFI handle plus the `get_source_map`
-/// dispatch monomorphized for its concrete type. Recovered from a
-/// [`SourceContentPtr`], or stored whole where the pair must travel
-/// together (`bun_jsc::SavedSourceMap`'s provider entries).
-#[derive(Clone, Copy)]
-pub struct AnySourceProvider {
-    ptr: *mut c_void,
-    get_source_map: ErasedGetSourceMap,
-}
-
-impl AnySourceProvider {
-    /// Erases a provider handle. Like [`SourceContentPtr::from_source_provider`],
-    /// `p` must stay live for as long as the returned value (or any copy of
-    /// it) is dispatched through.
-    pub fn new<P: SourceProvider>(p: *const P) -> AnySourceProvider {
-        AnySourceProvider {
-            ptr: p.cast_mut().cast::<c_void>(),
-            get_source_map: erased_get_source_map::<P>,
-        }
-    }
-
-    pub fn ptr(&self) -> *mut c_void {
-        self.ptr
-    }
-
-    pub fn get_source_map(
-        &self,
-        source_filename: &[u8],
-        load_hint: SourceMapLoadHint,
-        result: ParseUrlResultHint,
-    ) -> Option<ParseUrl> {
-        // SAFETY: `ptr` and `get_source_map` were packed together by
-        // `SourceContentPtr::from_source_provider`; the provider FFI handle
-        // outlives any `ParsedSourceMap` that stores it, so it is valid for
-        // the duration of this call.
-        unsafe { (self.get_source_map)(self.ptr, source_filename, load_hint, result) }
-    }
-}
-
-/// A provider handle (stored as a raw address in `data`), the erased
-/// `get_source_map` dispatch for its concrete type, and a load hint.
-#[derive(Copy, Clone)]
-pub struct SourceContentPtr {
-    data: u64,
-    load_hint: SourceMapLoadHint,
-    get_source_map: Option<ErasedGetSourceMap>,
-}
+/// A source and a load hint.
+pub struct SourceContentPtr(Option<(Arc<RegisteredSource>, SourceMapLoadHint)>);
 
 impl SourceContentPtr {
-    pub(crate) const NONE: SourceContentPtr = SourceContentPtr {
-        data: 0,
-        load_hint: SourceMapLoadHint::None,
-        get_source_map: None,
-    };
+    pub(crate) const NONE: SourceContentPtr = SourceContentPtr(None);
 
-    #[inline]
-    pub(crate) fn load_hint(self) -> SourceMapLoadHint {
-        self.load_hint
+    pub(crate) fn new(
+        provider: Arc<RegisteredSource>,
+        load_hint: SourceMapLoadHint,
+    ) -> SourceContentPtr {
+        SourceContentPtr(Some((provider, load_hint)))
     }
 
     #[inline]
-    pub(crate) fn set_load_hint(&mut self, hint: SourceMapLoadHint) {
-        self.load_hint = hint;
-    }
-
-    /// Pack a provider handle. [`Self::provider`] recovers it together with
-    /// the `get_source_map` dispatch for `P`.
-    pub fn from_source_provider<P: SourceProvider>(p: *const P) -> SourceContentPtr {
-        SourceContentPtr {
-            data: u64::lossless_from(p as usize),
-            load_hint: SourceMapLoadHint::None,
-            get_source_map: Some(erased_get_source_map::<P>),
+    pub(crate) fn load_hint(&self) -> SourceMapLoadHint {
+        match self.0 {
+            Some((_, load_hint)) => load_hint,
+            None => SourceMapLoadHint::None,
         }
     }
 
-    pub fn provider(self) -> Option<AnySourceProvider> {
-        Some(AnySourceProvider {
-            ptr: self.data as usize as *mut c_void,
-            get_source_map: self.get_source_map?,
-        })
+    pub fn provider(&self) -> Option<&Arc<RegisteredSource>> {
+        self.0.as_ref().map(|(provider, _)| provider)
     }
 }
 

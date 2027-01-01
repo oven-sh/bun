@@ -10,9 +10,10 @@ use bun_jsc::bindgen::{
     IntoError as _, JsHeap, JsLocal, JsNewTarget, JsPayload as _, JsScope, JsWrapper, Result,
 };
 use bun_jsc::js_object::Identifier;
+use bun_jsc::js_threads::SharedStateLock;
 use bun_jsc::webcore::webidl::{self, IterationKind, Pair, Removed, StringType};
 use bun_jsc::{JSArray, JSGlobalObject, JSObject, JSString, JsResult};
-use bun_ptr::{CellRefCounted, RefPtr};
+use bun_ptr::{RefPtr, SharedRefCount, SharedRefCounted};
 use bun_url::uri_component;
 use bun_uws::AnyResponse;
 
@@ -52,15 +53,12 @@ impl Cookies {
     }
 
     /// `f` gets the name and the value at `index`, or after the deleted cookies that are there.
-    fn next<R>(
-        &self,
-        index: &Cell<usize>,
-        f: impl FnOnce(&WTFString, &WTFString) -> R,
-    ) -> Option<R> {
+    fn next<R>(&self, index: &Cell<usize>, f: impl Fn(&WTFString, &WTFString) -> R) -> Option<R> {
         while let Some(cookie) = self.modified.get(index.get()) {
             index.update(|it| it + 1);
-            if cookie.has_value() {
-                return Some(cookie.with_value(|it| f(&cookie.name, it)));
+            let result = cookie.with_value(|it| (it.length() > 0).then(|| f(&cookie.name, it)));
+            if result.is_some() {
+                return result;
             }
         }
         let (name, value) = self.original.get(index.get() - self.modified.len())?;
@@ -131,9 +129,11 @@ fn convert_record<'a>(
 }
 
 /// To release a string can run the finalizer of an addon, so none is while the cell is borrowed.
-#[derive(CellRefCounted)]
+#[derive(SharedRefCounted)]
 struct SharedCookies {
-    ref_count: Cell<u32>,
+    ref_count: SharedRefCount,
+    /// A member of `CookieMap` is called with it.
+    lock: SharedStateLock,
     cookies: RefCell<Cookies>,
 }
 
@@ -154,6 +154,7 @@ impl CookieMapRef {
     }
 
     pub(crate) fn write(&self, global: &JSGlobalObject, response: AnyResponse) -> JsResult<()> {
+        let _locker = self.0.lock.lock();
         let mut header = Vec::new();
         let result = self.borrow().modified.iter().try_for_each(|cookie| {
             cookie.serialize(&mut |length, write| {
@@ -175,9 +176,16 @@ pub(crate) struct CookieMap {
 
 impl CookieMap {
     fn new(cookies: Cookies) -> Self {
-        let (ref_count, cookies) = (Cell::new(1), RefCell::new(cookies));
-        let cookies = CookieMapRef(RefPtr::new(SharedCookies { ref_count, cookies }));
+        let cookies = CookieMapRef(RefPtr::new(SharedCookies {
+            ref_count: SharedRefCount::init(),
+            lock: SharedStateLock::new(),
+            cookies: RefCell::new(cookies),
+        }));
         Self { cookies }
+    }
+
+    pub(crate) fn own_lock(&self) -> &SharedStateLock {
+        &self.cookies.0.lock
     }
 
     fn with_original(original: BabyVec<Pair>) -> Self {

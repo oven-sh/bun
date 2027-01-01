@@ -1,6 +1,6 @@
 // A scripted stand-in for mDNSResponder. libsystem_dnssd connects to $DNSSD_UDS_PATH when it is set.
 //
-//   bun mdnsresponder-fixture.ts <socket path> <answers JSON> <client script>
+//   bun mdnsresponder-fixture.ts <socket path> <answers JSON> <client script> [flags of the client]
 //
 // Runs the client script in a child Bun, answers its queries from `answers`, and after the client has
 // gone prints every request it made as one line of JSON. The client's own stdout comes first.
@@ -18,11 +18,13 @@ export type Answer = {
   ttl?: number;
   /** Held back until a query for this name arrives. */
   after?: string;
+  /** A query with kDNSServiceFlagsSuppressUnusable gets kDNSServiceErr_NoSuchRecord instead. */
+  unusable?: boolean;
 };
 /** Keyed by `${name} ${rrtype}`. A query with no entry gets kDNSServiceErr_NoSuchRecord. */
 export type Answers = Record<string, Answer[]>;
 
-const [socketPath, answersJSON, clientScript] = process.argv.slice(2);
+const [socketPath, answersJSON, clientScript, ...clientFlags] = process.argv.slice(2);
 const answers: Answers = JSON.parse(answersJSON);
 
 const { symbols: libc } = dlopen("libSystem.B.dylib", {
@@ -47,6 +49,7 @@ const QUERY_REPLY = 68;
 const ADDRINFO_REPLY = 72;
 
 const FLAGS_ADD = 0x2;
+const FLAGS_SUPPRESS_UNUSABLE = 0x8000;
 const ERR_NO_SUCH_RECORD = -65554;
 const ERR_UNSUPPORTED = -65544;
 const TYPE_A = 1;
@@ -89,9 +92,11 @@ function receive(fd: number) {
   return { bytes: Buffer.from(data.subarray(0, Math.max(n, 0))), fds };
 }
 
-function reply(op: number, context: Buffer, name: string, qtype: number) {
+function reply(op: number, context: Buffer, name: string, qtype: number, qflags: number) {
   const fullname = Buffer.from((name.endsWith(".") ? name : name + ".") + "\0");
-  const list = answers[`${name} ${qtype}`] ?? [{ rrtype: qtype, error: ERR_NO_SUCH_RECORD }];
+  const entry = answers[`${name} ${qtype}`];
+  const isSuppressed = qflags & FLAGS_SUPPRESS_UNUSABLE && entry?.some(({ unusable }) => unusable);
+  const list = entry && !isSuppressed ? entry : [{ rrtype: qtype, error: ERR_NO_SUCH_RECORD }];
   return list.map(({ rrtype, rdata = [], flags = FLAGS_ADD, error = 0, ifindex = 0, ttl = 60, after }) => {
     const body = Buffer.alloc(12 + fullname.length + 6 + rdata.length + 4);
     body.writeUInt32BE(flags, 0);
@@ -152,13 +157,13 @@ function handle(conn: number, header: Buffer, data: Buffer, errorFds: number[]) 
     for (const { conn, bytes } of held.filter(({ after }) => after === name)) writeSync(conn, bytes);
     held = held.filter(({ after }) => after !== name);
     requests.push({ op: "query", name, rrtype, flags, ifindex, tlvs: hasTLVs ? tlvs(data, next + 4) : {} });
-    replies.push(...reply(QUERY_REPLY, context, name, rrtype));
+    replies.push(...reply(QUERY_REPLY, context, name, rrtype, flags));
   } else if (ops[op] === "addrinfo") {
     const protocol = data.readUInt32BE(9);
     const { value: name, next } = cstring(data, 13);
     requests.push({ op: "addrinfo", name, protocol, flags, ifindex, tlvs: hasTLVs ? tlvs(data, next) : {} });
-    if (protocol & 2) replies.push(...reply(ADDRINFO_REPLY, context, name, TYPE_AAAA));
-    if (protocol & 1) replies.push(...reply(ADDRINFO_REPLY, context, name, TYPE_A));
+    if (protocol & 2) replies.push(...reply(ADDRINFO_REPLY, context, name, TYPE_AAAA, flags));
+    if (protocol & 1) replies.push(...reply(ADDRINFO_REPLY, context, name, TYPE_A, flags));
   } else {
     requests.push({ op });
     status.writeInt32BE(ERR_UNSUPPORTED);
@@ -169,13 +174,14 @@ function handle(conn: number, header: Buffer, data: Buffer, errorFds: number[]) 
   writeSync(errorFd, status);
   closeSync(errorFd);
   // In one write: to the client, a reply with nothing behind it is the last.
-  writeSync(conn, Buffer.concat(replies.filter(({ after }) => after === undefined).map(({ bytes }) => bytes)));
+  const now = replies.filter(({ after }) => after === undefined).map(({ bytes }) => bytes);
+  if (now.length) writeSync(conn, Buffer.concat(now));
   for (const { after, bytes } of replies) if (after !== undefined) held.push({ conn, after, bytes });
 }
 
 const listener = listenOn(socketPath);
 const client = Bun.spawn({
-  cmd: [process.execPath, "-e", clientScript],
+  cmd: [process.execPath, ...clientFlags, "-e", clientScript],
   env: { ...process.env, DNSSD_UDS_PATH: socketPath },
   stdio: ["ignore", "inherit", "inherit", "pipe"],
 });
@@ -204,6 +210,7 @@ serving: while (true) {
     if (bytes.length === 0) {
       closeSync(fd);
       conns.delete(fd);
+      held = held.filter(({ conn }) => conn !== fd);
       continue;
     }
     conn.errorFds.push(...passed);

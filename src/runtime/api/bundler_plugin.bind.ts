@@ -57,7 +57,7 @@ export const PluginResolved = b.dictionary({
   sideEffects: b.bool,
 });
 export const PluginResolution = b.dictionary(
-  { resolved: PluginResolved.optional, errors: b.array(b.string), warnings: b.array(b.string) },
+  { resolved: PluginResolved.optional, errors: b.array(b.string), warnings: b.array(b.string), wasAnswered: b.bool },
   { nullPrototype: true },
 );
 export const resolve = b.fn({

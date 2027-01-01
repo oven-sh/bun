@@ -212,7 +212,9 @@ pub(crate) fn enable(vm: &VirtualMachine, reads_configuration: bool) {
 }
 
 fn start(vm: &VirtualMachine, reads_configuration: bool) {
-    if vm.debugger.get().is_some()
+    // The process that reads a configuration can have threads. defer_require.js and `jsLintMakeLazy` are made for one.
+    if bun_core::js_threads::enabled()
+        || vm.debugger.get().is_some()
         || bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DEFERRED_REQUIRE::get()
             == Some(true)
     {

@@ -20,6 +20,8 @@ const size = { getter: b.u32, rustName: "size" } as const;
 
 export const URLSearchParams = b.class({
   rustPath: "crate::webcore::URLSearchParams",
+  threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   jsType: "WebCore::JSAsJSONType",
   outlivesFeature: true,
@@ -49,6 +51,8 @@ export const URLSearchParams = b.class({
 
 export const URLSearchParamsIterator = b.class({
   rustPath: "crate::webcore::URLSearchParamsIterator",
+  threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   className: "URLSearchParams Iterator",
   prototypeBase: "Iterator",
@@ -65,6 +69,8 @@ const component = { getter: read, setter: true, ...text } as const;
 
 export const URL = b.class({
   rustPath: "crate::webcore::DOMURL",
+  threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   jsType: "WebCore::JSDOMWrapperType",
   outlivesFeature: true,

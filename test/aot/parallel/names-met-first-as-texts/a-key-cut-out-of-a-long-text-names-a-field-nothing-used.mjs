@@ -24,8 +24,8 @@ const fromEntries = { fieldMadeFromEntriesUnderAKeyOfALongText: 9 };
 const ofAClass = { fieldOfAClassUnderAKeyOfALongText: 10 };
 const length = 1 << 20;
 const filler = Buffer.alloc(length, "-").toString("latin1");
-// A Map asks for the hash of its key, and that makes a string flat.
-const flat = text => (new Map().set(text, 0), text);
+// URL.canParse() makes a string flat, and a Map asks for its hash. The Map of an executable alone would copy a short key.
+const flat = text => (URL.canParse(text), new Map().set(text, 0), text);
 function keyCutOutOfALongText(text) {
   const long = flat(filler + text + filler);
   return flat(long.slice(length, length + text.length));

@@ -590,6 +590,7 @@ fn bind_importer_dependencies(
     unlocked
 }
 
+#[optimize(size)]
 pub(crate) fn migrate_yarn_lockfile(
     manager: &mut PackageManager,
     log: &bun_ast::Log,

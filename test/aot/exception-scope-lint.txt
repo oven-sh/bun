@@ -26,7 +26,7 @@ AOTDefinitionOperations.cpp | JSC::AOT::operationAOTDefineField | pending-call |
 AOTFunctionTables.cpp | JSC::AOT::nameGivenTo | pending-call | JSC::AOT::ownTextProperty > JSC::AOT::ownTextProperty
 AOTFunctionTables.cpp | JSC::AOT::namesFramesAsWhenCreated | pending-call | JSC::AOT::functionName > JSC::AOT::functionName
 AOTFunctionTables.cpp | JSC::AOT::ownStringProperty | pending-call | JSC::AOT::ProgramStatics::readStringWithoutAllocating > JSC::JSString::tryGetValueWithoutGC
-AOTIterationOperations.cpp | JSC::AOT::operationAOTEnumeratorNext | unchecked-exit | JSC::AOT::findEnumeratedKey > JSC::AOT::findEnumeratedKey
+AOTIterationOperations.cpp | JSC::AOT::operationAOTEnumeratorNext | unchecked-exit | JSC::AOT::lockAndFindEnumeratedKey > JSC::AOT::lockAndFindEnumeratedKey
 AOTModuleEvaluation.cpp | <lambda at AOTModuleEvaluation.cpp:274> | pending-call | JSC::AOT::Modules::throwEvaluationError > JSC::AOT::Modules::evaluateByCallingBody
 AOTModuleEvaluation.cpp | <lambda at AOTModuleEvaluation.cpp:274> | pending-call | JSC::AOT::Modules::throwEvaluationError > JSC::AOT::computeEvaluationList
 AOTModuleEvaluation.cpp | JSC::AOT::Modules::resumeDeferredLoadsWithoutImporter | unchecked-exit | JSC::AOT::Modules::resumeDeferredRequests > JSC::AOT::Modules::resumeDeferredRequests
@@ -69,7 +69,7 @@ AOTModules.cpp | JSC::AOT::moduleNamespace | pending-call | JSC::AOT::modulesOrT
 AOTModules.cpp | JSC::AOT::moduleRecord | scope-while-pending | JSC::AOT::modulesForEvaluation > JSC::AOT::modulesForEvaluation
 AOTModules.cpp | JSC::AOT::requireModule | pending-call | JSC::AOT::modulesForEvaluation > JSC::AOT::Modules::require
 AOTObjectBuiltinOperations.cpp | <lambda at AOTObjectBuiltinOperations.cpp:362> | pending-call | JSC::JSObject::getDirectIndex > JSC::JSObject::getDirectIndex
-AOTObjectMethodTable.cpp | JSC::AOT::Object::putWithKnownField | unchecked-exit | JSC::AOT::Object::tryMoveFieldBackToSlot > JSC::AOT::Object::tryMoveFieldBackToSlot
+AOTObjectMethodTable.cpp | JSC::AOT::Object::putWithKnownFieldUnderLock | unchecked-exit | JSC::AOT::Object::tryMoveFieldBackToSlot > JSC::AOT::Object::tryMoveFieldBackToSlot
 AOTPropertyCachesLeafOperations.cpp | JSC::AOT::findNameEqualToLongString | pending-call | JSC::AOT::findAtomEqualTo > JSC::AOT::findAtomEqualTo
 AOTPropertyCachesLeafOperations.cpp | JSC::AOT::findNameEqualToLongString | pending-call | JSC::AOT::findAtomEqualTo > JSC::JSString::toExistingAtomString
 AOTPropertyCachesLeafOperations.cpp | JSC::AOT::readByKey | pending-call | JSC::AOT::nameOfKeyForLeaf > JSC::AOT::readAndCache

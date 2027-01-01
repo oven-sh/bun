@@ -225,7 +225,13 @@ export default b.declarations(
       "printSource",
     ),
   ),
-  extendAll(["Ffi"], "bun:ffi", "%FFI%", "%FFICallback%"),
+  extendAll(
+    ["Ffi"],
+    "bun:ffi",
+    "%FFI%",
+    "%FFICallback%",
+    ...nativeBindings("NewCppFunction", "JSFFICString.cpp", "jsReturningCString"),
+  ),
 
   extendAll(["Plugin", ...runtimeTranspilerFeatures], "Bun.plugin"),
 
@@ -277,7 +283,11 @@ export default b.declarations(
     "node:sqlite",
     ...nativeBindings("Cpp", "JSSQLStatement.cpp", "createJSSQLStatementConstructor"),
   ),
-  extendAll(["Sqlite"], "bun:sqlite"),
+  extendAll(
+    ["Sqlite"],
+    "bun:sqlite",
+    ...nativeBindings("NewCppFunction", "JSSQLStatement.cpp", "jsCreateSQLChangesTuple"),
+  ),
   extendAll(["Sqlite", "Buffer"], ...nativeBindings("Bindgen", "node_fs_binding.bind.ts", "findEmbeddedFile")),
 
   extendAll(
@@ -422,6 +432,7 @@ export default b.declarations(
     ["Sockets"],
     "%Listener%",
     ...nativeBindings("Bindgen", "socket_body.bind.ts", "getBytesRead", "hasPendingRead", "isNamedPipeSocket"),
+    ...nativeBindings("Bindgen", "socket_body.bind.ts", "wasUnrefed"),
     ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "httpConnectionOf"),
   ),
 

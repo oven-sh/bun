@@ -609,6 +609,7 @@ fn emit_js<const EVENT_TYPE: EventType>(
     global_object: &JSGlobalObject,
     filename: JSValue,
 ) {
+    bun_core::js_threads::FILE_CHANGES.did_receive();
     let args = [EVENT_TYPE.to_js(global_object), filename];
     global_object.bun_vm().event_loop().run_callback(
         bun_event_loop::ContextId::NONE,

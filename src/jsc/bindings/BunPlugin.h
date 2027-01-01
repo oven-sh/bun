@@ -4,6 +4,7 @@
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/JSGlobalObject.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/Strong.h>
 #include <JavaScriptCore/Weak.h>
 #include <JavaScriptCore/WeakInlines.h>
@@ -112,6 +113,8 @@ public:
             WTF::BitVector compiledImportChain = {};
             // givenTheOriginal for compiled files that required the mocked file.
             WTF::Vector<uint32_t, 2> compiledRequirersGivenOriginal = {};
+            // The sequence numbers, ascending, of other threads' import() calls of the mocked module. Any thread may retry a held one.
+            WTF::Vector<uint32_t> compiledImportsOfOtherThreads = {};
         };
         // givenTheOriginal for compiled modules, by the specifier of the mock. They are evicted when the mock ends.
         WTF::HashMap<String, WTF::Vector<uint32_t, 2>> compiledModulesGivenOriginal = {};
@@ -228,6 +231,9 @@ public:
         // An import whose kept answer is `previous` goes on with `answer`, having asked `numberAsked` more callbacks.
         static void replaceAnswerForImport(JSC::VM& vm, AnswersForImports& answers, JSC::JSCell* owner, const String& key, JSC::JSValue previous, JSC::JSValue answer, size_t numberAsked)
         {
+            // The answers are the main thread's, and a callback can give both the same promise.
+            if (vm.isThreadVM()) [[unlikely]]
+                return;
             auto found = answers.find(key);
             if (found == answers.end() || found->value.answer.get() != previous)
                 return;
@@ -246,6 +252,7 @@ public:
 
         void addRequiredModule(JSC::JSObject* module, Ref<JSC::SourceProvider>&& source, bool ignoresESModuleAnnotation)
         {
+            JSC::ModuleLocker moduleLocker;
             if (WTF::isPowerOfTwo(requiredModules.size()))
                 requiredModules.removeIf([](auto& other) { return !other.value.module; });
             requiredModules.set(module, RequiredModule { JSC::Weak<JSC::JSObject> { module }, WTF::move(source), ignoresESModuleAnnotation });
@@ -443,7 +450,7 @@ public:
         // Set by import() and consumed by the loader's resolve hook.
         bool isResolvingImportCall { false };
         // Cleared while a callback runs: anything the callback resolves is a separate request.
-        bool isResolvingImportStatement { false };
+        static inline constinit thread_local bool isResolvingImportStatement { false };
     };
 };
 

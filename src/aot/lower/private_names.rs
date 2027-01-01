@@ -122,8 +122,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let recorded = self.get_private_state_slot(created.symbol, part);
         self.continue_if_type(recorded, TypeTable::UNDEFINED, done);
         let token = self.builder.new_class_token(state.layout);
-        self.set_private_state_slot(created.symbol, PrivateStatePart::Token, token);
-        self.set_private_state_slot(created.symbol, part, collection);
+        if self.file.inputs.options.uses_threads {
+            // The token is asked for only with this collection in hand, which no other thread has yet.
+            self.set_private_state_slot(created.symbol, part, collection);
+            let kept = self.get_private_state_slot(created.symbol, part);
+            let is_first = self.builder.strict_eq(kept, collection);
+            self.emit_guard(is_first, done);
+            self.set_private_state_slot(created.symbol, PrivateStatePart::Token, token);
+        } else {
+            self.set_private_state_slot(created.symbol, PrivateStatePart::Token, token);
+            self.set_private_state_slot(created.symbol, part, collection);
+        }
         self.jump(done);
         self.continue_in(done);
     }
@@ -328,6 +337,7 @@ _Counter_x = new WeakMap(), _Counter_instances = new WeakSet(), _Counter_step = 
             counts_executions: false,
             runs_tests: false,
             divides_small_files: false,
+            uses_threads: false,
         };
         let lowered = lower_program(&[("main.mjs", main), ("helpers.mjs", HELPERS)], options);
         lowered.into_iter().map(|(_, lowered)| lowered).collect()

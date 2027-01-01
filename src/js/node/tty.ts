@@ -263,4 +263,9 @@ const tty = {
   WriteStream,
   isatty,
 };
+// Each prototype is installed before it is filled, and only once.
+if (USES_THREADS) {
+  Reflect.get(WriteStream, "prototype");
+  Reflect.get(tty.ReadStream, "prototype");
+}
 export default tty;

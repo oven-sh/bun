@@ -328,6 +328,7 @@ int us_internal_ssl_writev(us_socket_r s, const struct us_iovec_t *iov, int coun
 /* Platform error code of the write that just returned if it killed the connection, else 0. */
 int us_internal_ssl_fatal_write_error(us_socket_r s);
 unsigned int us_internal_ssl_spill_pending(us_socket_r s);
+int us_internal_ssl_take_output(us_socket_r s, const struct us_iovec_t *last, void *out, int (*append)(void *, const struct us_iovec_t *));
 void *us_internal_ssl_get_native_handle(us_socket_r s);
 /* Drops the listen socket's references to ls->ssl_ctx and ls->server_names. Called from us_listen_socket_close. */
 void us_internal_listen_socket_ssl_free(struct us_listen_socket_t *ls);
@@ -649,7 +650,21 @@ struct us_listen_socket_t {
   unsigned char accept_paused;
   /* Another process can accept on this socket too: it was sent over IPC or adopted from a descriptor (bsd_accept_socket). */
   unsigned char shared;
+#ifdef LIBUS_USE_EPOLL
+  struct us_accept_turns_t *turns;
+#endif
 };
+
+/* Takes the descriptor. The socket can be closed already, or NULL. */
+struct us_socket_t *us_internal_open_accepted_socket(struct us_listen_socket_t *listen_socket, LIBUS_SOCKET_DESCRIPTOR fd, struct bsd_addr_t *addr);
+
+#ifdef LIBUS_USE_EPOLL
+void us_internal_accept_turns_join(struct us_listen_socket_t *listener, int options);
+void us_internal_accept_turns_leave(struct us_listen_socket_t *listener, int keeps_connections);
+/* Returns whether another listener has taken the descriptor. */
+int us_internal_accept_turns_pass_on(struct us_accept_turns_t *turns, LIBUS_SOCKET_DESCRIPTOR fd, const struct bsd_addr_t *peer, uint64_t now_ns);
+void us_internal_accept_turns_open_inbox(struct us_loop_t *loop);
+#endif
 
 void us_internal_socket_group_link_connecting_socket(us_socket_group_r group, struct us_connecting_socket_t *c);
 void us_internal_socket_group_unlink_connecting_socket(us_socket_group_r group, struct us_connecting_socket_t *c);

@@ -54,6 +54,7 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
       filename = path;
     }
   }
+  // With threads it is never cleared, which could drop the one that another thread has just stored.
   let nextEventResolve: (() => void) | null = null;
   if (typeof options === "string") {
     options = { encoding: options };
@@ -93,19 +94,22 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
       return;
     }
+    if (USES_THREADS) require("internal/threads").lock(queue);
     queue.push({ __proto__: null, eventType, filename });
+    if (USES_THREADS) require("internal/threads").unlock(queue);
     if (nextEventResolve) {
       const resolve = nextEventResolve;
-      nextEventResolve = null;
+      if (!USES_THREADS) nextEventResolve = null;
       resolve();
     }
   });
 
   function onAbort() {
     watcher.close();
+    if (USES_THREADS) require("internal/threads").synchronize(queue);
     if (nextEventResolve) {
       const resolve = nextEventResolve;
-      nextEventResolve = null;
+      if (!USES_THREADS) nextEventResolve = null;
       resolve();
     }
   }
@@ -113,8 +117,14 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
   // {once: true} only auto-removes when the event fires; detach explicitly on
   // the other exit paths so a long-lived signal doesn't retain this closure.
   function removeAbortListener() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(removeAbortListener)) return;
     signal?.removeEventListener("abort", onAbort);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(removeAbortListener);
+  const closeWatcher = USES_THREADS ? require("internal/threads").onThisThread(() => watcher.close()) : undefined!;
+  const shiftEvent = USES_THREADS
+    ? () => require("internal/threads").storeUnderLock(queue, undefined, () => queue.shift())
+    : undefined!;
 
   return {
     [Symbol.asyncIterator]() {
@@ -127,7 +137,12 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
               throw makeAbortError();
             }
             let event: Event;
-            while ((event = queue.shift()!)) {
+            while ((event = (USES_THREADS ? shiftEvent() : queue.shift())!)) {
+              // It can be the event of an abort on another thread.
+              if (USES_THREADS && signal?.aborted) {
+                closed = true;
+                throw makeAbortError();
+              }
               if (event.eventType === "close") {
                 closed = true;
                 removeAbortListener();
@@ -135,7 +150,8 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
               }
               if (event.eventType === "error") {
                 closed = true;
-                watcher.close();
+                if (USES_THREADS) closeWatcher();
+                else watcher.close();
                 removeAbortListener();
                 throw event.filename;
               }
@@ -143,6 +159,12 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
             }
             const { promise, resolve } = Promise.withResolvers<void>();
             nextEventResolve = resolve;
+            if (USES_THREADS) {
+              require("internal/threads").lock(queue);
+              const hasEvent = queue.isNotEmpty();
+              require("internal/threads").unlock(queue);
+              if (hasEvent || closed || signal?.aborted) continue;
+            }
             await promise;
           }
           return { value: undefined, done: true };
@@ -150,12 +172,14 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
 
         return() {
           if (!closed) {
-            watcher.close();
+            if (USES_THREADS) closeWatcher();
+            else watcher.close();
             closed = true;
+            if (USES_THREADS) require("internal/threads").synchronize(queue);
             removeAbortListener();
             if (nextEventResolve) {
               const resolve = nextEventResolve;
-              nextEventResolve = null;
+              if (!USES_THREADS) nextEventResolve = null;
               resolve();
             }
           }
@@ -212,6 +236,68 @@ async function opendir(dir: string, options?) {
 // ERR_INVALID_STATE (DEP0137 end-of-life) when collected without close().
 // Mirror that with a FinalizationRegistry so dropped handles don't leak fds.
 let fileHandleRegistry: FinalizationRegistry<{ fd: number; path: string | undefined }> | undefined;
+if (USES_THREADS) fileHandleRegistry = new FinalizationRegistry(onFileHandleCollected);
+
+// close(), [kRef]() and [kUnref]() of a FileHandle that threads may share.
+const kClosedBy = USES_THREADS ? Symbol("kClosedBy") : undefined!;
+function closeSharedHandle(handle: any): Promise<void> | undefined {
+  const { lock, unlock } = require("internal/threads");
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  // Not in a finally(), which would make other closers wait for this thread.
+  const finishWith = (settle: (result: any) => void) => (result: unknown) => {
+    handle[kClosePromise] = handle[kCloseReject] = handle[kCloseResolve] = undefined;
+    settle(result);
+  };
+  lock(handle);
+  try {
+    if (handle[kFd] === -1) return undefined;
+    if (handle[kClosePromise]) return handle[kClosePromise];
+    handle[kCloseResolve] = finishWith(resolve);
+    handle[kCloseReject] = finishWith(reject);
+    handle[kClosePromise] = promise;
+  } finally {
+    unlock(handle);
+  }
+  fileHandleRegistry!.unregister(handle);
+  handle[kUnref]();
+  handle.emit("close");
+  return promise;
+}
+
+function newCloser() {
+  return {};
+}
+
+function refSharedHandle(handle: any, syscall: string | undefined): void {
+  const { lock, unlock, ofThread } = require("internal/threads");
+  lock(handle);
+  try {
+    handle[kRefs]++;
+  } finally {
+    unlock(handle);
+  }
+  // The caller may have read the descriptor before that.
+  const closedBy = handle[kClosedBy];
+  if (closedBy === undefined || closedBy === ofThread(newCloser)) return;
+  if (syscall === undefined) throw $ERR_INVALID_STATE("The FileHandle is closed");
+  throwEBADFIfNecessary(syscall, -1);
+}
+
+function unrefSharedHandle(handle: any, close: (fd: number) => Promise<void>): void {
+  const { lock, unlock, ofThread } = require("internal/threads");
+  let fd: number;
+  lock(handle);
+  try {
+    if (--handle[kRefs] !== 0 || handle[kClosedBy] !== undefined) return;
+    fd = handle[kFd];
+    handle[kFd] = -1;
+    Object.$defineProperty(handle, kClosedBy, { __proto__: null, value: ofThread(newCloser) } as PropertyDescriptor);
+  } finally {
+    unlock(handle);
+  }
+  (fd !== -1 ? close(fd) : Promise.$resolve()).$then(handle[kCloseResolve], handle[kCloseReject]);
+}
+
 function onFileHandleCollected(held: { fd: number; path: string | undefined }) {
   try {
     fs.closeSync(held.fd);
@@ -234,7 +320,7 @@ declare global {
       readonly fd: number;
       /** -1 once the handle is closed. */
       [kFd]: number;
-      [kRef](): void;
+      [kRef](syscall?: string): void;
       [kUnref](): void;
       [kDeserialize](data: { fd: number; flag: string | number }): void;
       read<T extends ArrayBufferView>(
@@ -543,7 +629,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
 
       try {
-        this[kRef]();
+        this[kRef]("writeFile");
         return await writeFile(fd, data, { encoding, flush, flag: this[kFlag] });
       } finally {
         this[kUnref]();
@@ -555,7 +641,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fchmod", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fchmod");
         return await fchmod(fd, mode);
       } finally {
         this[kUnref]();
@@ -567,7 +653,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fchown", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fchown");
         return await fchown(fd, uid, gid);
       } finally {
         this[kUnref]();
@@ -579,7 +665,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fdatasync", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fdatasync");
         return await fdatasync(fd);
       } finally {
         this[kUnref]();
@@ -591,7 +677,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fsync", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fsync");
         return await fsync(fd);
       } finally {
         this[kUnref]();
@@ -633,7 +719,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       length ??= buffer?.byteLength - offset;
 
       try {
-        this[kRef]();
+        this[kRef]("read");
         const bytesRead = await read(fd, buffer, offset, length, position);
         return { buffer, bytesRead };
       } finally {
@@ -646,7 +732,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("readv", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("readv");
         return await readv(fd, buffers, position);
       } finally {
         this[kUnref]();
@@ -658,7 +744,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("readFile", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("readFile");
         return await readFile(fd, options);
       } finally {
         this[kUnref]();
@@ -678,7 +764,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fstat", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fstat");
         return await fstat(fd, options);
       } finally {
         this[kUnref]();
@@ -690,7 +776,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("ftruncate", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("ftruncate");
         return await ftruncate(fd, len);
       } finally {
         this[kUnref]();
@@ -702,7 +788,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("futimes", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("futimes");
         return await futimes(fd, atime, mtime);
       } finally {
         this[kUnref]();
@@ -741,7 +827,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         validateEncoding(buffer, length);
       }
       try {
-        this[kRef]();
+        this[kRef]("write");
         return {
           buffer,
           bytesWritten: await write(fd, buffer, offset, length, position),
@@ -756,7 +842,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("writev", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("writev");
         return await writev(fd, buffers, position);
       } finally {
         this[kUnref]();
@@ -781,7 +867,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
 
       try {
-        this[kRef]();
+        this[kRef]("writeFile");
         return await writeFile(fd, data, {
           encoding,
           flag: this[kFlag],
@@ -793,6 +879,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     }
 
     async close() {
+      if (USES_THREADS) return closeSharedHandle(this);
       const fd = this[kFd];
       if (fd === -1) {
         return Promise.$resolve();
@@ -876,6 +963,15 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       // a reader is attached and waiting on a read.
       function onFileHandleClose() {
         if (done) return;
+        if (USES_THREADS && require("internal/threads").isOfAnotherThread(onFileHandleClose)) {
+          require("internal/threads").callOnThreadOf(onFileHandleClose, () => {
+            try {
+              controllerRef?.close();
+              controllerRef?.byobRequest?.respond(0);
+            } catch {}
+          });
+          return void ondone();
+        }
         try {
           controllerRef?.close();
         } catch {}
@@ -902,7 +998,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
           let bytesRead;
           try {
-            ({ bytesRead } = await handle.read(view, view.byteOffset, view.byteLength));
+            ({ bytesRead } = await (USES_THREADS
+              ? require("internal/threads").here(handle.read(view, view.byteOffset, view.byteLength))
+              : handle.read(view, view.byteOffset, view.byteLength)));
           } catch (err) {
             if (done) return;
             await ondone();
@@ -912,7 +1010,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
           if (bytesRead === 0) {
             controller.close();
-            await ondone();
+            await (USES_THREADS ? require("internal/threads").here(ondone()) : ondone());
           }
 
           controller.byobRequest!.respond(bytesRead);
@@ -924,6 +1022,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       });
 
       this[kRef]();
+      if (USES_THREADS) require("internal/threads").markAsOfThisThread(onFileHandleClose);
       this.once("close", onFileHandleClose);
 
       return readable;
@@ -1231,6 +1330,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         position: number,
         signal: AbortSignal | undefined,
       ) {
+        acquireRef();
         asyncPending++;
         try {
           let retries = 0;
@@ -1268,6 +1368,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       // Writev with retry. On partial write, concatenates remaining
       // buffers and falls back to writeAll.
       async function writevAll(buffers: Uint8Array[], position: number, signal: AbortSignal | undefined) {
+        acquireRef();
         asyncPending++;
         try {
           let totalSize = 0;
@@ -1390,7 +1491,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           chunkByteLength ??= chunk.byteLength;
           const position = pos;
           if (pos >= 0) pos += chunkByteLength;
-          acquireRef();
           return writeAll(chunk, 0, chunkByteLength, position, signal);
         },
 
@@ -1423,7 +1523,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           if (bytesRemaining > 0) bytesRemaining -= totalSize;
           const position = pos;
           if (pos >= 0) pos += totalSize;
-          acquireRef();
           return writevAll(chunks, position, signal);
         },
 
@@ -1623,11 +1722,13 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
     }
 
-    [kRef]() {
+    [kRef](syscall?: string) {
+      if (USES_THREADS) return refSharedHandle(this, syscall);
       this[kRefs]++;
     }
 
     [kUnref]() {
+      if (USES_THREADS) return unrefSharedHandle(this, close);
       if (--this[kRefs] === 0) {
         // Close the captured fd directly: this.close() would see kFd === -1
         // and short-circuit without ever closing the descriptor, leaking it
@@ -1664,11 +1765,14 @@ function throwEBADFIfNecessary(fn: string, fd) {
 
 async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: AbortSignal | null) {
   const writer = Bun.file(fd).writer() as $Node.FileSink;
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(writer);
 
   const mustRencode = !(encoding === "utf8" || encoding === "utf-8" || encoding === "binary" || encoding === "buffer");
 
   try {
     for await (let chunk of iterable) {
+      if (USES_THREADS && require("internal/threads").isOfAnotherThread(writer))
+        await require("internal/threads").returnToThreadOf(writer);
       if (signal?.aborted) {
         throw $makeAbortError(undefined, { cause: signal.reason });
       }
@@ -1684,6 +1788,8 @@ async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: Abort
       if ($isPromise(prom)) await prom;
     }
   } finally {
+    if (USES_THREADS && require("internal/threads").isOfAnotherThread(writer))
+      await require("internal/threads").returnToThreadOf(writer);
     await writer.end();
   }
 }
@@ -1696,6 +1802,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     flag = optionsOrEncoding?.flag || flag || "w";
     mode = optionsOrEncoding?.mode ?? (mode || 0o666);
     signal = optionsOrEncoding?.signal ?? null;
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     if (signal?.aborted) {
       throw $makeAbortError(undefined, { cause: signal.reason });
     }
@@ -1725,6 +1832,10 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     await writeFileAsyncIteratorInner(fdOrPath, iterable, encoding, signal);
   } finally {
     if (mustClose) await fs.close(fdOrPath);
+
+    if (USES_THREADS && !signal?.aborted && require("internal/threads").isAbortDue(signal)) {
+      await require("internal/threads").waitForDueAbort(signal!);
+    }
 
     // Abort signal shadows other errors
     if (signal?.aborted) {

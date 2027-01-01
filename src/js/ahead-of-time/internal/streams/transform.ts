@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/transform.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d0359e966f669c7ccab0d4cd3e19898f814dba537e355efa2b03a751f7965174.
+// Written against that file with the SHA-256 ec86cbdf356f87705e512ce569abcf5fb0ab5435426279aa2dfb9c0ea51fdde6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // a transform stream is a readable/writable stream where you do
@@ -47,6 +47,10 @@
 "use strict";
 
 const Duplex = require("internal/streams/duplex");
+const checkOwnerOrLeaveCallToIt = USES_THREADS
+  ? require("internal/threads").checkOwnerOrLeaveCallToIt
+  : (undefined as never);
+const finishLateWrite = USES_THREADS ? require("internal/threads").finishLateWrite : (undefined as never);
 const streamState = require("internal/streams/state");
 const { getHighWaterMark, internals, isReadableState, isWritableState } = streamState;
 const kState: typeof streamState.kState = streamState.kState;
@@ -182,6 +186,16 @@ function pushOfNoFunction(this: any, val: unknown): void {
   this.push(val);
 }
 
+/** The rest of the callback of `_transform()`, for a stream that is destroyed. Nothing can read its value any more. */
+const callBackDestroyed = USES_THREADS
+  ? function (this: $Node.Transform, callback: $Node.ErrorCallback, err, length: number) {
+      const { _readableState: rState, _writableState: wState } = this;
+      if (err || rState.ended || wState.ended || length === rState.length || rState.length < rState.highWaterMark)
+        finishLateWrite.$call(this, err, callback);
+      else this[kCallback] = callback;
+    }
+  : undefined;
+
 Transform.prototype._write = function (
   this: $Node.Transform,
   chunk: unknown,
@@ -193,6 +207,7 @@ Transform.prototype._write = function (
   const length = rState.length;
 
   this._transform(chunk, encoding, (err, val) => {
+    if (USES_THREADS && checkOwnerOrLeaveCallToIt(this, callBackDestroyed, callback, err, length)) return;
     if (err) {
       callback(err);
       return;

@@ -19,6 +19,7 @@
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/JSArrayBufferView.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -264,14 +265,14 @@ static std::optional<std::span<const uint8_t>> textDecoderStreamBytes(JSGlobalOb
     if (auto* view = dynamicDowncast<JSArrayBufferView>(chunk)) {
         if (view->isDetached()) [[unlikely]]
             return std::span<const uint8_t>();
-        isShared = view->isShared();
+        isShared = Bun::hasRacyBytes(view);
         return std::span<const uint8_t>(static_cast<const uint8_t*>(view->vector()), view->byteLength());
     }
     if (auto* buffer = dynamicDowncast<JSArrayBuffer>(chunk)) {
         auto* impl = buffer->impl();
         if (!impl || impl->isDetached()) [[unlikely]]
             return std::span<const uint8_t>();
-        isShared = impl->isShared();
+        isShared = Bun::hasRacyBytes(impl);
         return std::span<const uint8_t>(static_cast<const uint8_t*>(impl->data()), impl->byteLength());
     }
     Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "chunk"_s, "BufferSource"_s, chunk);

@@ -7,6 +7,7 @@
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/Structure.h>
+#include <JavaScriptCore/ThreadRestriction.h>
 #include <optional>
 #include <wtf/HashMap.h>
 #include <wtf/Vector.h>
@@ -66,6 +67,14 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
     return true;
 }
 
+// Names are compared by address. One that a thread deleted between the two lists could give its address to another.
+NEVER_INLINE inline bool collectOwnEnumerablePropertiesWithThreads(JSC::VM& vm, JSC::JSObject* o1, OwnEnumerableProperties& properties1, JSC::JSObject* o2, OwnEnumerableProperties& properties2)
+{
+    JSC::SharedCellLocker locker1 { o1 };
+    JSC::SharedCellLocker locker2 { o2 };
+    return collectOwnEnumerableProperties(vm, o1, properties1) && collectOwnEnumerableProperties(vm, o2, properties2);
+}
+
 // The Structure of a compiled object doesn't say which properties it has.
 inline bool onlyOneCompiledObjectHasOwn(JSC::VM& vm, JSC::JSCell* first, JSC::JSCell* second, JSC::PropertyName name)
 {
@@ -110,6 +119,9 @@ using CompareCompiledObjects = bool (*)(JSC::JSGlobalObject*, JSC::ThrowScope&, 
 template<bool isStrict, CompareCompiledObjects compareWhatIsNotListed, typename CompareValues>
 std::optional<bool> compareCompiledObjectProperties(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* o1, JSC::JSObject* o2, bool sameIsEqual, const CompareValues& compareValues)
 {
+    if (JSC::isRestrictedToThread(o1) || JSC::isRestrictedToThread(o2)) [[unlikely]]
+        return std::nullopt;
+
     JSC::VM& vm = globalObject->vm();
     JSC::MarkedArgumentBuffer pairs;
     namespace PropertyWalk = JSC::AOT::PropertyWalk;
@@ -125,7 +137,10 @@ std::optional<bool> compareCompiledObjectProperties(JSC::JSGlobalObject* globalO
 
     OwnEnumerableProperties properties1;
     OwnEnumerableProperties properties2;
-    if (!collectOwnEnumerableProperties(vm, o1, properties1) || !collectOwnEnumerableProperties(vm, o2, properties2))
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (!collectOwnEnumerablePropertiesWithThreads(vm, o1, properties1, o2, properties2))
+            return std::nullopt;
+    } else if (!collectOwnEnumerableProperties(vm, o1, properties1) || !collectOwnEnumerableProperties(vm, o2, properties2))
         return std::nullopt;
     if (properties1.names == properties2.names) {
         for (size_t i = 0; i < properties1.names.size(); i++) {

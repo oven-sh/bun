@@ -1045,7 +1045,7 @@ int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd) {
     return bsd_would_block() ? LIBUS_QUEUED_INPUT_NONE : LIBUS_QUEUED_INPUT_ERROR;
 }
 
-int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
+int bsd_undelivered_bytes(LIBUS_SOCKET_DESCRIPTOR fd) {
     int bytes = 0;
 #if defined(__linux__)
     ioctl(fd, SIOCOUTQ, &bytes);
@@ -1055,7 +1055,11 @@ int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
 #elif defined(__FreeBSD__)
     ioctl(fd, FIONWRITE, &bytes);
 #endif
-    return bytes > 0;
+    return bytes;
+}
+
+int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
+    return bsd_undelivered_bytes(fd) > 0;
 }
 
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd) {

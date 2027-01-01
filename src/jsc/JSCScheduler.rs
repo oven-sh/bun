@@ -47,7 +47,8 @@ impl JSCDeferredWorkTask {
 extern "C" fn Bun__queueJSCDeferredWorkTaskConcurrently(
     r: &crate::vm_handle::Shared,
     task: JSCDeferredWorkTask,
+    to: crate::vm_handle::Addressee,
 ) {
     crate::mark_binding!();
-    drop(r.post::<JSCDeferredWorkTask>(task));
+    drop(r.post_to::<JSCDeferredWorkTask>(to, task));
 }

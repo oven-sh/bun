@@ -174,6 +174,8 @@ export async function findPlacesThatOweCheck(buildFolder: string, llvm: string) 
   }
   const answers = new Map<string, boolean>();
   function reachesScope(name: string | undefined, depth = 0): boolean {
+    // It calls the jobs through a table.
+    if (name === "JSC::runInternalMicrotask") return true;
     if (!name || depth > 8 || !known.has(name)) return false;
     if (answers.has(name)) return answers.get(name)!;
     answers.set(name, false);
@@ -187,6 +189,9 @@ export async function findPlacesThatOweCheck(buildFolder: string, llvm: string) 
     answers.set(name, answer);
     return answer;
   }
+  // One is defined in a header, and the other has a copy for threads.
+  for (const name of ["JSC::JSObject::get", "JSC::constructArrayPair"])
+    if (!reachesScope(name)) throw new Error(`${name} reaches no scope: this run says nothing`);
   const isOurs = (finding: Finding, earlier: string) =>
     /\/aot\//.test(finding.file) ||
     /AOT::/.test(earlier + finding.callee) ||

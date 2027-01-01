@@ -3,14 +3,14 @@
 #include "headers-handwritten.h"
 #include "JavaScriptCore/SourceOrigin.h"
 #include "ZigGlobalObject.h"
-#include "MiString.h"
+#include "BunClientData.h"
 
 namespace Bake {
 
 class DevServerSourceProvider;
 
-// Implemented on the Rust side to register the source provider.
-extern "C" void Bun__addDevServerSourceProvider(void* bun_vm, DevServerSourceProvider* opaque_source_provider, const BunString* specifier);
+// Implemented on the Rust side to register the source provider. It takes over the JSON.
+extern "C" void Bun__addDevServerSourceProvider(void* bun_vm, DevServerSourceProvider* opaque_source_provider, const BunString* specifier, const BunString* text, const char* sourceMapJSONPtr, size_t sourceMapJSONLength);
 extern "C" void Bun__removeDevServerSourceProvider(void* bun_vm, DevServerSourceProvider* opaque_source_provider, const BunString* specifier);
 
 class DevServerSourceProvider final : public JSC::StringSourceProvider {
@@ -25,25 +25,18 @@ public:
         const TextPosition& startPosition,
         JSC::SourceProviderSourceType sourceType)
     {
-        auto provider = adoptRef(*new DevServerSourceProvider(source, sourceMapJSONPtr, sourceMapJSONLength, sourceOrigin, WTF::move(sourceURL), startPosition, sourceType));
-        auto* zigGlobalObject = uncheckedDowncast<::Zig::GlobalObject>(globalObject);
+        auto provider = adoptRef(*new DevServerSourceProvider(source, sourceOrigin, WTF::move(sourceURL), startPosition, sourceType));
         auto specifier = Bun::toString(provider->sourceURL());
-        provider->m_bunVM = zigGlobalObject->bunVM();
+        provider->m_bunVM = WebCore::clientData(globalObject->vm().rootVM())->bunVM;
         provider->m_specifier = specifier;
-        Bun__addDevServerSourceProvider(provider->m_bunVM, provider.ptr(), &specifier);
+        auto text = Bun::toString(source);
+        Bun__addDevServerSourceProvider(provider->m_bunVM, provider.ptr(), &specifier, &text, sourceMapJSONPtr, sourceMapJSONLength);
         return provider;
-    }
-
-    MiCString sourceMapJSON() const
-    {
-        return m_sourceMapJSON.asCString();
     }
 
 private:
     DevServerSourceProvider(
         const String& source,
-        const char* sourceMapJSONPtr,
-        size_t sourceMapJSONLength,
         const JSC::SourceOrigin& sourceOrigin,
         String&& sourceURL,
         const TextPosition& startPosition,
@@ -55,7 +48,6 @@ private:
               WTF::move(sourceURL),
               startPosition,
               sourceType)
-        , m_sourceMapJSON(sourceMapJSONPtr, sourceMapJSONLength)
     {
     }
 
@@ -66,8 +58,8 @@ private:
         }
     }
 
-    MiString m_sourceMapJSON;
-    // The Rust VirtualMachine, captured at creation. Not the GC-allocated
+    // The Rust VirtualMachine of the root VM, since the provider can outlive the
+    // thread that loads it, captured at creation. Not the GC-allocated
     // Zig::GlobalObject: this destructor runs from JSC sweep, by which point
     // the global object cell may already have been swept.
     void* m_bunVM { nullptr };

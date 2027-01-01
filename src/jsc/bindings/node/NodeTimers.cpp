@@ -512,7 +512,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__FakeTimers__dateCons
 extern "C" bool Bun__FakeTimers__isNativeFunction(JSC::EncodedJSValue value)
 {
     auto* function = dynamicDowncast<JSFunction>(JSValue::decode(value));
-    return function && function->isHostFunction();
+    return function && function->isHostFunction() && !function->isCompiledClosure();
 }
 
 // NaN if setSystemTime() hasn't set a time.

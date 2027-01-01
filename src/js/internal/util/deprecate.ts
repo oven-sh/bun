@@ -11,9 +11,18 @@ function getDeprecationWarningEmitter<Arg = void>(
   let warned = false;
   return function (arg: Arg) {
     if (!warned && shouldEmitWarning(arg)) {
+      if (USES_THREADS) {
+        const hasWarned = require("internal/threads").exclusively(() => {
+          const found = warned || (code !== undefined && codesWarned.$has(code));
+          warned = true;
+          if (code !== undefined) codesWarned.$add(code);
+          return found;
+        });
+        if (hasWarned) return;
+      }
       warned = true;
       if (code !== undefined) {
-        if (!codesWarned.has(code)) {
+        if (USES_THREADS || !codesWarned.has(code)) {
           process.emitWarning(msg, "DeprecationWarning", code, deprecated);
           codesWarned.add(code);
         }

@@ -106,6 +106,7 @@ fn report_bad_response(registry: &[u8], reason: &SkipReason) {
 pub(crate) struct AuditCommand;
 
 impl AuditCommand {
+    #[optimize(size)]
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<core::convert::Infallible> {
         let cli = CommandLineArguments::parse(Subcommand::Audit)?;
         let audit_level = cli.audit_level;
@@ -539,6 +540,7 @@ fn build_body(packages_list: &[PackageVersions]) -> Box<[u8]> {
     body.into_boxed_slice()
 }
 
+#[optimize(size)]
 fn send_audit_requests(
     pm: &mut PackageManager,
     collected: &CollectPackagesResult,

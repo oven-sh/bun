@@ -235,6 +235,43 @@ export default b.declarations(
       mutability: "AlwaysLocked",
       createdOnFirstRead: { capability: "none", uses: { this: [b.returnedFrom(asyncContextCell)] } },
     }),
+    // What the compiler makes of `$asyncContext` with threads. Which thread runs the code is external state: an `await` can change it.
+    asyncContextOfThisThread: {
+      returns: b.object,
+      capability: "none",
+      uses: { this: [b.returnedFrom(asyncContextCell)] },
+      reads: ["ExternalState"],
+      implementation: b.hostCall,
+    },
+    defineIfStillLazy: {
+      args: { object: b.object, key: b.propertyKey.loose, descriptor: b.object, hash: b.any },
+      returns: b.undefined,
+      capability: "js",
+      throws: true,
+      uses: {
+        object: [b.definedBy(b.keyFrom("key"), "descriptor"), ...b.ownPropertyTraps],
+        // The analysis of sharing does not follow its value into the object.
+        descriptor: [b.everything],
+        hash: b.inspected,
+      },
+      writes: ["MemberGuards"],
+      implementation: b.hostCall,
+    },
+    hashOfProperty: {
+      args: { object: b.object, key: b.propertyKey.loose },
+      returns: b.u32,
+      capability: "js",
+      throws: true,
+      uses: { object: [b.testedByKey(b.keyFrom("key"))] },
+      implementation: b.hostCall,
+    },
+    threadBehindStandIn: {
+      args: { value: b.any },
+      returns: b.any,
+      capability: "js",
+      uses: { value: [b.everything] },
+      implementation: b.hostCall,
+    },
     createCommonJSModule: createsModuleObject,
     // Its code says what it does.
     createFIFO: b.otherwiseBy(b.compiled("builtins/Fifo", "createFIFO")),
@@ -328,4 +365,8 @@ export default b.declarations(
       implementation: b.hostCall,
     },
   }),
+  b.extend("%PrivateGlobals%.asyncContextOfThisThread", { marks: ["NeedsThreads", "MayBeAbsent"] }),
+  b.extend("%PrivateGlobals%.defineIfStillLazy", { marks: ["NeedsThreads", "MayBeAbsent"] }),
+  b.extend("%PrivateGlobals%.hashOfProperty", { marks: ["NeedsThreads", "MayBeAbsent"] }),
+  b.extend("%PrivateGlobals%.threadBehindStandIn", { marks: ["NeedsThreads", "MayBeAbsent"] }),
 );

@@ -357,6 +357,8 @@ function Writable(options): void {
     // [destroyImpl.kDestroy]: undefined,
   };
 
+  if (USES_THREADS) this.$owningThread = require("internal/threads").becomeOwner();
+  if (USES_THREADS) this.$takesLateCalls = undefined;
   this._writableState = new WritableState(options, this, false);
 
   if (options) {
@@ -402,6 +404,7 @@ Writable.prototype.pipe = function () {
 };
 
 function _write(stream, chunk, encoding, cb?) {
+  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
   const state = stream._writableState;
 
   if (cb == null || typeof cb !== "function") {
@@ -462,8 +465,10 @@ Writable.prototype.write = function (chunk, encoding, cb) {
 
   return _write(this, chunk, encoding, cb) === true;
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Writable.prototype.write);
 
 Writable.prototype.cork = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._writableState;
 
   state[kState] |= kCorked;
@@ -471,6 +476,7 @@ Writable.prototype.cork = function () {
 };
 
 Writable.prototype.uncork = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._writableState;
 
   if (state.corked) {
@@ -485,6 +491,7 @@ Writable.prototype.uncork = function () {
 };
 
 Writable.prototype.setDefaultEncoding = function setDefaultEncoding(encoding) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   // node::ParseEncoding() requires lower case.
   if (typeof encoding === "string") encoding = StringPrototypeToLowerCase.$call(encoding);
   if (!Buffer.isEncoding(encoding)) throw $ERR_UNKNOWN_ENCODING(encoding);
@@ -561,6 +568,10 @@ function onwriteError(stream, state, er, cb) {
 
 function onwrite(stream, er) {
   const state = stream._writableState;
+  if (USES_THREADS) {
+    const { checkOwnerOrLeaveCallToIt, finishLateWrite } = require("internal/threads");
+    if (checkOwnerOrLeaveCallToIt(stream, finishLateWrite, er, state.onwrite)) return;
+  }
 
   if ((state[kState] & kExpectWriteCb) === 0) {
     errorOrDestroy(stream, $ERR_MULTIPLE_CALLBACK());
@@ -756,6 +767,7 @@ Writable.prototype._write = function (chunk, encoding, cb) {
 Writable.prototype._writev = null;
 
 Writable.prototype.end = function (chunk, encoding, cb) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._writableState;
 
   if (typeof chunk === "function") {
@@ -835,6 +847,10 @@ function needFinish(state) {
 }
 
 function onFinish(stream, state, err) {
+  if (USES_THREADS) {
+    const { checkOwnerOrLeaveCallToIt, finishLateFinal } = require("internal/threads");
+    if (checkOwnerOrLeaveCallToIt(stream, finishLateFinal, onFinish, state, err)) return;
+  }
   if ((state[kState] & kPrefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;
@@ -878,6 +894,8 @@ function prefinish(stream, state) {
 
 function finishMaybe(stream, state, sync?) {
   if (needFinish(state)) {
+    if (USES_THREADS && stream.$abortSignals && require("internal/threads").withholdsFinal(stream, state, finishMaybe))
+      return;
     prefinish(stream, state);
     if (state.pendingcb === 0) {
       if (sync) {
@@ -1067,6 +1085,10 @@ ObjectDefineProperties(Writable.prototype, {
 
 const destroy = destroyImpl.destroy;
 Writable.prototype.destroy = function (err, cb) {
+  if (USES_THREADS && require("internal/threads").checkOwnerUnlessDestroyed(this)) {
+    if (typeof cb === "function") cb();
+    return this;
+  }
   const state = this._writableState;
 
   // Invoke pending callbacks.
@@ -1103,6 +1125,7 @@ Writable.toWeb = function (streamWritable) {
 };
 
 Writable.prototype[SymbolAsyncDispose] = function () {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let error;
   if (!this.destroyed) {
     error = this.writableFinished ? null : $makeAbortError();

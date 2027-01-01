@@ -47,6 +47,10 @@ test("what the realm of a run may lack is not always locked", () => {
   }
 });
 
+test("what only a program without threads lacks may be always locked", () => {
+  expect(problemsOf("Constructor", "AlwaysLocked", ["MayBeAbsent", "NeedsThreads"])).toEqual([]);
+});
+
 test("a property and an accessor may change on their own", () => {
   for (const kind of ["DataProperty", "Accessor"] as const) expect(problemsOf(kind, "ChangesOnItsOwn")).toEqual([]);
 });

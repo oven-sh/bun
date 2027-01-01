@@ -1,0 +1,9 @@
+# min(a, min(b, left) + 1), where `left` is the result of the turn before, is min(a, b + 1, left + 1). Signed elements leave it room for that step. f1 = least
+# -- source: main.js
+# function least(row) { let left = 0, diagonal = 0; for (let j = 0; j < row.length; j++) { const above = row[j + 1]; row[j + 1] = left = Math.min(diagonal + (j & 1), Math.min(left, above) + 1); diagonal = above; } return left; }
+# for (let n = 0; n < 40; n++) console.log(least(new Int32Array(n)), least(new Int32Array(n + 1)));
+# -- end of source
+# RUN: walk f1 mechanisms=all
+# CHECK: ([[left]]: int[-2147483648, {{*}}] @Int64, {{*}} isLoopHead=true
+# CHECK: [[stepped]]: {{*}} @Int64 = Add [[left]], {{*}} form=Integers
+# CHECK: CallInline -, {{*}}, {{*}}, [[stepped]] inlineBuiltin=MathMin

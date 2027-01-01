@@ -70,6 +70,8 @@ void JSDOMConstructorBase::initializeBaseProperties(JSC::VM& vm, unsigned length
     m_originalName.set(vm, this, nameString);
     putDirect(vm, JSC::Identifiers::nameAtom(), nameString, JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
     putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete);
+    if (JSC::threadsEnabled()) [[unlikely]]
+        JSC::LazyConstructors::markAsPrototype(vm, this);
 }
 
 } // namespace WebCore

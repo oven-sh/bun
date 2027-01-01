@@ -109,11 +109,14 @@ inline void willRequire(JSC::JSGlobalObject* globalObject, JSC::JSValue specifie
 }
 // For a built-in that runs uncompiled code or exposes objects that the compiler treated as unreachable.
 JSC::JSValue errorIfUnseenCodeIsRefused(JSC::JSGlobalObject*, ASCIILiteral builtin);
+JSC::JSValue errorIfBuildSawNoAddon(JSC::JSGlobalObject*, const WTF::String& path);
 JSC::JSValue errorIfBuildSawNoPlugin(JSC::JSGlobalObject*);
 std::optional<JSC::EncodedJSValue> takeSavedResolution(JSC::JSGlobalObject*, const BunString* space, const BunString* name, const BunString* importer, bool& engineAsks);
 void saveResolution(JSC::JSGlobalObject*, const BunString* space, const BunString* name, const BunString* importer, JSC::JSValue resultOrThrownValue, bool isThrown);
 bool hasSavedResolutions();
 void clearSavedResolutions(JSC::JSGlobalObject*);
+// Before this native thread's VM is destroyed: they hold Strong handles.
+void destroySavedResolutions();
 // False in an executable built without --compile-inspector: a debugger can reach what the compiler treated as unreachable.
 bool isDebuggerAdmitted();
 JSC::JSValue errorIfDebuggerIsRefused(JSC::JSGlobalObject*, ASCIILiteral builtin);

@@ -392,6 +392,7 @@ var access = function access(path, mode, callback?) {
     callback = ensureCallback(callback);
 
     const signal = options?.signal;
+    if (USES_THREADS && signal) require("internal/threads").followSignal(signal);
     if (signal?.aborted) {
       nextTick(callback, $makeAbortError(undefined, { cause: signal.reason }));
       return;
@@ -1061,6 +1062,11 @@ function opendirNotDirError(path) {
 // which run the eager path check with an async stat instead.
 const kAlreadyValidated = Symbol("kAlreadyValidated");
 
+const kInsteadOfDir = "Pass its path to other threads, or share the result of readdir()";
+const checkDir = USES_THREADS
+  ? (it: object) => require("internal/threads").refuseOtherThreads(it, "A Dir", kInsteadOfDir)
+  : (undefined as never);
+
 class Dir {
   /**
    * `-1` when closed. stdio handles (0, 1, 2) don't actually get closed by
@@ -1101,6 +1107,7 @@ class Dir {
       }
     }
     this.#handle = $toLength(handle);
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     this.#path = path;
     this.#options = options;
   }
@@ -1117,6 +1124,7 @@ class Dir {
   }
 
   #enqueue(run) {
+    if (USES_THREADS) checkDir(this);
     const prev = this.#pendingOp;
     let p;
     if (prev) {
@@ -1137,6 +1145,7 @@ class Dir {
   }
 
   readSync() {
+    if (USES_THREADS) checkDir(this);
     if (this.#handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
@@ -1201,6 +1210,7 @@ class Dir {
   }
 
   closeSync() {
+    if (USES_THREADS) checkDir(this);
     const handle = this.#handle;
     if (handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
@@ -1211,11 +1221,13 @@ class Dir {
   // Like node, disposing an already-closed Dir is a no-op rather than
   // ERR_DIR_CLOSED so `using`/`await using` compose with an explicit close().
   [Symbol.dispose]() {
+    if (USES_THREADS) checkDir(this);
     if (this.#handle < 0) return;
     this.closeSync();
   }
 
   async [Symbol.asyncDispose]() {
+    if (USES_THREADS) checkDir(this);
     if (this.#handle < 0) return;
     await this.close();
   }
@@ -1239,6 +1251,13 @@ class Dir {
     }
   }
 }
+
+if (USES_THREADS)
+  Dir.prototype[Symbol.asyncIterator] = require("internal/threads").keepGeneratorsOf(
+    Dir.prototype[Symbol.asyncIterator],
+    "A Dir",
+    kInsteadOfDir,
+  );
 
 function glob(pattern: string | string[], options, callback) {
   if (typeof options === "function") {
@@ -1265,6 +1284,15 @@ function materializeStream<T>(name: string, value: T): T {
   Reflect.defineProperty(exports, name, { value, writable: true, configurable: true });
   return value;
 }
+
+const loadExport = USES_THREADS
+  ? function <T>(name: string, load: () => T): T {
+      const before = $hashOfProperty(exports, name);
+      const value = load();
+      $defineIfStillLazy(exports, name, { value, writable: true, configurable: true }, before);
+      return value;
+    }
+  : (undefined as never);
 
 var exports = {
   appendFile,
@@ -1371,30 +1399,35 @@ var exports = {
   Dir,
   Stats,
   get ReadStream() {
+    if (USES_THREADS) return loadExport("ReadStream", () => require("internal/fs/streams").ReadStream);
     return materializeStream("ReadStream", require("internal/fs/streams").ReadStream);
   },
   set ReadStream(value) {
     materializeStream("ReadStream", value);
   },
   get WriteStream() {
+    if (USES_THREADS) return loadExport("WriteStream", () => require("internal/fs/streams").WriteStream);
     return materializeStream("WriteStream", require("internal/fs/streams").WriteStream);
   },
   set WriteStream(value) {
     materializeStream("WriteStream", value);
   },
   get FileReadStream() {
+    if (USES_THREADS) return loadExport("FileReadStream", () => require("internal/fs/streams").ReadStream);
     return materializeStream("FileReadStream", require("internal/fs/streams").ReadStream);
   },
   set FileReadStream(value) {
     materializeStream("FileReadStream", value);
   },
   get Utf8Stream() {
+    if (USES_THREADS) return loadExport("Utf8Stream", () => require("internal/streams/fast-utf8-stream"));
     return materializeStream("Utf8Stream", require("internal/streams/fast-utf8-stream"));
   },
   set Utf8Stream(value) {
     materializeStream("Utf8Stream", value);
   },
   get FileWriteStream() {
+    if (USES_THREADS) return loadExport("FileWriteStream", () => require("internal/fs/streams").WriteStream);
     return materializeStream("FileWriteStream", require("internal/fs/streams").WriteStream);
   },
   set FileWriteStream(value) {

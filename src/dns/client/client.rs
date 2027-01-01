@@ -90,6 +90,12 @@ pub struct Client<S: System, R> {
     answers: Answers<R>,
 }
 
+/// What the program has set on a [`Client`].
+pub struct Settings {
+    servers: Option<Vec<SocketAddr>>,
+    local_ips: (Option<Ipv4Addr>, Option<Ipv6Addr>),
+}
+
 fn load_config(system: &mut impl System, timeout: Option<Duration>) -> Config {
     let mut config = Config::load(system);
     config.timeout = timeout.or(config.timeout).map(|it| it.max(MIN_TIMEOUT));
@@ -123,6 +129,22 @@ impl<S: System, R> Client<S, R> {
             now: Duration::ZERO,
             steps: VecDeque::new(),
             answers: Vec::new(),
+        }
+    }
+
+    pub fn settings(&self) -> Settings {
+        Settings {
+            servers: (!self.uses_system_servers).then(|| self.servers.as_configured()),
+            local_ips: (self.local_v4, self.local_v6),
+        }
+    }
+
+    /// Before the first request.
+    pub fn restore(&mut self, settings: Settings) {
+        (self.local_v4, self.local_v6) = settings.local_ips;
+        if let Some(servers) = settings.servers {
+            self.uses_system_servers = false;
+            self.servers.replace(servers.into_iter());
         }
     }
 

@@ -80,7 +80,7 @@ typedef uint32_t insn_t;
 #define BREAKPOINT ((insn_t)0xd4200000) // BRK #0
 #endif
 
-#define MAX_REGIONS 8
+#define MAX_REGIONS 256 // `--aot` cuts the code into dozens of segments
 #define STARTS_HEADER_WORDS 3 // u64 magic, version, count
 #define TRACE_HEADER_WORDS 5  // u64 magic, version, slide, starts, count
 #define STARTS_MAGIC UINT64_C(0x4e55425354525453) // "STRTSBUN" little-endian
@@ -154,17 +154,27 @@ static int swallow_signal(int sig)
 #endif
 }
 
+// A handler that runs with our signals blocked is killed by its first breakpoint.
+static int pass_sigaction(sigaction_fn real, int sig, const struct sigaction *act, struct sigaction *old)
+{
+    if (armed && swallow_signal(sig)) {
+        if (old) memset(old, 0, sizeof *old);
+        return 0;
+    }
+    if (!armed || !act) return real(sig, act, old);
+    struct sigaction copy = *act;
+    sigdelset(&copy.sa_mask, SIGTRAP);
+    if (swallow_signal(SIGILL)) sigdelset(&copy.sa_mask, SIGILL);
+    return real(sig, &copy, old);
+}
+
 #if defined(__linux__)
 static sigaction_fn real_sigaction;
 
 int sigaction(int sig, const struct sigaction *act, struct sigaction *old)
 {
     if (!real_sigaction) real_sigaction = (sigaction_fn)dlsym(RTLD_NEXT, "sigaction");
-    if (armed && swallow_signal(sig)) {
-        if (old) memset(old, 0, sizeof *old);
-        return 0;
-    }
-    return real_sigaction(sig, act, old);
+    return pass_sigaction(real_sigaction, sig, act, old);
 }
 
 // mimalloc's scavenger (and any library that wants a quiet background thread)
@@ -198,13 +208,9 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old)
 #else
 static int interposed_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
 {
-    if (armed && swallow_signal(sig)) {
-        if (old) memset(old, 0, sizeof *old);
-        return 0;
-    }
     // dyld interposition does not redirect this dylib's own calls, so this
     // reaches the real libSystem sigaction without recursion.
-    return sigaction(sig, act, old);
+    return pass_sigaction(sigaction, sig, act, old);
 }
 
 typedef int (*sigmask_fn)(int, const sigset_t *, sigset_t *);

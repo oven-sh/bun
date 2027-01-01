@@ -23,6 +23,7 @@
 
 #if LAZY_LOAD_SQLITE
 #include "lazy_sqlite3.h"
+#include "SharedNative.h"
 #define LAZY_SQLITE_HAS_LOAD_EXTENSION() (lazy_sqlite3_load_extension != nullptr)
 #else
 #ifndef SQLITE_ENABLE_SESSION
@@ -42,9 +43,12 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #endif
 
 #include "NodeSqlite.h"
+#include "SqliteSharedCache.h"
 #include "SqliteUserFunction.h"
 
 #include "ZigGlobalObject.h"
+#include "OwnBytes.h"
+#include "BunJSThreads.h"
 #include "ErrorCode.h"
 #include "BunString.h"
 #include "JSDOMBinding.h"
@@ -141,6 +145,7 @@ extern "C" const char* Bun__sqlite3_version()
 namespace Bun {
 
 using namespace JSC;
+using SqliteSharedCache::CheckedSQL;
 using namespace WebCore;
 
 // Adopt a sqlite3_malloc'd buffer (serialize/changeset/patchset output) as a
@@ -152,7 +157,7 @@ static JSC::JSUint8Array* adoptSqliteBuffer(JSGlobalObject* globalObject, Sqlite
     if (!data || !len)
         return JSC::JSUint8Array::create(globalObject, structure, 0);
     auto buffer = ArrayBuffer::createFromBytes({ static_cast<uint8_t*>(data.release()), len },
-        createSharedTask<void(void*)>([](void* p) { sqlite3_free(p); }));
+        Bun::destructorForOwnBytes(createSharedTask<void(void*)>([](void* p) { sqlite3_free(p); })));
     return JSC::JSUint8Array::create(globalObject, structure, WTF::move(buffer), 0, len);
 }
 
@@ -536,6 +541,7 @@ struct OpenDatabaseOwner {
     JSC::VM* vm;
     // The Bun.ModuleGraph context whose script opened it (0: none): closed when that graph is disposed.
     WebCore::ScriptExecutionContextIdentifier graphContext;
+    uint32_t seat { Bun__JSThreads__currentSeat() };
 };
 static WTF::HashMap<JSDatabaseSync*, OpenDatabaseOwner>& openDatabases()
 {
@@ -548,6 +554,27 @@ static void registerOpenDatabase(JSDatabaseSync* db, JSC::JSGlobalObject* global
     // The destructor is what removes the raw pointer again (via
     // closeInternal), so it must run before the cell's memory is reused.
     static_assert(JSDatabaseSync::needsDestruction == JSC::NeedsDestruction);
+    if (Bun::isSpawnedThread(globalObject->vm())) [[unlikely]] {
+        Bun__JSThreads__willUseEventLoop();
+        db->m_mayOrphanStatements = true;
+        auto* state = Bun::threadState(globalObject->vm());
+        state->mayHaveSharedCacheOfSQLite |= LAZY_LOAD_SQLITE;
+        state->isInTransactionOfNodeSQLite = [](JSC::VM& vm) {
+            WTF::Locker locker { openDatabasesLock };
+            for (auto& [each, owner] : openDatabases()) {
+                if (owner.vm == &vm && owner.seat == Bun__JSThreads__currentSeat() && each->connection() && !sqlite3_get_autocommit(each->connection()))
+                    return true;
+            }
+            return false;
+        };
+    }
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        // Other threads take the lock too, so this comes first.
+        OpenDatabaseOwner owner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) };
+        WTF::Locker locker { openDatabasesLock };
+        openDatabases().set(db, owner);
+        return;
+    }
     WTF::Locker locker { openDatabasesLock };
     openDatabases().set(db, OpenDatabaseOwner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) });
 }
@@ -556,6 +583,15 @@ static void unregisterOpenDatabase(JSDatabaseSync* db)
 {
     WTF::Locker locker { openDatabasesLock };
     openDatabases().remove(db);
+}
+
+void removeBusyHandlersOfNodeSqlite(JSC::VM& vm)
+{
+    WTF::Locker locker { openDatabasesLock };
+    for (auto& [db, owner] : openDatabases()) {
+        if (sqlite3* handle = owner.vm == &vm ? db->connectionEvenIfClosing() : nullptr)
+            sqlite3_busy_timeout(handle, 0);
+    }
 }
 
 JSDatabaseSync::~JSDatabaseSync()
@@ -668,7 +704,7 @@ int JSDatabaseSync::didFinishQuery(unsigned, void* database, void* statement, vo
     auto* stmt = static_cast<sqlite3_stmt*>(statement);
     SqlitePtr<char> expanded { sqlite3_expanded_sql(stmt) };
     if (const char* sql = expanded ? expanded.get() : sqlite3_sql(stmt))
-        db->m_finishedQueries.append({ sqliteText(sql), *static_cast<sqlite3_int64*>(nanoseconds) });
+        db->m_finishedQueries.append({ CheckedSQL::withoutCheck(sql), *static_cast<sqlite3_int64*>(nanoseconds) });
     return 0;
 }
 
@@ -726,7 +762,7 @@ extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC:
     {
         WTF::Locker locker { openDatabasesLock };
         for (auto& entry : openDatabases()) {
-            if (entry.value.vm == exitingVM)
+            if (entry.value.vm == exitingVM && Bun__JSThreads__isClosingSeat(entry.value.seat))
                 toClose.append(entry.key);
         }
     }
@@ -812,8 +848,12 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
 
     auto utf8 = tryUTF8(globalObject, scope, m_location);
     RETURN_IF_EXCEPTION(scope, false);
+    if (SqliteSharedCache::refusesToOpen(utf8.legacyCStringPointer(), flags)) [[unlikely]] {
+        throwSqliteMessage(globalObject, scope, SQLITE_ERROR, SqliteSharedCache::refusal);
+        return false;
+    }
     SqlitePtr<sqlite3> db;
-    int r = sqlite3_open_v2(utf8.legacyCStringPointer(), outPtr(db), flags, nullptr);
+    int r = sqlite3_open_v2(utf8.legacyCStringPointer(), outPtr(db), SqliteSharedCache::withoutDefault(flags), nullptr);
     if (r != SQLITE_OK) {
         if (db) {
             throwSqliteError(globalObject, scope, db.get());
@@ -853,6 +893,9 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
         int initial = m_config.initialLimits[static_cast<size_t>(info.id)];
         if (initial >= 0) sqlite3_limit(db.get(), info.id, initial);
     }
+
+    Bun::letOtherThreadsRunDuringQueries(db.get());
+    SqliteSharedCache::addCheck(db.get());
 
     if (int r = sqlite3_busy_timeout(db.get(), m_config.timeout); r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, db.get(), r);
@@ -919,6 +962,8 @@ JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncDispose);
     auto& vm = JSC::getVM(globalObject);                                                      \
     auto scope = DECLARE_THROW_SCOPE(vm);                                                     \
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(callFrame->thisValue());           \
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]                         \
+        return {};                                                                            \
     if (!self) [[unlikely]] {                                                                 \
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "DatabaseSync"_s); \
         return {};                                                                            \
@@ -950,6 +995,8 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDispose, (JSGlobalObject * globalObject, 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(callFrame->thisValue());
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (self && self->isOpen() && !self->isPublishing()) {
         self->closeInternal();
         CHECK_UDF_EXCEPTION(scope);
@@ -974,7 +1021,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncExec, (JSGlobalObject * globalObject, Cal
     // m_db (deferred close) but the handle itself stays valid until this
     // frame's BusyScope unwinds, so read the error from it.
     sqlite3* conn = self->connection();
-    int r = sqlite3_exec(conn, utf8.legacyCStringPointer(), nullptr, nullptr, nullptr);
+    int r = sqlite3_exec(conn, CheckedSQL(utf8.legacyCStringPointer(), CheckedSQL::Script).text(), nullptr, nullptr, nullptr);
     CHECK_UDF_EXCEPTION(scope);
     if (r != SQLITE_OK) {
         throwSqliteError(globalObject, scope, conn);
@@ -1027,7 +1074,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncPrepare, (JSGlobalObject * globalObject, 
     // length and avoids narrowing a size_t into int. Capture the connection
     // before the call for the error path (see jsDatabaseSyncExec).
     sqlite3* conn = self->connection();
-    int r = sqlite3_prepare_v2(conn, utf8.legacyCStringPointer(), -1, outPtr(stmt), nullptr);
+    int r = sqlite3_prepare_v2(conn, CheckedSQL(utf8.legacyCStringPointer(), CheckedSQL::FirstStatement).text(), -1, outPtr(stmt), nullptr);
     // prepare() runs the authorizer callback (if any), which may
     // throw — surface that over SQLite's generic "not authorized".
     CHECK_UDF_EXCEPTION(scope);
@@ -1550,6 +1597,8 @@ static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const ch
 {
     if (sqliteScriptIsForbidden) [[unlikely]]
         return SQLITE_DENY;
+    if (actionCode == SQLITE_FUNCTION && SqliteSharedCache::isRefusedHere() && !strcmp(p2, SqliteSharedCache::nameOfCheck.characters())) [[unlikely]]
+        return SQLITE_OK;
     auto* db = static_cast<JSDatabaseSync*>(userData);
     auto* globalObject = db->globalObject();
     auto& vm = getVM(globalObject);
@@ -1636,6 +1685,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncSetAuthorizer, (JSGlobalObject * globalOb
         return throwNodeArgType(globalObject, scope, "callback"_s, "a function or null"_s);
     }
     self->m_authorizer.set(vm, self, arg0.getObject());
+    self->m_mayOrphanStatements = true;
     int r = sqlite3_set_authorizer(self->connection(), nodeSqliteAuthorizerCallback, self);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
@@ -1806,6 +1856,8 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncCreateTagStore, (JSGlobalObject * globalO
 JSC_DEFINE_CUSTOM_GETTER(jsDatabaseSyncIsOpen, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(JSValue::decode(thisValue));
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) return JSValue::encode(jsUndefined());
     (void)globalObject;
     return JSValue::encode(jsBoolean(self->isOpen()));
@@ -1816,6 +1868,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsDatabaseSyncIsTransaction, (JSGlobalObject * globalOb
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(JSValue::decode(thisValue));
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) return JSValue::encode(jsUndefined());
     if (!self->isOpen()) {
         return throwNodeState(globalObject, scope, "database is not open"_s);
@@ -1827,6 +1881,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsDatabaseSyncLimits, (JSGlobalObject * globalObject, E
 {
     auto& vm = getVM(globalObject);
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(JSValue::decode(thisValue));
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) return JSValue::encode(jsUndefined());
     // Same wrapper for the lifetime of the DatabaseSync; it stays valid
     // across close()/open() and just reports ERR_INVALID_STATE while
@@ -2124,7 +2180,7 @@ JSStatementSync::~JSStatementSync()
     // Do NOT dereference m_database unless this is on the list. Otherwise GC
     // may have already destroyed the JSDatabaseSync, leaving the WriteBarrier
     // pointing at freed memory.
-    if (auto* database = m_database.unvalidatedGet(); isOnList() && database->m_authorizer && sqliteCommitsWhenFinalized(m_stmt.get())) {
+    if (auto* database = m_database.unvalidatedGet(); isOnList() && database->m_mayOrphanStatements && (numberOfThreadsParkedInSqlite || (database->m_authorizer && sqliteCommitsWhenFinalized(m_stmt.get())))) {
         remove();
         database->orphanStatement(WTF::move(m_stmt));
         return;
@@ -2383,6 +2439,8 @@ JSC_DECLARE_HOST_FUNCTION(jsStatementSyncSetAllowUnknownNamedParameters);
     auto& vm = JSC::getVM(globalObject);                                                       \
     auto scope = DECLARE_THROW_SCOPE(vm);                                                      \
     JSStatementSync* self = dynamicDowncast<JSStatementSync>(callFrame->thisValue());          \
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]                          \
+        return {};                                                                             \
     if (!self) [[unlikely]] {                                                                  \
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSync"_s); \
         return {};                                                                             \
@@ -2630,12 +2688,14 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncSourceSQL, (JSGlobalObject * globalObjec
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSStatementSync* self = dynamicDowncast<JSStatementSync>(JSValue::decode(thisValue));
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) return JSValue::encode(jsUndefined());
     if (self->isFinalized()) {
         return throwNodeState(globalObject, scope, "statement has been finalized"_s);
     }
     const char* sql = sqlite3_sql(self->statement());
-    return JSValue::encode(jsString(vm, sqliteText(sql ? sql : "").releaseImpl()));
+    return JSValue::encode(jsString(vm, CheckedSQL::withoutCheck(sql ? sql : "").releaseImpl()));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncExpandedSQL, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
@@ -2643,6 +2703,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncExpandedSQL, (JSGlobalObject * globalObj
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSStatementSync* self = dynamicDowncast<JSStatementSync>(JSValue::decode(thisValue));
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) return JSValue::encode(jsUndefined());
     if (self->isFinalized()) {
         return throwNodeState(globalObject, scope, "statement has been finalized"_s);
@@ -2652,7 +2714,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncExpandedSQL, (JSGlobalObject * globalObj
         throwSqliteMessage(globalObject, scope, SQLITE_NOMEM, "Expanded SQL text would exceed configured limits"_s);
         return {};
     }
-    return JSValue::encode(jsString(vm, sqliteText(expanded.get()).releaseImpl()));
+    return JSValue::encode(jsString(vm, CheckedSQL::withoutCheck(expanded.get()).releaseImpl()));
 }
 
 static const HashTableValue JSStatementSyncPrototypeTableValues[] = {
@@ -2754,6 +2816,8 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIteratorNext, (JSGlobalObject * globalOb
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* self = dynamicDowncast<JSStatementSyncIterator>(callFrame->thisValue());
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) [[unlikely]] {
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSyncIterator"_s);
         return {};
@@ -2809,6 +2873,8 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIteratorReturn, (JSGlobalObject * global
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* self = dynamicDowncast<JSStatementSyncIterator>(callFrame->thisValue());
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) [[unlikely]] {
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSyncIterator"_s);
         return {};
@@ -2910,6 +2976,8 @@ GCClient::IsoSubspace* JSNodeSqliteSession::subspaceForImpl(VM& vm)
     auto& vm = JSC::getVM(globalObject);                                                      \
     auto scope = DECLARE_THROW_SCOPE(vm);                                                     \
     JSNodeSqliteSession* self = dynamicDowncast<JSNodeSqliteSession>(callFrame->thisValue()); \
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]                         \
+        return {};                                                                            \
     if (!self) [[unlikely]] {                                                                 \
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "Session"_s);      \
         return {};                                                                            \
@@ -2984,6 +3052,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSessionDispose, (JSGlobalObject * globalObject, CallF
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* self = dynamicDowncast<JSNodeSqliteSession>(callFrame->thisValue());
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self || self->isStale() || self->session() == nullptr) {
         return JSValue::encode(jsUndefined());
     }
@@ -3077,6 +3147,8 @@ GCClient::IsoSubspace* JSNodeSqliteLimits::subspaceForImpl(VM& vm)
 
 bool JSNodeSqliteLimits::getOwnPropertySlot(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, PropertySlot& slot)
 {
+    if (slot.isVMInquiry() ? Bun::belongsToAnotherThread(object) : Bun::throwIfOfAnotherThread(globalObject, object)) [[unlikely]]
+        return false;
     auto* self = uncheckedDowncast<JSNodeSqliteLimits>(object);
     // Only intercept the eleven known names; anything else (symbols,
     // toString, unknown props) falls through to ordinary lookup so the
@@ -3110,6 +3182,8 @@ bool JSNodeSqliteLimits::getOwnPropertySlot(JSObject* object, JSGlobalObject* gl
 
 bool JSNodeSqliteLimits::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, cell)) [[unlikely]]
+        return {};
     auto* self = uncheckedDowncast<JSNodeSqliteLimits>(cell);
     if (!propertyName.isSymbol()) {
         int id = findLimitId(propertyName.publicName());
@@ -3303,7 +3377,7 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
         // Intentional divergence from Node (which uses prepare_v2) — the
         // hint is allocator-only, not observable behavior.
         sqlite3* conn = db->connection();
-        int r = sqlite3_prepare_v3(conn, utf8.legacyCStringPointer(), -1, SQLITE_PREPARE_PERSISTENT, outPtr(stmt), nullptr);
+        int r = sqlite3_prepare_v3(conn, CheckedSQL(utf8.legacyCStringPointer(), CheckedSQL::FirstStatement).text(), -1, SQLITE_PREPARE_PERSISTENT, outPtr(stmt), nullptr);
         // prepare() runs the authorizer callback (if any), which may
         // throw — surface that over SQLite's generic "not authorized"
         // so we don't overwrite the user's exception. Mirrors
@@ -3381,6 +3455,8 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
     auto& vm = JSC::getVM(globalObject);                                                        \
     auto scope = DECLARE_THROW_SCOPE(vm);                                                       \
     JSNodeSqliteTagStore* self = dynamicDowncast<JSNodeSqliteTagStore>(callFrame->thisValue()); \
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]                           \
+        return {};                                                                              \
     if (!self) [[unlikely]] {                                                                   \
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "SQLTagStore"_s);    \
         return {};                                                                              \
@@ -3437,21 +3513,27 @@ JSC_DEFINE_HOST_FUNCTION(jsTagStoreClear, (JSGlobalObject * globalObject, CallFr
     return JSValue::encode(jsUndefined());
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsTagStoreCapacity, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(jsTagStoreCapacity, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     auto* self = dynamicDowncast<JSNodeSqliteTagStore>(JSValue::decode(thisValue));
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) return JSValue::encode(jsUndefined());
     return JSValue::encode(jsNumber(static_cast<double>(self->capacity())));
 }
-JSC_DEFINE_CUSTOM_GETTER(jsTagStoreSize, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(jsTagStoreSize, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     auto* self = dynamicDowncast<JSNodeSqliteTagStore>(JSValue::decode(thisValue));
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) return JSValue::encode(jsUndefined());
     return JSValue::encode(jsNumber(static_cast<double>(self->size())));
 }
-JSC_DEFINE_CUSTOM_GETTER(jsTagStoreDb, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(jsTagStoreDb, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     auto* self = dynamicDowncast<JSNodeSqliteTagStore>(JSValue::decode(thisValue));
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
+        return {};
     if (!self) return JSValue::encode(jsUndefined());
     auto* db = self->database();
     return JSValue::encode(db ? JSValue(db) : jsUndefined());
@@ -3527,6 +3609,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, Cal
         return throwNodeArgType(globalObject, scope, "sourceDb"_s, "an object"_s);
     }
     auto* sourceDb = dynamicDowncast<JSDatabaseSync>(sourceVal);
+    if (Bun::throwIfOfAnotherThread(globalObject, sourceDb)) [[unlikely]]
+        return {};
     if (!sourceDb) {
         return throwNodeArgType(globalObject, scope, "sourceDb"_s, "an object"_s);
     }
@@ -3624,7 +3708,11 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, Cal
     // The source db is already open (so this can never be the process's first
     // open), but keep the "config before any open" invariant local and free.
     Bun__initializeSQLite();
-    int r = sqlite3_open_v2(destPathUtf8.legacyCStringPointer(), outPtr(dest), SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr);
+    if (SqliteSharedCache::refusesToOpen(destPathUtf8.legacyCStringPointer(), SQLITE_OPEN_URI)) [[unlikely]] {
+        throwSqliteMessage(globalObject, scope, SQLITE_ERROR, SqliteSharedCache::refusal);
+        return rejectWithPending();
+    }
+    int r = sqlite3_open_v2(destPathUtf8.legacyCStringPointer(), outPtr(dest), SqliteSharedCache::withoutDefault(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI), nullptr);
     if (r != SQLITE_OK) {
         if (dest) {
             throwSqliteError(globalObject, scope, dest.get());

@@ -11,6 +11,7 @@ namespace Bun {
 template<typename Each>
 void forEachModuleRegistrySpecifier(JSC::JSModuleLoader* loader, const Each& each)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = loader->vm();
     for (auto& [key, entry] : loader->moduleMap()) {
         if (!key.first || !entry)

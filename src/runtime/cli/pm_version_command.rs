@@ -182,6 +182,7 @@ impl Version {
 }
 
 impl PmVersionCommand {
+    #[optimize(size)]
     pub(crate) fn exec(
         ctx: command::Context<'_>,
         pm: &mut PackageManager,

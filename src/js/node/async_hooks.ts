@@ -27,7 +27,8 @@
 // that shares its tail with every other capture.
 //
 const setAsyncHooksEnabled = $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1);
-const asyncContext = $asyncContext;
+// Each thread has its own.
+const asyncContext: typeof $asyncContext = USES_THREADS ? undefined! : $asyncContext;
 const { validateFunction, validateString, validateObject } = require("internal/validators");
 // SameValue in pure operators. Node compares stores with the primordial
 // ObjectIs; capturing Object.is here would still inherit a patch applied
@@ -97,8 +98,8 @@ function debugFormatContextValue(frame: Frame | undefined) {
 let frameMutations = 0;
 
 function get(): Frame | undefined {
-  $debug("get", debugFormatContextValue($getInternalField(asyncContext, 0)));
-  return $getInternalField(asyncContext, 0);
+  $debug("get", debugFormatContextValue($getInternalField($asyncContext, 0)));
+  return $getInternalField(USES_THREADS ? $asyncContext : asyncContext, 0);
 }
 
 // Until a frame is put in place for the first time, every context that a job could capture is undefined, and the engine captures and restores nothing.
@@ -112,7 +113,7 @@ let hasResourceConstructorMoreToDo = true;
 
 function constructorRunsForFirstTime() {
   hasConstructorRun = true;
-  hasResourceConstructorMoreToDo = hasEnabledCreateHook;
+  if (!USES_THREADS) hasResourceConstructorMoreToDo = hasEnabledCreateHook;
   if (!isTrackingEnabled) setAsyncHooksEnabled(false);
 }
 
@@ -120,10 +121,11 @@ function set(frame: Frame | undefined) {
   $assert(assertValidFrame(frame));
   $debug("set", debugFormatContextValue(frame));
   if (IS_COMPILED_AHEAD_OF_TIME && !isTrackingEnabled && frame !== undefined) {
-    isTrackingEnabled = true;
+    // In this order: another thread that sees the variable goes on at once.
     setAsyncHooksEnabled(true);
+    isTrackingEnabled = true;
   }
-  return $putInternalField(asyncContext, 0, frame);
+  return $putInternalField(USES_THREADS ? $asyncContext : asyncContext, 0, frame);
 }
 
 function isMasked(frame: Frame | undefined, storage: AsyncLocalStorage): boolean {
@@ -341,6 +343,12 @@ class AsyncLocalStorage<T = any> {
     // nodes; see Frame.masked.
     var top = get();
     if (top !== undefined && lookup(top, this) !== undefined) {
+      if (USES_THREADS) {
+        return require("internal/threads").exclusively(() => {
+          top!.masked = mergeMasks(top!.masked, [this]);
+          frameMutations++;
+        });
+      }
       top.masked = mergeMasks(top.masked, [this]);
       frameMutations++;
     }
@@ -574,8 +582,15 @@ function createHook(hook: HookCallbacks) {
     disable() {
       if (enabledInit !== undefined) {
         const hooks = require("internal/async_hooks_tick").tickInitHooks;
-        const idx = hooks.indexOf(enabledInit);
-        if (idx !== -1) hooks.splice(idx, 1);
+        if (USES_THREADS) {
+          require("internal/threads").exclusively(() => {
+            const idx = hooks.indexOf(enabledInit!);
+            if (idx !== -1) hooks.splice(idx, 1);
+          });
+        } else {
+          const idx = hooks.indexOf(enabledInit);
+          if (idx !== -1) hooks.splice(idx, 1);
+        }
         enabledInit = undefined;
       }
       if (this[kHookEnabled]) {

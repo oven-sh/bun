@@ -14,7 +14,9 @@ use crate::sys::{self, Packet, Timeout, WaitPacket};
 pub fn try_spawn_dedicated(job: impl FnOnce() + Send + 'static) -> bool {
     let builder = std::thread::Builder::new().stack_size(256 * 1024);
     let run = || {
-        bun_core::Output::Source::configure_thread_no_js();
+        if !cfg!(test) {
+            bun_core::Output::Source::configure_thread_no_js();
+        }
         job();
     };
     builder.name("Watcher".into()).spawn(run).is_ok()

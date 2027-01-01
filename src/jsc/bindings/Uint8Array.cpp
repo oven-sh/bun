@@ -4,6 +4,7 @@
 #include "JavaScriptCore/TypedArrayType.h"
 #include "JSBuffer.h"
 #include "MimallocWTFMalloc.h"
+#include "OwnBytes.h"
 
 namespace Bun {
 
@@ -22,9 +23,9 @@ extern "C" JSC::EncodedJSValue JSUint8Array__fromDefaultAllocator(JSC::JSGlobalO
         if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(lexicalGlobalObject, scope, ptr, length, freeDefaultAllocatorBytes, nullptr)) [[unlikely]]
             return {};
 
-        auto buffer = ArrayBuffer::createFromBytes({ ptr, length }, createSharedTask<void(void*)>([](void* p) {
+        auto buffer = ArrayBuffer::createFromBytes({ ptr, length }, Bun::destructorForOwnBytes(createSharedTask<void(void*)>([](void* p) {
             freeDefaultAllocatorBytes(p, nullptr);
-        }));
+        })));
 
         uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, lexicalGlobalObject->typedArrayStructureWithTypedArrayType<JSC::TypeUint8>(), WTF::move(buffer), 0, length);
     } else {
@@ -45,9 +46,9 @@ extern "C" JSC::EncodedJSValue JSArrayBuffer__fromDefaultAllocator(JSC::JSGlobal
         if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(lexicalGlobalObject, scope, ptr, length, freeDefaultAllocatorBytes, nullptr)) [[unlikely]]
             return {};
 
-        buffer = ArrayBuffer::createFromBytes({ ptr, length }, createSharedTask<void(void*)>([](void* p) {
+        buffer = ArrayBuffer::createFromBytes({ ptr, length }, Bun::destructorForOwnBytes(createSharedTask<void(void*)>([](void* p) {
             freeDefaultAllocatorBytes(p, nullptr);
-        }));
+        })));
     } else {
         buffer = ArrayBuffer::create(0, 1);
     }

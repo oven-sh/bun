@@ -373,7 +373,13 @@ function drawAScene(): Drawn | undefined {
     const [name, family] = families[Math.floor(Math.random() * families.length)];
     try {
       const drawn = family(seed % 2 ** 31, bed);
-      if (drawn && !drawn.flags?.length && !drawn.files && drawn.extension.endsWith(options.draws))
+      if (
+        drawn &&
+        !drawn.flags?.length &&
+        !drawn.files &&
+        !drawn.plainEnvironment &&
+        drawn.extension.endsWith(options.draws)
+      )
         return {
           text: `${drawn.text}\n// ${name} ${seed % 2 ** 31}\n`,
           extension: "." + drawn.extension,

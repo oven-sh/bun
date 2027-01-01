@@ -21,6 +21,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use bun_event_loop::{Task, TaskTag, Taskable, task_tag};
+use bun_jsc::js_threads::Owner;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_ptr::{AnyRefCounted, RefPtr};
@@ -160,10 +161,10 @@ pub(crate) fn take_held(cell: JSValue) -> JSValue {
 /// the server — all of which may unprotect JS values or allocate. We must
 /// defer that work to the event loop.
 ///
-/// SAFETY: `ctx` and `tag` are what [`create`] gave the cell, which gives the ref up.
+/// SAFETY: `ctx` and `tag` are what [`create`] gave `cell`, which gives the ref up.
 #[inline(never)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u8) {
+unsafe extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u8, cell: JSValue) {
     bun_removable_features::removable_definition!(Serve, Bun__NativePromiseContext__destroy);
     bun_removable_features::removable_definition!(HtmlRewriter, Bun__NativePromiseContext__destroy);
     bun_removable_features::removable_definition!(S3Client, Bun__NativePromiseContext__destroy);
@@ -174,6 +175,16 @@ unsafe extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u
         Claim::ParkedBuild(parked) => drop(parked),
         claim => {
             claim.clear_remembered_cell();
+            let vm = VirtualMachine::get();
+            if vm.is_js_thread() {
+                if claim.can_drop_during_sweep() {
+                    return drop(claim);
+                }
+                if !vm.event_loop().is_closed_for_tasks() {
+                    let task = DeferredDerefTask::new(claim);
+                    return Owner::of(cell).post_from_finalizer::<DeferredDerefTask>(task);
+                }
+            }
             DeferredDerefTask::schedule(claim);
         }
     }
@@ -203,6 +214,13 @@ macro_rules! claims {
                 match self {
                     $(Self::$Request(ctx) => (ctx.into_raw().cast(), Tag::$Request),)*
                     $(Self::$Tag(ctx) => (ctx.into_raw().cast(), Tag::$Tag),)*
+                }
+            }
+
+            fn can_drop_during_sweep(&self) -> bool {
+                match self {
+                    $(Self::$Request(ctx) => ctx.outlives_claim(),)*
+                    $(Self::$Tag(_) => false,)*
                 }
             }
 
@@ -252,6 +270,11 @@ impl Taskable for DeferredDerefTask {
 impl DeferredDerefTask {
     const TAG_MASK: usize = 0b1111;
 
+    fn new(claim: Claim) -> Self {
+        let (ctx, tag) = claim.into_raw();
+        Self(ctx.map_addr(|addr| addr | tag as usize))
+    }
+
     pub(crate) fn schedule(claim: Claim) {
         let vm = VirtualMachine::get();
         if vm.event_loop().is_closed_for_tasks() {
@@ -271,15 +294,14 @@ impl DeferredDerefTask {
             return;
         }
 
-        let (ctx, tag) = claim.into_raw();
-        let task = Self(ctx.map_addr(|addr| addr | tag as usize));
+        let task = Self::new(claim);
         vm.event_loop().enqueue_task(Task::new::<Self>(task));
     }
 
     pub(crate) fn run_from_js_thread(self) {
         let tag = Tag::from_raw((self.0.addr() & Self::TAG_MASK) as u8);
         let ctx = self.0.map_addr(|addr| addr & !Self::TAG_MASK);
-        // SAFETY: what `schedule` packed.
+        // SAFETY: what `new` packed.
         match unsafe { Claim::from_raw(ctx, tag) } {
             Claim::HTMLRewriterSuspension(pipe) => pipe.abandon_suspension(),
             // The pump's promise was collected unsettled: as a rejection with no reason.

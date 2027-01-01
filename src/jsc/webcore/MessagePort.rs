@@ -49,7 +49,7 @@ pub struct MessagePort {
     context: OwnerContext,
     /// Strong while [`must_keep_object`](Self::must_keep_object).
     pub(crate) this_value: JsRef,
-    end: End,
+    pub(super) end: End,
     /// What has left the pipe and has not been dispatched.
     taken: RefCell<Queue>,
     flags: Cell<Flags>,
@@ -291,7 +291,7 @@ impl MessagePort {
             let is_for_global_scope =
                 self.has(Flags::GLOBAL_SCOPE_LISTENS) && !self.has(Flags::HAS_MESSAGE_LISTENER);
             let target = if is_for_global_scope {
-                GlobalScope::target(&cx.heap)
+                GlobalScope::target(&cx.heap).unwrap_or_else(|| object.base())
             } else {
                 object.base()
             };

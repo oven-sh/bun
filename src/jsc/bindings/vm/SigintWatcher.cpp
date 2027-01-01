@@ -156,8 +156,15 @@ bool SigintWatcher::signalInnermost()
         return false;
     auto* receiver = m_receivers.last();
     receiver->setSigintReceived();
-    receiver->vm().notifyNeedTermination();
+    if (receiver->hasVM)
+        receiver->vm().notifyNeedTermination();
     return true;
+}
+
+void SigintWatcher::setHasVM(NodeVMRunTermination* receiver, bool hasVM)
+{
+    WTF::Locker lock(m_receiversMutex);
+    receiver->hasVM = hasVM;
 }
 
 } // namespace Bun

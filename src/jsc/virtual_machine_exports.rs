@@ -5,8 +5,7 @@ use crate::virtual_machine::ErrorOrigin;
 use crate::webcore::structured_clone::Message;
 use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
 use bun_core::{LosslessFrom, String as BunString};
-use bun_sourcemap::SourceProviderMap;
-use bun_sourcemap::parsed_source_map::AnySourceProvider;
+use bun_sourcemap::{ExternalMap, RegisteredSource};
 
 // `#[unsafe(no_mangle)] extern "C"` thunks for everything below are emitted by
 // `src/codegen/generate-host-exports.ts` from the `// HOST_EXPORT(Sym, c)`
@@ -106,7 +105,12 @@ pub fn handle_rejected_promise(
         return;
     }
 
-    jsc_vm.unhandled_rejection_owned(global, result, promise.to_js(), rejection_owner);
+    let promise = promise.to_js();
+    if crate::js_threads::enabled() {
+        crate::js_threads::runner::report_rejection(global, result, promise, rejection_owner);
+    } else {
+        jsc_vm.unhandled_rejection_owned(global, result, promise, rejection_owner);
+    }
     jsc_vm.auto_garbage_collect();
 }
 
@@ -155,21 +159,20 @@ pub fn handle_handled_promise(global: &JSGlobalObject, promise: &JSPromise) {
 
 // HOST_EXPORT(Bun__setTLSRejectUnauthorizedValue, c)
 pub fn set_tls_reject_unauthorized_value(value: i32) {
-    VirtualMachine::get()
-        .default_tls_reject_unauthorized
-        .set(Some(value != 0));
+    let vm = VirtualMachine::get();
+    vm.change_realm_settings(|| vm.default_tls_reject_unauthorized.set(Some(value != 0)));
 }
 
 // HOST_EXPORT(Bun__setVerboseFetchValue, c)
 pub fn set_verbose_fetch_value(value: i32) {
     use bun_http::HTTPVerboseLevel;
-    VirtualMachine::get()
-        .default_verbose_fetch
-        .set(Some(match value {
-            1 => HTTPVerboseLevel::Headers as u8,
-            2 => HTTPVerboseLevel::Curl as u8,
-            _ => HTTPVerboseLevel::None as u8,
-        }));
+    let level = match value {
+        1 => HTTPVerboseLevel::Headers as u8,
+        2 => HTTPVerboseLevel::Curl as u8,
+        _ => HTTPVerboseLevel::None as u8,
+    };
+    let vm = VirtualMachine::get();
+    vm.change_realm_settings(|| vm.default_verbose_fetch.set(Some(level)));
 }
 
 // `Bun__{add,remove}BakeSourceProviderSourceMap` /
@@ -182,14 +185,11 @@ pub fn add_source_provider_source_map(
     vm: &VirtualMachine,
     opaque_source_provider: *mut c_void,
     specifier: &BunString,
+    text: &BunString,
 ) {
     let slice = specifier.to_utf8();
     vm.source_mappings.put_source_provider(
-        AnySourceProvider::new(
-            opaque_source_provider
-                .cast::<SourceProviderMap>()
-                .cast_const(),
-        ),
+        RegisteredSource::new(opaque_source_provider, text, ExternalMap::OnDisk),
         slice.slice(),
     );
 }

@@ -2238,8 +2238,9 @@ pub fn stdin_reader() -> StdinReader {
 /// `&mut` to the same static (PORTING.md §Forbidden); callers materialise the
 /// `&mut` at the use site.
 ///
-/// SAFETY: the static is single-threaded by construction (only ever touched
-/// from the main JS/CLI thread while blocked on user input).
+/// SAFETY: one user at a time. `prompt()` can run on any thread and holds
+/// `StdinTurn`. CLI commands use it only on the main thread, while no
+/// JavaScript runs.
 #[inline]
 pub fn buffered_stdin() -> *mut BufferedStdin {
     BUFFERED_STDIN.get()
@@ -2258,7 +2259,7 @@ pub fn buffered_stdin_read_until_delimiter(
     delimiter: u8,
     max_size: usize,
 ) -> crate::CrateResult<()> {
-    // SAFETY: single-threaded static; only live `&mut` for this call's duration.
+    // SAFETY: only the main thread of a CLI command calls this, so it is the only live `&mut`.
     unsafe { (*buffered_stdin()).read_until_delimiter_array_list(out, delimiter, max_size) }
 }
 

@@ -112,7 +112,7 @@ static void registerPipeReaction(JSGlobalObject* globalObject, JSPromise* promis
 // carrying the current async context, without allocating a promise.
 static void queuePipeReactionJob(JSC::VM& vm, JSGlobalObject* globalObject, JSFunction* handler, JSValue value, JSValue context)
 {
-    JSValue asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue asyncContext = globalObject->asyncContextData()->getInternalField(0);
     if (asyncContext.isEmpty())
         asyncContext = jsUndefined();
     QueuedTask task { nullptr, InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, handler, asyncContext, value, context };
@@ -247,9 +247,17 @@ void JSStreamPipeToOperation::checkErrorsMustBePropagatedBackward(JSGlobalObject
         shutdown(globalObject, storedError, true);
 }
 
+static NEVER_INLINE bool isAbortDueForPipe(JSGlobalObject* globalObject, JSObject* signal)
+{
+    return signal && downcast<Bun::Bindgen::Generated::JSAbortSignal>(signal)->isAbortDue(globalObject, false);
+}
+
 void JSStreamPipeToOperation::checkClosingMustBePropagatedForward(JSGlobalObject* globalObject)
 {
     if (source()->m_state != ReadableStreamState::Closed)
+        return;
+    // The source may have stopped early because of another thread's abort, whose task ends the pipe.
+    if (threadsEnabled() && isAbortDueForPipe(globalObject, signal())) [[unlikely]]
         return;
     if (!m_preventClose)
         shutdownWithAction(globalObject, ShutdownAction::CloseDestinationWithErrorPropagation, jsUndefined(), false);
@@ -564,7 +572,12 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
 
     if (JSObject* signalObject = op->signal()) {
         auto* signal = downcast<Bindgen::Generated::JSAbortSignal>(signalObject);
-        if (signal->isAborted()) {
+        // An heir whose event loop has ended can get an inherited stand-in, which another heir would abort.
+        if (auto* own = signal; threadsEnabled() && Bindgen::useOnThisThread(own) && Bindgen::belongsToAnotherThread(own)) [[unlikely]] {
+            signal = downcast<Bindgen::Generated::JSAbortSignal>(signal->standIn(globalObject, jsUndefined()).asCell());
+            op->setSignal(vm, signal);
+        }
+        if (signal->isAborted(globalObject)) {
             JSValue reason = signal->abortReason(globalObject);
             RETURN_IF_EXCEPTION(scope, );
             RELEASE_AND_RETURN(scope, op->onSignalAbort(globalObject, reason));
@@ -578,6 +591,8 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
         JSValue algorithmId = signal->addAbortAlgorithm(globalObject, boundAlgorithm);
         RETURN_IF_EXCEPTION(scope, );
         op->m_abortAlgorithmId = algorithmId.asNumber();
+        if (threadsEnabled() && signal->isAbortDue(globalObject, false)) [[unlikely]]
+            return;
     }
 
     const auto* reader = op->reader();

@@ -1,5 +1,7 @@
 // Hardcoded module "node:_http_server"
 const EventEmitter: typeof import("node:events").EventEmitter = require("node:events");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
 const { Stream, Duplex } = require("node:stream");
 const { isIP } = require("internal/net/isIP");
 const {
@@ -371,9 +373,11 @@ function normalizeServerTls(tls) {
 
 // uWS parses the connections it accepts. Every other Duplex gets Node's connection listener.
 function connectionListener(this: Server, socket) {
+  if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
   // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
   if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
+  if (USES_THREADS && tlsServer && refusesConnection(this, socket)) return;
   // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
   if (tlsServer) tlsServer.emit("connection", socket);
   else connectionListenerInternal(this, socket);
@@ -381,6 +385,50 @@ function connectionListener(this: Server, socket) {
 
 function secureConnectionListener(this: Server, socket) {
   if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
+}
+
+// A timer of checkConnections() that is destroyed without this has ended with its thread.
+const kWasCleared = Symbol("kWasCleared");
+
+function clearCheckingInterval(timer: any) {
+  if (USES_THREADS && timer) timer[kWasCleared] = true;
+  clearInterval(timer);
+}
+
+function listensOnThisThread(server: any) {
+  const listener = server[serverSymbol] ?? server._handle;
+  return !!listener && !require("internal/threads").isOfAnotherThread(listener);
+}
+
+// checkConnections() cannot time out a connection of another thread. A program can start it with emit("listening") alone.
+function refusesConnection(server: Server, socket) {
+  const threads = require("internal/threads");
+  const timer = server[kConnectionsCheckingInterval];
+  const isStopped = timer?._destroyed;
+  if (isStopped && !timer[kWasCleared]) return false;
+  const listener = server[serverSymbol] ?? (server as any)._handle;
+  if (!threads.isOfAnotherThread(listener) && (isStopped || !threads.isOfAnotherThread(timer))) return false;
+  try {
+    threads.throwConcurrentAccessError("An HTTP server can only be given connections by the thread that it listens on");
+  } catch (error) {
+    // The caller is a listener that runs when a client chooses.
+    socket.on("error", noopOnError);
+    socket.destroy();
+    // The usual listener ignores a socket that is not writable.
+    if (!threads.hasWarned("refusal")) process.emitWarning(error as Error);
+    server.emit("clientError", error, socket);
+  }
+  return true;
+}
+
+// As in Node, which has no list before 'listening', the thread that listens ignores the earlier connections of another.
+function connectionsOf(server: Server) {
+  const threads = require("internal/threads");
+  const connections = server[kConnections];
+  if (!threads.isOfAnotherThread(connections)) return connections;
+  const timer = server[kConnectionsCheckingInterval];
+  const checksHere = timer && !timer._destroyed && !threads.isOfAnotherThread(timer);
+  return checksHere || listensOnThisThread(server) ? (server[kConnections] = undefined) : connections;
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -603,7 +651,16 @@ function rethrowUncaught(err) {
 // timeout machinery) and destroys the previous one.
 function setupConnectionsTracking(this: any) {
   if (this[kConnectionsCheckingInterval]) {
-    clearInterval(this[kConnectionsCheckingInterval]);
+    const timer = this[kConnectionsCheckingInterval];
+    // The timer must stay on the thread of the connections.
+    if (
+      USES_THREADS &&
+      !timer._destroyed &&
+      require("internal/threads").isOfAnotherThread(timer) &&
+      !listensOnThisThread(this)
+    )
+      return;
+    clearCheckingInterval(timer);
   }
   const delay = this.connectionsCheckingInterval ?? 30_000;
   this[kConnectionsCheckingInterval] = setInterval(checkConnections.bind(this), delay);
@@ -622,7 +679,7 @@ function checkConnections(this: Server) {
   const sweep = headersTimeout !== 0 || requestTimeout !== 0;
 
   // llhttp keeps the times of the connections it parses, uWS those of its own.
-  const parsed = this[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(this) : this[kConnections];
   if (sweep && parsed !== undefined) {
     const expired = parsed.expired(headersTimeout, requestTimeout);
     for (let i = 0; i < expired.length; i++) {
@@ -656,6 +713,7 @@ function onRequestTimeout(socket) {
 }
 
 Server.prototype.ref = function () {
+  if (USES_THREADS) checkCaller(this[serverSymbol], "A listening socket");
   // Only what unref() let go of: a socket can have an unref() of the program's own.
   const handedOff = this[kHandedOffSockets];
   if (this._unref && handedOff) for (const socket of handedOff) socket.ref();
@@ -665,6 +723,7 @@ Server.prototype.ref = function () {
 };
 
 Server.prototype.unref = function () {
+  if (USES_THREADS) checkCaller(this[serverSymbol], "A listening socket");
   this._unref = true;
   this[serverSymbol]?.unref?.();
   const handedOff = this[kHandedOffSockets];
@@ -673,7 +732,7 @@ Server.prototype.unref = function () {
 };
 
 Server.prototype.closeAllConnections = function () {
-  const parsed = this[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(this) : this[kConnections];
   if (parsed !== undefined) {
     const connections = parsed.all();
     for (let i = 0, l = connections.length; i < l; i++) {
@@ -728,7 +787,7 @@ function lastRequestWaits(socket) {
 }
 
 function closeIdleParsedConnections(server) {
-  const parsed = server[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(server) : server[kConnections];
   if (parsed === undefined) return;
   const connections = parsed.idle();
   for (let i = 0, l = connections.length; i < l; i++) {
@@ -741,7 +800,7 @@ function closeIdleParsedConnections(server) {
 
 function httpServerPreClose(server) {
   server.closeIdleConnections();
-  clearInterval(server[kConnectionsCheckingInterval]);
+  clearCheckingInterval(server[kConnectionsCheckingInterval]);
 }
 
 Server.prototype.closeIdleConnections = function () {
@@ -762,9 +821,10 @@ Server.prototype.closeIdleConnections = function () {
 
 Server.prototype.close = function (optionalCallback?) {
   const server = this[serverSymbol];
+  if (USES_THREADS) require("internal/threads").checkOwner(server, "A listening socket");
   // Node.js's httpServerPreClose clears the connections-checking interval
   // even when the server was never listening.
-  clearInterval(this[kConnectionsCheckingInterval]);
+  clearCheckingInterval(this[kConnectionsCheckingInterval]);
   closeIdleParsedConnections(this);
   if (!isPrimary) {
     this[kClusterListeningId]++;
@@ -997,6 +1057,7 @@ Server.prototype.listen = function () {
 
   return this;
 };
+if (USES_THREADS) require("internal/threads").guardListen(Server.prototype);
 
 // For a listen() that does not ask the primary for its handle.
 function tellPrimaryOnceListening(server, listeningId, port, host, socketPath) {
@@ -1143,6 +1204,7 @@ Server.prototype[kRealListen] = function (
   fd?: number,
   wildcard?: string,
 ) {
+  if (USES_THREADS && tls) require("internal/threads").checkContextsOfServerNames(this[tlsSymbol]?.[kSNIContexts]);
   {
     // What the first connection and the first request need, so that neither waits for it.
     loadNet(tls);
@@ -1337,7 +1399,7 @@ Server.prototype[kRealListen] = function (
         // subclasses (options.ServerResponse) might retain options, so they
         // keep getting a fresh object.
         let http_res;
-        if (ResponseClass === ServerResponse) {
+        if (ResponseClass === ServerResponse && !USES_THREADS) {
           scratchResponseOptions[kHandle] = handle;
           scratchResponseOptions.highWaterMark = socket.writableHighWaterMark;
           scratchResponseOptions.rejectNonStandardBodyWrites = server.rejectNonStandardBodyWrites;
@@ -1462,6 +1524,10 @@ Server.prototype[kRealListen] = function (
     applyServerCustomOptions(this);
     // Only `bun --hot` sets an id. The next listen() on this address reuses this native server.
     if (handle.id !== "") {
+      if (USES_THREADS) {
+        const made: typeof nativeServerOwners = new (require("internal/primordials").SafeWeakMap)();
+        require("internal/threads").exclusively(() => (nativeServerOwners ??= made));
+      }
       const owners = (nativeServerOwners ??= new (require("internal/primordials").SafeWeakMap)());
       const previous = owners.get(handle);
       owners.set(handle, this);
@@ -1916,6 +1982,7 @@ function refuseRequest(socket, err) {
 
 // From here to onSocketResume(), Node's connection listener over any Duplex: https://github.com/nodejs/node/blob/v26.5.0/lib/_http_server.js#L763-L1413
 function connectionListenerInternal(server, socket) {
+  if (USES_THREADS && refusesConnection(server, socket)) return;
   socket.server = server;
 
   const { timeout } = server;
@@ -1927,7 +1994,9 @@ function connectionListenerInternal(server, socket) {
   const lenientFlags = calculateLenientFlags(server.httpValidation, server.insecureHTTPParser);
 
   // Node makes the list at 'listening'. A server that never listens tracks its connections too.
-  const connections = (server[kConnections] ??= new ConnectionsList());
+  const connections = USES_THREADS
+    ? (connectionsOf(server) ?? (server[kConnections] = new ConnectionsList()))
+    : (server[kConnections] ??= new ConnectionsList());
   parser.initialize(HTTPParser.REQUEST, {}, server.maxHeaderSize || 0, lenientFlags, connections);
   parser.socket = socket;
   socket.parser = parser;
@@ -2653,7 +2722,8 @@ function assignablePeerMember(name, member) {
   };
 }
 function loadNet(tls) {
-  if (NetSocket === undefined) {
+  // Another thread may have stored the first of these and not yet the rest.
+  if (NetSocket === undefined || USES_THREADS) {
     NetSocket = require("node:net").Socket;
     assignablePeerAddress = Object.create(null, {
       remoteAddress: assignablePeerMember("remoteAddress", "address"),
@@ -2774,6 +2844,7 @@ function unconsumeForListener(this: any, event) {
 function noopOnData() {}
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket) {
+  if (USES_THREADS) checkCallerIfOwned(socket, "A socket");
   const parser = socket.parser;
   if (parser == null || !parser._consumed) return;
   parser._consumed = false;
@@ -3236,6 +3307,17 @@ const kMaxNativeKeepAliveSecs = 0x7fffffff;
 // tick (no JS can run in between).
 let renderedAutoHeaders = 0;
 let renderedKeepAliveSecs = 0;
+function newRendered() {
+  return { autoHeaders: 0, keepAliveSecs: 0 };
+}
+function renderedOfThread() {
+  return require("internal/threads").ofThread(newRendered);
+}
+function setRenderedOfThread(autoHeaders: number, keepAliveSecs: number) {
+  const rendered = renderedOfThread();
+  rendered.autoHeaders = autoHeaders;
+  rendered.keepAliveSecs = keepAliveSecs;
+}
 
 function renderNativeHeaders(res, fromEnd) {
   // Computed in locals and published to the module out-params only at
@@ -3246,7 +3328,7 @@ function renderNativeHeaders(res, fromEnd) {
   let keepAliveSecs = 0;
   const headersMap = res[kOutHeaders];
   let flat: string[];
-  if (scratchFlatHeadersBusy) {
+  if (scratchFlatHeadersBusy || USES_THREADS) {
     flat = [];
   } else {
     scratchFlatHeadersBusy = true;
@@ -3429,8 +3511,11 @@ function renderNativeHeaders(res, fromEnd) {
     if (flat === scratchFlatHeaders) scratchFlatHeadersBusy = false;
     throw e;
   }
-  renderedAutoHeaders = autoHeaders;
-  renderedKeepAliveSecs = keepAliveSecs;
+  if (USES_THREADS) setRenderedOfThread(autoHeaders, keepAliveSecs);
+  else {
+    renderedAutoHeaders = autoHeaders;
+    renderedKeepAliveSecs = keepAliveSecs;
+  }
   return flat;
 }
 
@@ -3617,6 +3702,10 @@ Object.defineProperty(ServerResponse.prototype, "socket", {
   get() {
     // null while the response is queued behind a pipelined one, like Node.js.
     const socket = this[fakeSocketSymbol];
+    if (USES_THREADS)
+      return socket !== undefined
+        ? socket
+        : require("internal/threads").storeIfEmpty(this, fakeSocketSymbol, undefined, new FakeSocket(this));
     return socket !== undefined ? socket : (this[fakeSocketSymbol] = new FakeSocket(this));
   },
   set(value) {
@@ -3644,12 +3733,14 @@ Object.defineProperty(ServerResponse.prototype, "writableCorked", {
 });
 
 ServerResponse.prototype.cork = function cork() {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   const handle = this[kHandle];
   if (!handle || holdsOutput(handle)) return OutgoingMessagePrototype.cork.$call(this);
   this.socket?.cork();
 };
 
 ServerResponse.prototype.uncork = function uncork() {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (!this[kHandle] || outgoingWritableCorked!.$call(this) > 0) return OutgoingMessagePrototype.uncork.$call(this);
   this.socket?.uncork();
 };
@@ -3719,6 +3810,7 @@ function afterHeadWrite(res, handle, callback) {
 }
 
 ServerResponse.prototype.writeEarlyHints = function (hints, cb) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   validateObject(hints, "hints");
 
   if (hints.link === null || hints.link === undefined) {
@@ -3755,6 +3847,7 @@ function processInformationHeader(name, value) {
 }
 
 ServerResponse.prototype.writeInformation = function writeInformation(statusCode, headers, cb) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this.headersSent) {
     throw $ERR_HTTP_HEADERS_SENT("write");
   }
@@ -3803,6 +3896,7 @@ ServerResponse.prototype.writeProcessing = function (cb) {
 };
 
 ServerResponse.prototype.writeContinue = function (cb) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this.headersSent) {
     throw $ERR_HTTP_HEADERS_SENT("write");
   }
@@ -3832,6 +3926,9 @@ function toOutgoingChunk(res, chunk) {
 }
 
 ServerResponse.prototype.end = function (chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS && this?.$abortSignals && require("internal/threads").withholdsEndOfMessage(this, chunk))
+    return this;
   const handle = this[kHandle];
   // A late end() gets the same answer whatever carries the response.
   if (!handle || this.finished) {
@@ -3906,8 +4003,8 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
           chunk,
           encoding,
           strictContentLength(this, true, true),
-          renderedAutoHeaders,
-          renderedKeepAliveSecs,
+          USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders,
+          USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs,
         );
       } finally {
         releaseRenderedHeaders(renderedHeaders);
@@ -3987,6 +4084,7 @@ function flushPendingFinish(this: any) {
 }
 
 ServerResponse.prototype.write = function (chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const handle = this[kHandle];
   // So does a late write().
   if (!handle || this.finished || this.destroyed) {
@@ -4084,6 +4182,7 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
   const buffered = this[kBytesBuffered];
   return !buffered || buffered < this.writableHighWaterMark;
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(ServerResponse.prototype.write);
 
 const kBytesBuffered = Symbol("kBytesBuffered");
 const kAccountingFlushScheduled = Symbol("kAccountingFlushScheduled");
@@ -4123,6 +4222,7 @@ ServerResponse.prototype._callPendingCallbacks = function () {
 };
 
 ServerResponse.prototype.detachSocket = function (socket) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   // socket can be null when the stream destroyer detached the request's
   // socket (req.socket = null) before the response finished.
   if (socket && socket._httpMessage === this) {
@@ -4136,6 +4236,7 @@ ServerResponse.prototype.detachSocket = function (socket) {
 };
 
 ServerResponse.prototype._implicitHeader = function () {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this._header) return;
   if (this.writeHead === OriginalWriteHeadFn) writeHead(this, this.statusCode, undefined, undefined, false);
   else this.writeHead(this.statusCode);
@@ -4163,6 +4264,7 @@ Object.defineProperty(ServerResponse.prototype, "writableNeedDrain", {
 
 Object.defineProperty(ServerResponse.prototype, "writableFinished", {
   get() {
+    if (USES_THREADS && this.$abortSignals && require("internal/threads").isEndWithheld(this)) return false;
     const handle = this[kHandle];
     if (!handle) return outgoingWritableFinished!.$call(this);
     // Like Node, nothing is left to write once the socket is gone.
@@ -4214,8 +4316,8 @@ function writeToHandle(res, handle, chunk, encoding, strict) {
       encoding,
       undefined,
       strict,
-      renderedAutoHeaders,
-      renderedKeepAliveSecs,
+      USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders,
+      USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs,
     );
   } finally {
     releaseRenderedHeaders(renderedHeaders);
@@ -4234,6 +4336,7 @@ const kFramingFrozenChunked = Symbol("kFramingFrozenChunked");
 // length there, so that call must not freeze the framing.
 const kImplicitHeaderFromEnd = Symbol("kImplicitHeaderFromEnd");
 ServerResponse.prototype.writeHead = function (statusCode, statusMessage, headers) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   return writeHead(this, statusCode, statusMessage, headers, true);
 };
 
@@ -4279,6 +4382,8 @@ function writeHead(self, statusCode, statusMessage, headers, explicit) {
 }
 
 ServerResponse.prototype.assignSocket = function (socket) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
+  if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
   if (socket._httpMessage) {
     throw $ERR_HTTP_SOCKET_ASSIGNED();
   }
@@ -4291,6 +4396,7 @@ ServerResponse.prototype.assignSocket = function (socket) {
 };
 
 ServerResponse.prototype.destroy = function (err?: Error) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) return this;
   const handle = this[kHandle];
   this.destroyed = true;
@@ -4350,6 +4456,7 @@ function emitResponseFinishedThenClose(res, callback) {
 }
 
 ServerResponse.prototype.flushHeaders = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const handle = this[kHandle];
   if (!this._header) {
     if (this._implicitHeader === OriginalImplicitHeadFn) this.writeHead(this.statusCode);
@@ -4372,8 +4479,8 @@ ServerResponse.prototype.flushHeaders = function () {
       this[kSnapshotStatusCode] ?? this.statusCode,
       this[kSnapshotStatusMessage] ?? this.statusMessage,
       renderedHeaders,
-      renderedAutoHeaders,
-      renderedKeepAliveSecs,
+      USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders,
+      USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs,
     );
   } catch (err) {
     this._headerSent = false;

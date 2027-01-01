@@ -2,6 +2,8 @@
 // Any of the callbacks may be the function that was renamed, so a frame of theirs is named by the function object that ran in it.
 // A stack that nobody has read yet is kept as return addresses, with those function objects beside them. Every one of these 24,000 was once walked until the first such frame, given up and listed frame by frame.
 // COUNT: made:ReturnAddressTraceFallbacks <= 0
+// What plain Bun prints must not depend on when it replaces optimized code.
+// Env: BUN_JSC_useDFGJIT=0
 const fs = require("node:fs");
 const never = process.argv.length > 1000 ? "x" : "";
 const handedBack = new Function("f", "return f;" + never);

@@ -87,6 +87,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// `BunSignalActions.cpp`.
     safe fn Bun__FFI__replaceSignalFunction(function: *mut c_void) -> *mut c_void;
+    /// `JSCFFIBridge.cpp`.
+    safe fn Bun__FFI__ensureContext(global: &JSGlobalObject);
     /// `host_fn::NewRuntimeFunction` — `Bun__CreateFFIFunctionValue`.
     fn Bun__CreateFFIFunctionValue(
         global: *const JSGlobalObject,
@@ -1109,6 +1111,19 @@ impl FFI {
             }
         }
 
+        if global_this.bun_vm().is_js_thread()
+            && (compile_c.symbols.map.values().iter()).any(Function::needs_napi_env)
+        {
+            return Err(bun_jsc::js_threads::throw_concurrent_access_error(
+                global_this,
+                "Node-API can only be used on the main thread",
+            ));
+        }
+
+        if bun_jsc::js_threads::enabled() {
+            Bun__FFI__ensureContext(global_this);
+        }
+
         // Now we compile the code with tinycc.
         let shared_code = match compile_c.compile(global_this) {
             Ok(s) => s,
@@ -1175,6 +1190,7 @@ impl FFI {
                 true,
                 function.symbol_from_dynamic_library,
             );
+            bun_jsc::host_fn::set_function_data(cb, napi_env.map(NonNull::as_ptr));
             // `cb` is rooted by the `symbolsValue` cached own-property set below.
             // Symbol names are user input: this entry gives them no place in the VM's cache of identifiers, which `put` would.
             let key = bun_core::StringView::borrow_utf8(function_name.as_bytes());
@@ -1278,8 +1294,9 @@ impl FFI {
                 .iter_mut()
                 .filter_map(|function| function.compiled_code.take())
                 .for_each(TCC::CompiledCode::leak);
+        } else {
+            self.dylib.set(None);
         }
-        self.dylib.set(None);
         // C code with a `napi_env` can register callbacks into itself that are never unregistered, so leak it.
         let has_napi_env = functions.values().iter().any(Function::needs_napi_env);
         if let Some(code) = self.shared_code.take()
@@ -1987,6 +2004,47 @@ impl Function {
         Ok(Ok(symbol))
     }
 
+    /// `Bun__call()` has the engine make the call, which may be on another native thread.
+    fn print_call_with_threads(&self, writer: &mut impl std::io::Write) -> crate::Result<()> {
+        use std::io::Write as _;
+
+        let (mut fields, mut parameters) = (Vec::new(), Vec::new());
+        let (mut stores, mut loads) = (Vec::new(), Vec::new());
+        for (i, arg) in self.arg_types.iter().enumerate() {
+            let mut name = Vec::new();
+            arg.typename(&mut name)?;
+            write!(fields, " {} arg{i};", BStr::new(&name))?;
+            write!(parameters, ", {} arg{i}", BStr::new(&name))?;
+            write!(stores, " call.arg{i} = arg{i};")?;
+            write!(loads, "{}Bun__in->arg{i}", if i > 0 { ", " } else { "" })?;
+        }
+        let mut returns = Vec::new();
+        self.return_type.typename(&mut returns)?;
+        let [fields, parameters, stores, loads, returns] =
+            [&fields, &parameters, &stores, &loads, &returns].map(BStr::new);
+        let (result, keep, give) = match self.return_type {
+            ABIType::Void => (BStr::new("char"), "", ""),
+            _ => (returns, "Bun__in->result = ", "call.result"),
+        };
+        let cstring = match self.return_type {
+            ABIType::CString => "&call.result",
+            _ => "0",
+        };
+        let function = BStr::new(self.base_name.as_bytes());
+        write!(
+            writer,
+            "struct Bun__Call {{ {result} result;{fields} }};\n\
+             BUN_FFI_IMPORT void Bun__FFI__callWithThreads(void*, void (*)(struct Bun__Call*), struct Bun__Call*, void**);\n\
+             static void Bun__invoke(struct Bun__Call* Bun__in) {{ {keep}{function}({loads}); }}\n\
+             static {returns} Bun__call(void* callFrame{parameters}) {{\n\
+             \x20 struct Bun__Call call;{stores}\n\
+             \x20 Bun__FFI__callWithThreads(callFrame, Bun__invoke, &call, {cstring});\n\
+             \x20 return {give};\n\
+             }}\n"
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn print_source_code(&self, writer: &mut impl std::io::Write) -> crate::Result<()> {
         if !self.arg_types.is_empty() {
             writer.write_all(b"#define HAS_ARGUMENTS\n")?;
@@ -2024,9 +2082,15 @@ impl Function {
             arg.typename(writer)?;
             write!(writer, " arg{}", i)?;
         }
+        writer.write_all(b");\n")?;
+        let with_threads = bun_jsc::js_threads::enabled() && !self.needs_handle_scope();
+        if with_threads {
+            self.print_call_with_threads(writer)?;
+        } else if bun_jsc::js_threads::enabled() {
+            writer.write_all(b"BUN_FFI_IMPORT void Bun__FFI__encodeCString(void*, void**);\n")?;
+        }
         writer.write_all(
-            b");\n\
-              \n\
+            b"\n\
               /* ---- Your Wrapper Function ---- */\n\
               ZIG_REPR_TYPE JSFunctionCall(void* JS_GLOBAL_OBJECT, void* callFrame) {\n",
         )?;
@@ -2109,8 +2173,12 @@ impl Function {
             self.return_type.typename(writer)?;
             writer.write_all(b" return_value = ")?;
         }
-        write!(writer, "{}(", BStr::new(self.base_name.as_bytes()))?;
-        first = true;
+        if with_threads {
+            writer.write_all(b"Bun__call(callFrame")?;
+        } else {
+            write!(writer, "{}(", BStr::new(self.base_name.as_bytes()))?;
+        }
+        first = !with_threads;
         for (i, arg) in self.arg_types.iter().enumerate() {
             if !first {
                 writer.write_all(b", ")?;
@@ -2133,6 +2201,19 @@ impl Function {
         }
 
         writer.write_all(b"    ")?;
+
+        if bun_jsc::js_threads::enabled() && self.return_type == ABIType::CString {
+            // Otherwise Bun__call() has encoded it.
+            if self.needs_handle_scope() {
+                writer.write_all(
+                    b"  if (NapiEnv__throwPendingException(&Bun__thisFFIModuleNapiEnv)) return_value = 0;\n\
+                      \x20   else Bun__FFI__encodeCString(callFrame, &return_value);\n\
+                      \x20   NapiHandleScope__close(&Bun__thisFFIModuleNapiEnv, handleScope);\n",
+                )?;
+            }
+            writer.write_all(b"return (ZIG_REPR_TYPE)return_value;\n}\n\n")?;
+            return Ok(());
+        }
 
         if self.needs_handle_scope() {
             writer.write_all(
@@ -2444,6 +2525,27 @@ impl CompilerRT {
             fn NapiHandleScope__open(env: *mut napi::NapiEnv, escapable: bool) -> *mut c_void;
             fn NapiHandleScope__close(env: *mut napi::NapiEnv, current: *mut c_void);
             fn NapiEnv__throwPendingException(env: *mut napi::NapiEnv) -> bool;
+            fn Bun__FFI__callWithThreads(
+                frame: *mut c_void,
+                invoke: *const c_void,
+                call: *mut c_void,
+                cstring_result: *mut JSValue,
+            );
+            fn Bun__FFI__encodeCString(frame: *mut c_void, result: *mut JSValue);
+        }
+        if bun_jsc::js_threads::enabled() {
+            for (name, address) in [
+                (
+                    zstr!("Bun__FFI__callWithThreads"),
+                    Bun__FFI__callWithThreads as *const c_void,
+                ),
+                (
+                    zstr!("Bun__FFI__encodeCString"),
+                    Bun__FFI__encodeCString as *const c_void,
+                ),
+            ] {
+                state.add_symbol(name, address).expect("unreachable");
+            }
         }
         for (name, address) in [
             (zstr!("memset"), Self::memset as *const c_void),

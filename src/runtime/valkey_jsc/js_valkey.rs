@@ -755,10 +755,11 @@ impl JSValkeyClient {
         ))
     }
 
-    /// The script that created the client is gone: its `Bun.ModuleGraph` was disposed, or
+    /// The script that created the client is gone: its `Bun.ModuleGraph` was disposed, its `Thread` is ending, or
     /// `bun test --isolate` retired its realm, whose context is the next file's too.
     fn context_stopped(&self, object: Object<'_>) -> bool {
         !self.vm.is_context_live(self.context)
+            || self.vm.is_ending_js_thread.get()
             || (self.vm.test_isolation_enabled.get()
                 && object.to_js().is_from_retired_test_isolation_realm())
     }
@@ -1164,6 +1165,10 @@ impl JSValkeyClient {
                         error
                     }
                 };
+                // If it is `Bun.redis`, the next `Thread` of this native thread uses it too.
+                if self.vm.is_ending_js_thread.get() && !object.has_handler() {
+                    (self.client).with_mut(|client| *client = Client::new(client.config().clone()));
+                }
                 self.reject_all(pending, error)?;
                 undone?;
                 self.on_closed(object, error)
@@ -1198,6 +1203,10 @@ impl JSValkeyClient {
 
         if let Some(promise) = object.take_connection_promise(global_object).as_promise() {
             promise.reject(global_object, Ok(error))?;
+            // That `connect()` was refused, and `onclose` may be what calls it.
+            if self.vm.is_ending_js_thread.get() {
+                return Ok(());
+            }
         }
         if let Some(on_close) = js::onclose_get_cached(this_value).filter(|&it| is_handler(it)) {
             on_close.call(global_object, this_value, &[error])?;

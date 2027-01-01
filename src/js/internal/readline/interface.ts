@@ -2,6 +2,7 @@
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 
 const {
   ArrayFrom,
@@ -70,7 +71,7 @@ const kMincrlfDelay = 100;
  *  - \u2028 (Unicode 'LINE SEPARATOR')
  *  - \u2029 (Unicode 'PARAGRAPH SEPARATOR')
  */
-const lineEnding = /\r?\n|\r(?!\n)|\u2028|\u2029/g;
+const sharedLineEnding = /\r?\n|\r(?!\n)|\u2028|\u2029/g;
 
 const kLineObjectStream = Symbol("line object stream");
 const kQuestionCancel = Symbol("kQuestionCancel");
@@ -216,6 +217,7 @@ function InterfaceConstructor(
   completer?: Completer,
   terminal?: boolean,
 ) {
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(this);
   this[kSawReturnAt] = 0;
   // upstream-todo(BridgeAR): Document this property. The name is not ideal, so we
   // might want to expose an alias and document that instead.
@@ -231,6 +233,7 @@ function InterfaceConstructor(
   let prompt = "> ";
   let signal: AbortSignal | undefined;
 
+  if (USES_THREADS) require("internal/threads").checkWrapped(input?.input || input);
   if (input?.input) {
     // An options object was given
     output = input.output;
@@ -289,6 +292,8 @@ function InterfaceConstructor(
   this[kSubstringSearch] = null;
   this.output = output;
   this.input = input;
+  // A stream of a package has no thread, and its events call these methods on any.
+  if (USES_THREADS && (input as any)?.$owningThread === undefined) require("internal/threads").exemptFromOwnerCheck(this);
   this[kUndoStack] = [];
   this[kRedoStack] = [];
   this[kPreviousCursorCols] = -1;
@@ -347,6 +352,9 @@ function InterfaceConstructor(
 
   this[kLineObjectStream] = undefined;
 
+  // A terminal echoes in an event of the input, where nothing can catch a refusal.
+  if (USES_THREADS && this.terminal) require("internal/threads").checkWriter(output);
+  if (USES_THREADS) require("internal/threads").checkReader(input);
   input.on("error", onerror);
 
   if (!this.terminal) {
@@ -406,6 +414,27 @@ function InterfaceConstructor(
 
 $toClass(InterfaceConstructor, "InterfaceConstructor", EventEmitter);
 
+if (USES_THREADS) {
+  const checkEvent = (lines: Interface, type: string | symbol) => {
+    if (type === "line") require("internal/threads").checkReaderOfLines(lines);
+  };
+  const method = (value: (this: Interface, type: string | symbol, listener: (...args: any[]) => void) => unknown) =>
+    ({ __proto__: null, value, writable: true, enumerable: true, configurable: true }) as PropertyDescriptor;
+  const { prototype } = InterfaceConstructor;
+  ObjectDefineProperty(prototype, "on", method(function on(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.on.$call(this, type, listener);
+  }));
+  ObjectDefineProperty(prototype, "addListener", method(function addListener(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.addListener.$call(this, type, listener);
+  }));
+  ObjectDefineProperty(prototype, "prependListener", method(function prependListener(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.prependListener.$call(this, type, listener);
+  }));
+}
+
 class Interface extends (InterfaceConstructor as unknown as new (
   input: InputStream | InterfaceOptions,
   output?: OutputStream | null,
@@ -464,6 +493,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void}
    */
   setPrompt(prompt: string) {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     this[kPrompt] = prompt;
   }
 
@@ -476,6 +506,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   setupHistoryManager(options: HistoryOptions) {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     ReplHistory ??= require("internal/repl/history").ReplHistory;
     this.historyManager = new ReplHistory(this, options);
 
@@ -542,6 +573,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void}
    */
   prompt(preserveCursor?: boolean) {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     if (this.paused) this.resume();
     if (this.terminal && process.env.TERM !== "dumb") {
       if (!preserveCursor) this.cursor = 0;
@@ -552,6 +584,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   [kQuestion](query: string, cb: (answer: string) => void) {
+    if (USES_THREADS) require("internal/threads").checkDestination(this.output);
     if (this.closed) {
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
@@ -662,6 +695,8 @@ class Interface extends (InterfaceConstructor as unknown as new (
    */
   close() {
     if (this.closed) return;
+    // "exit" listeners run on whichever thread exits.
+    if (USES_THREADS && !process._exiting) checkCaller(this, "A readline interface");
     this.pause();
     if (this.terminal) {
       this[kSetRawMode](false);
@@ -679,6 +714,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
     if (this.paused) return;
+    if (USES_THREADS && !process._exiting) checkCaller(this, "A readline interface");
     this.input.pause();
     this.paused = true;
     this.emit("pause");
@@ -694,6 +730,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
     if (!this.paused) return;
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     this.input.resume();
     this.paused = false;
     this.emit("resume");
@@ -713,6 +750,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void}
    */
   write(d: string | Uint8Array | null | undefined, key?: KeyLike) {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     if (this.closed) {
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
@@ -734,6 +772,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
       this[kSawReturnAt] = 0;
     }
 
+    const lineEnding = USES_THREADS ? new RegExp(sharedLineEnding) : sharedLineEnding;
     // Run test() on the new string chunk, not on the entire line buffer.
     let newPartContainsEnding = RegExpPrototypeExec(lineEnding, string);
     if (newPartContainsEnding !== null) {
@@ -805,7 +844,8 @@ class Interface extends (InterfaceConstructor as unknown as new (
     const string = StringPrototypeSlice(this.line, 0, this.cursor);
     let value: CompleterResult;
     try {
-      value = await (this.completer as (line: string) => CompleterResult | Promise<CompleterResult>)(string);
+      const result = (this.completer as (line: string) => CompleterResult | Promise<CompleterResult>)(string);
+      value = await (USES_THREADS ? require("internal/threads").here(result) : result);
     } catch (err) {
       this[kWriteToOutput](`Tab completion error: ${nodeInspect.inspect(err)}`);
       return;
@@ -1011,6 +1051,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   clearLine() {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     this[kMoveCursor](+Infinity);
     this[kWriteToOutput]("\r\n");
     this[kSetLine]("");
@@ -1578,6 +1619,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
         // falls through
         default:
           if (typeof s === "string" && s) {
+            const lineEnding = USES_THREADS ? new RegExp(sharedLineEnding) : sharedLineEnding;
             // Erase state of previous searches.
             lineEnding.lastIndex = 0;
             let nextMatch: RegExpExecArray | null;
@@ -1607,6 +1649,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {AsyncIterableIterator<string>}
    */
   [SymbolAsyncIterator]() {
+    if (USES_THREADS) require("internal/threads").checkReaderOfLines(this);
     if (this[kLineObjectStream] === undefined) {
       kFirstEventParam ??= Symbol.for("nodejs.kFirstEventParam");
       this[kLineObjectStream] = EventEmitter.on(this, "line", {
@@ -1614,6 +1657,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
         highWaterMark: 1024,
         [kFirstEventParam]: true,
       });
+      if (USES_THREADS) require("internal/threads").guardIteratorOfLines(this[kLineObjectStream]!, this);
     }
     return this[kLineObjectStream];
   }

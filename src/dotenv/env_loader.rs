@@ -14,6 +14,8 @@ use enumset::EnumSet;
 
 use bun_core::analytics;
 
+use crate::copy_on_write::CopyOnWrite;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum DotEnvFileSuffix {
     Development,
@@ -596,8 +598,8 @@ impl Loader {
         }
     }
 
-    /// Clones the loader for a macro VM. The clone remembers which files `self` loaded, so it only
-    /// reads the ones `self` skipped.
+    /// Clones the loader for the VM of a macro or of a `Thread`. The clone remembers which files
+    /// `self` loaded, so it only reads the ones `self` skipped.
     pub fn clone_loaded(&self) -> Loader {
         Loader {
             map: self.map.clone_with_allocator(),
@@ -1459,7 +1461,7 @@ pub type HashTable = bun_collections::StringArrayHashMap<HashTableValue>;
 pub type HashTable = bun_collections::CaseInsensitiveAsciiStringArrayHashMap<HashTableValue>;
 
 pub struct Map {
-    pub map: HashTable,
+    pub map: CopyOnWrite,
 }
 
 impl Map {
@@ -1512,7 +1514,7 @@ impl Map {
     #[inline]
     pub(crate) fn init() -> Map {
         Map {
-            map: HashTable::default(),
+            map: CopyOnWrite::default(),
         }
     }
 

@@ -111,6 +111,8 @@ export function asyncIterator(this: Console) {
   }
 
   const symbol = globalThis.Symbol.asyncIterator;
+  if (USES_THREADS)
+    return (this[symbol] = require("internal/process/shared_stdio").keepLinesToReader(stream, ConsoleAsyncIterator))();
   this[symbol] = ConsoleAsyncIterator;
   return ConsoleAsyncIterator();
 }
@@ -119,11 +121,15 @@ type ConsoleWriteInput = string | ArrayBufferView | ArrayBuffer | SharedArrayBuf
 
 export function write(this: Console & { $writer: $Node.FileSink | undefined }, input: ConsoleWriteInput) {
   if (!$isObject(this)) throw $ERR_INVALID_THIS("Console");
+  if (USES_THREADS && $argumentCount() === 1)
+    return require("internal/process/shared_stdio").writeForConsole(input) as number;
 
   var writer: $Node.FileSink | undefined = $getByIdDirectPrivate(this, "writer");
   if (!writer) {
     var length = $toLength((input as string | Uint8Array)?.length ?? 0);
-    writer = Bun.stdout.writer({ highWaterMark: length > 65536 ? length : 65536 }) as $Node.FileSink;
+    writer = USES_THREADS
+      ? (require("internal/process/shared_stdio").createSinkOfConsole() as $Node.FileSink)
+      : (Bun.stdout.writer({ highWaterMark: length > 65536 ? length : 65536 }) as $Node.FileSink);
     $putByIdDirectPrivate(this, "writer", writer);
   }
 
@@ -276,6 +282,7 @@ export function createConsoleConstructor(console: Console) {
 
   interface ConsoleStream extends $Node.Writable {
     isTTY?: boolean;
+    _isStdio?: boolean;
     getColorDepth?(): number;
   }
 
@@ -534,6 +541,8 @@ export function createConsoleConstructor(console: Console) {
           hasCalledWrite = true;
           stream.write(string, errorHandler);
         } catch (e) {
+          if (USES_THREADS && (e as Partial<Error> | undefined)?.name === "ConcurrentAccessError")
+            require("internal/process/shared_stdio").warnOfDroppedMessage(e as Error);
           if (e != null && typeof e === "object" && (e as Partial<Error>).name === "RangeError") {
             const message = (e as Partial<Error>).message;
             // Console is a debugging utility, so it swallowing errors is not
@@ -610,7 +619,9 @@ export function createConsoleConstructor(console: Console) {
         // from becoming an uncaught exception, but since the handler is
         // removed after the event, non-console.* writes won't be affected.
         // we are only adding noop if there is no one else listening for 'error'
-        if (stream.listenerCount("error") === 0) {
+        if (USES_THREADS && err && stream._isStdio) {
+          require("internal/process/shared_stdio").ignoreNextError(stream, noop);
+        } else if (stream.listenerCount("error") === 0) {
           stream.once("error", noop);
         }
       }
@@ -867,7 +878,8 @@ export function createConsoleConstructor(console: Console) {
   const indexKey = "(index)";
   const iterKey = "(iteration index)";
 
-  const isArray = (v: unknown) => $isJSArray(v) || $isTypedArrayView(v);
+  const isArray = (v: unknown) =>
+    $isJSArray(v) || $isTypedArrayView(v) || (USES_THREADS && !$isProxyObject(v) && $isArray(v));
 
   function noop() {}
 

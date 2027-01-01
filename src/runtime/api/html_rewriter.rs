@@ -246,6 +246,9 @@ impl HTMLRewriter {
 
         let is_string = input.is_string();
         if !is_string && !input.js_type().is_array_buffer_like() {
+            if js_Response::is_instance(input) {
+                webcore::body::refuse_if_of_another_thread(cx.global(), input)?;
+            }
             return Err(cx
                 .global()
                 .throw_invalid_arguments(format_args!("Expected Response or Body")));
@@ -419,6 +422,19 @@ impl RewriterPipe {
 
     /// The handler's promise was collected without settling. Can run mid-sweep once the VM has stopped.
     pub(crate) fn abandon_suspension(&self) {
+        // Its Thread has ended, and only an heir can use the streams.
+        if VirtualMachine::get().is_js_thread()
+            && VirtualMachine::get().script_allowed()
+            && let Some(cell) = self.cell.try_get()
+            && cell.belongs_to_another_thread()
+        {
+            return jsc::js_threads::post_to_owner(&self.global, cell, |_, cell| {
+                if let Some(pipe) = cell.as_class_ref::<Self>() {
+                    pipe.abandon_suspension();
+                }
+                Ok(())
+            });
+        }
         self.state.set(State::Done);
         // Failed for the script that is waiting (nobody, if its `Bun.ModuleGraph` has been disposed since).
         let _context = VirtualMachine::get().enter_context(self.script_context);

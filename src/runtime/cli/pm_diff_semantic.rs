@@ -270,6 +270,7 @@ fn span(a: &[u8], b: &[u8]) -> (usize, usize) {
 }
 
 /// Also returns the plain line diff, with nothing folded away.
+#[optimize(size)]
 pub(crate) fn project<'a>(
     old: &'a [u8],
     new: &'a [u8],

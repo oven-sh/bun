@@ -114,7 +114,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let mut substitution = Substitution {
             ref_,
             replacement,
-            replacement_can_be_removed: self.expr_can_be_removed_if_unused(&replacement),
+            replacement_can_be_removed: (!self.options.features.keeps_read_order
+                || self.is_taken_for_constant(replacement))
+                && self.expr_can_be_removed_if_unused(&replacement),
             // In `bun run` too: "require.main === module" only works in an ES module once it is folded.
             folds: is_operator(*expr)
                 || ((self.options.bundle || self.should_mangle()) && *steps <= MAX_STEPS),
@@ -141,6 +143,22 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             branch.test = Test::of(replacement);
         }
         status == SUCCESS
+    }
+
+    /// These have to be inlined as without threads, because a define can depend on it.
+    fn is_taken_for_constant(&self, expr: Expr) -> bool {
+        match expr.data {
+            ExprData::EImportMeta(_) => true,
+            ExprData::EDot(e) => {
+                matches!(e.target.data, ExprData::EImportMeta(_)) && e.name == b"env"
+            }
+            ExprData::EIdentifier(id) => {
+                (self.symbols.get(id.ref_.inner_index() as usize))
+                    .is_some_and(|symbol| symbol.kind == Kind::Unbound)
+                    && self.load_name_from_ref(id.ref_) == b"globalThis"
+            }
+            _ => expr.is_primitive_literal(),
+        }
     }
 
     #[inline(never)]

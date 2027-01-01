@@ -11,9 +11,9 @@ async function buildExecutable(folder: string) {
 }
 
 // From a file: `bun -e` puts the built-in modules on the global object, and a test file's realm holds what its helpers add.
-async function runFile(source: string) {
+async function runFile(source: string, flags: string[] = []) {
   using dir = tempDir("aot-realm-agreement", { "main.mjs": source + "\n" });
-  return await spawned([bunExe(), "run", "main.mjs"], String(dir), bunEnv);
+  return await spawned([bunExe(), "run", ...flags, "main.mjs"], String(dir), bunEnv);
 }
 
 const mismatches =
@@ -182,6 +182,14 @@ test("a member that the table says no loop over names lists is not enumerable", 
   expect(JSON.parse((await runFile(script)).stdout)).toContain(
     "Array.prototype.push: is enumerable, and the table says that no loop over names lists it",
   );
+});
+
+test("the table agrees with a realm that has threads", async () => {
+  const withThreads = async (source: string) => JSON.parse((await runFile(source, ["--useJSThreads"])).stdout);
+  expect(await withThreads(mismatches)).toEqual(JSON.parse((await runFile(mismatches)).stdout));
+  expect(await withThreads("delete Lock.prototype.hold;" + mismatches)).toContain("Lock.prototype.hold: is missing");
+  expect((await withThreads(namesOfGlobalObject)).unlisted).toEqual(["ShadowRealm"]);
+  expect((await withThreads(keysOfConstructors)).unlisted).toEqual([]);
 });
 
 test("a mismatch is reported", async () => {

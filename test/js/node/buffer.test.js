@@ -5803,6 +5803,24 @@ describe("read*/write* after JIT tier-up", () => {
   });
 });
 
+it.each([
+  ["nothing", ""],
+  ["one ASCII character", "a"],
+  ["one character of two bytes", "é"],
+  ["long ASCII text", Buffer.alloc(3000, "abc").toString()],
+  ["long text that ends in another character", Buffer.alloc(3000, "abc").toString() + "é"],
+  ["text without ASCII", Buffer.alloc(200, "é").toString()],
+  ["an emoji and a byte order mark", "\u{1f600} \ufeff"],
+  ["a leading byte order mark", "\ufeffabc"],
+])("toString() decodes %s in a SharedArrayBuffer", (_, text) => {
+  const bytes = Buffer.from(text);
+  const shared = Buffer.from(new SharedArrayBuffer(bytes.length + 2));
+  shared.fill(0xff);
+  bytes.copy(shared, 1);
+  expect(shared.toString("utf8", 1, bytes.length + 1)).toBe(text);
+  expect(shared.toString()).toBe(`\ufffd${text}\ufffd`);
+});
+
 // The length pass doesn't count a UTF-16 unit for a 0x80 byte. If the byte is 0x61 by the conversion pass, that pass
 // writes one more unit than was allocated.
 it("UTF-8 decoders don't write out of bounds while another thread writes to the SharedArrayBuffer input", async () => {

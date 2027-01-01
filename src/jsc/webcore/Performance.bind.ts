@@ -26,11 +26,11 @@ export const PerformanceEntry = b.class({
   construct: "illegal",
   internalFields: { name: b.string.local, detail: b.any },
   proto: {
-    name: { getter: b.string.local, ...withThis },
-    entryType: { getter: PerformanceEntryType, capability: "heap" },
-    startTime: { getter: b.f64, pure: true },
-    duration: { getter: b.f64, pure: true },
-    toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", ...withThis },
+    name: { getter: b.string.local, ...withThis, threads: "any" },
+    entryType: { getter: PerformanceEntryType, capability: "heap", threads: "any" },
+    startTime: { getter: b.f64, pure: true, threads: "any" },
+    duration: { getter: b.f64, pure: true, threads: "any" },
+    toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", ...withThis, threads: "any" },
     "@@inspectCustom": {
       args: { depth: b.any, options: b.any, inspect: b.any },
       returns: b.any,
@@ -43,9 +43,16 @@ export const PerformanceEntry = b.class({
 
 export const UserTimingJSON = b.dictionary({ ...partsOfEntry, detail: b.any }, { toJS: true });
 const userTiming = {
-  detail: { getter: b.any, ...withThis },
-  toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", enumerable: false, ...withThis },
-};
+  detail: { getter: b.any, ...withThis, threads: "any" },
+  toJSON: {
+    returns: b.any,
+    checksTermination: true,
+    rustName: "to_json",
+    enumerable: false,
+    ...withThis,
+    threads: "any",
+  },
+} as const;
 
 export const PerformanceMarkOptions = b.dictionary({ detail: b.any, startTime: time.optional }, { webIDL: true });
 const markOptions = PerformanceMarkOptions.nullable.default({});
@@ -213,8 +220,10 @@ export const Performance = b.class({
   memoryCost: true,
   internalFields: { timing: b.instance(() => PerformanceTiming) },
   ownClocks: ["now"],
+  // A Thread uses a stand-in, whichever has made the instance of the realm.
+  ownerMayMove: true,
   proto: {
-    timeOrigin: { getter: b.f64 },
+    timeOrigin: { getter: b.f64, threads: "any" },
     timing: { getter: b.instance(() => PerformanceTiming), capability: "heap", passThis: true },
     onresourcetimingbufferfull: { getter: b.any, setter: true, ...withThis },
     toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", ...withThis },

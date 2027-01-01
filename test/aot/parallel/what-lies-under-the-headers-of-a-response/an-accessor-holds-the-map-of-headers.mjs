@@ -1,4 +1,5 @@
 // The map of a response's headers lies under a symbol. An accessor of the program's under that symbol hands out a map of its own: the headers are stored there, read from there and sent from there.
+// Under: --aot-testing=Threads --aot-testing=ShareEverything: a shared access under a key has an operation of its own
 import http from "node:http";
 import net from "node:net";
 

@@ -21,6 +21,8 @@ import {
 } from "../../../../scripts/build/flags.ts";
 import { slash } from "../../../../scripts/build/shell.ts";
 import {
+  aotWorkloads,
+  arrangeBlocks,
   demangleRust,
   generateOrderFile,
   hintNames,
@@ -45,6 +47,7 @@ import {
   parseSymbolMap,
   symbolMapFor,
 } from "../../../../scripts/orderfile/windows-symbols.ts";
+import { unsupported as aotIsUnsupported } from "../../../aot/harness/compiler";
 
 /**
  * `<buildDir>/linker.order` lists the functions bun executes while starting up
@@ -422,6 +425,17 @@ async function readTraceHeader(path: string) {
 }
 
 describe("order file generator", () => {
+  it("starts each block with what the workloads kept dense enter, in their order", () => {
+    const entered = { start: [1, 2, 3, 4], work: [4, 5, 6, 1], eval: [7, 4], other: [6, 3, 8, 2, 4, 7] };
+    const sets = new Map(Object.entries(entered).map(([name, addresses]) => [name, new Set(addresses)]));
+    expect([...arrangeBlocks(sets, ["eval", "other"])]).toEqual([
+      ["start", [4, 3, 2, 1]],
+      ["work", [6, 5]],
+      ["eval", [7]],
+      ["other", [8]],
+    ]);
+  });
+
   it.skipIf(!supported)("refuses a build directory with no binary to trace", async () => {
     await expect(generateOrderFile({ buildDir: "/tmp/definitely-not-a-build-dir" })).rejects.toThrow(/not found/);
   });
@@ -1440,6 +1454,39 @@ describe.skipIf(!canTrace || isWindows)("function tracer", () => {
 
     await expectFixtureTrace(trace, symbols);
   });
+
+  it.concurrent("records a signal handler that blocks every signal", async () => {
+    using dir = tempDir("functrace", {
+      "handler.c": `
+        #include <signal.h>
+        static volatile int code = 1;
+        static void handle(int sig) { code = sig - SIGUSR1; }
+        int main(void) {
+          struct sigaction action = { .sa_handler = handle };
+          sigfillset(&action.sa_mask);
+          sigaction(SIGUSR1, &action, 0);
+          raise(SIGUSR1);
+          return code;
+        }`,
+    });
+    const names = [darwin ? "functrace.dylib" : "functrace.so", "handler", "starts.bin", "trace.bin"];
+    const [tracer, fixture, starts, trace] = names.map(name => join(String(dir), name));
+    await Promise.all([
+      compile([...shared, "-o", tracer, join(orderfile, "functrace.c"), ...(darwin ? [] : ["-ldl", "-lpthread"])]),
+      compile(["-o", fixture, `${fixture}.c`]),
+    ]);
+    const symbols = readTextSymbols(fixture);
+    writeStarts(starts, symbols.keys());
+
+    await using proc = Bun.spawn({
+      cmd: [fixture],
+      env: { ...bunEnv, [preloadVar]: tracer, BUN_FUNCTRACE_STARTS: starts, BUN_FUNCTRACE_OUT: trace },
+    });
+    const exitCode = await proc.exited;
+    const entered = readTrace(trace, "handler").flatMap(address => symbols.get(address) ?? []);
+    expect(entered).toContain(darwin ? "_handle" : "handle");
+    expect(exitCode).toBe(0);
+  });
 });
 
 /**
@@ -1745,6 +1792,29 @@ describe.skipIf(!canTrace || isWindows)("function tracer, following children", (
     });
     expect(sameCode(bunExe(), compiled)).toBe(true);
   });
+
+  it.skipIf(isDebug || isASAN || !!aotIsUnsupported)(
+    "the ahead-of-time workloads run to their end",
+    async () => {
+      using dir = tempDir("orderfile-aot", {});
+      const workloads = aotWorkloads(bunExe(), String(dir)).filter(({ name }) => !name.endsWith("1 core"));
+      expect(new Set(workloads.map(({ exe }) => exe)).size).toBe(5);
+      const results = workloads.map(async ({ name, exe, args, cwd, env }) => {
+        await using proc = Bun.spawn({
+          cmd: [exe!, ...args],
+          env: { ...bunEnv, ...NO_PROXY_SETTINGS, ...env },
+          cwd,
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { name, stdout, stderr, exitCode };
+      });
+      expect(await Promise.all(results)).toEqual(
+        workloads.map(({ name }) => ({ name, stdout: expect.stringMatching(/^.+\n$/), stderr: "", exitCode: 0 })),
+      );
+    },
+    60_000,
+  );
 
   it.concurrent("refuses to follow children into one shared file", async () => {
     const { stdout, stderr, exitCode, traces } = await traceSelfExec(await following(), "trace.bin");

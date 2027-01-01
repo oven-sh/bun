@@ -5,6 +5,7 @@
 #include "ErrorCode.h"
 #include "NodeV8.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCJSValue.h>
@@ -43,6 +44,8 @@ static GCProfilerObserver& ensureGCProfilerObserver(JSGlobalObject* globalObject
 
 JSC_DEFINE_HOST_FUNCTION(functionStartGCProfiler, (JSGlobalObject * globalObject, CallFrame*))
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "v8.GCProfiler"_s)) [[unlikely]]
+        return {};
     return JSValue::encode(jsNumber(ensureGCProfilerObserver(globalObject).startSession()));
 }
 
@@ -51,6 +54,8 @@ JSC_DEFINE_HOST_FUNCTION(functionStartGCProfiler, (JSGlobalObject * globalObject
 // O(1) in JS-heap terms to clean up.
 JSC_DEFINE_HOST_FUNCTION(functionDiscardGCProfiler, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "v8.GCProfiler"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -63,6 +68,8 @@ JSC_DEFINE_HOST_FUNCTION(functionDiscardGCProfiler, (JSGlobalObject * globalObje
 
 JSC_DEFINE_HOST_FUNCTION(functionStopGCProfiler, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "v8.GCProfiler"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 

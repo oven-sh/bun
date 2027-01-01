@@ -214,6 +214,7 @@ struct Target {
     not_in_workspace_root: bool,
 }
 
+#[optimize(size)]
 fn resolve_target(manager: &mut PackageManager, command: &'static str) -> Target {
     let lockfile = &*manager.lockfile;
     let argument: &'static [u8] = manager.options.positionals[1];
@@ -439,6 +440,7 @@ fn folder_lookup_error(
 /// - Once the install's checks have passed, it writes $PATCHES_DIR/$PKG_NAME_AND_VERSION.patch
 ///
 /// This function itself changes nothing in the project, because the install may still abort.
+#[optimize(size)]
 pub fn do_patch_commit(
     manager: &mut PackageManager,
     log_level: LogLevel,

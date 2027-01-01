@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6d899583d6b2a78b67a16e9e437f8b5350b8c67995c8f19210f59a57eedf5e41.
+// Written against that file with the SHA-256 17abf5bba51aebbd94904cb97903e9c271c43c88cbfa26ac42b3a0f13203e5e3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -335,6 +335,7 @@ const closedMessagePorts = new WeakSet();
 const nativeMessagePortClose = MessagePort.prototype.close;
 Object.defineProperty(MessagePort.prototype, "close", {
   value: function close(this: MessagePort, cb?: () => void) {
+    if (USES_THREADS) require("internal/threads").refuseOtherThreads(this, "A MessagePort", "Call close() there");
     closedMessagePorts.add(this);
     // node's mechanism is literally `this.once('close', cb)`, so cb interleaves
     // with other close listeners in registration order. The close event fires at
@@ -850,7 +851,42 @@ function moveMessagePortToContext(port, _context) {
 
 const workerThreadsChannel = builtinChannel("worker_threads");
 
-class Worker extends EventEmitter {
+const checkWorker = USES_THREADS
+  ? (it: object, instead = "Make the call there") =>
+      require("internal/threads").refuseOtherThreads(it, "A Worker", instead)
+  : (undefined as never);
+
+// The first listener for "message" refs the port, and the last one unrefs it when it has been removed already.
+const WorkerEmitter: typeof EventEmitter = USES_THREADS
+  ? (class WorkerEmitter extends EventEmitter {
+      on(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.on(name, listener);
+      }
+      addListener(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.addListener(name, listener);
+      }
+      prependListener(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.prependListener(name, listener);
+      }
+      off(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.off(name, listener);
+      }
+      removeListener(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.removeListener(name, listener);
+      }
+      removeAllListeners(name?: any) {
+        if (name === "message" || arguments.length === 0) checkWorker(this);
+        return arguments.length === 0 ? super.removeAllListeners() : super.removeAllListeners(name);
+      }
+    } as typeof EventEmitter)
+  : (undefined as never);
+
+class Worker extends (USES_THREADS ? WorkerEmitter : EventEmitter) {
   #worker: WebWorker;
   #performance;
   #name: string;
@@ -875,6 +911,7 @@ class Worker extends EventEmitter {
 
   constructor(filename: string, options: NodeWorkerOptions = {}) {
     super();
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
 
     // The `= {}` default only covers undefined; normalize null too so the
     // option accesses below don't throw on `new Worker(file, null)`.
@@ -951,7 +988,9 @@ class Worker extends EventEmitter {
       this.#publicPort = publicChannel.port1;
       const parentPortForWorker = publicChannel.port2;
       const workerDataWrapper: any = {
-        [BUN_WORKER_MESSAGING_KEY]: portToWorker,
+        // The hub's ports are the main thread's: postMessageToThread() does not reach the Worker of a Thread.
+        [BUN_WORKER_MESSAGING_KEY]:
+          USES_THREADS && require("internal/threads").onSpawnedThread() ? undefined : portToWorker,
         [BUN_WORKER_PARENT_PORT_KEY]: parentPortForWorker,
         data: options.workerData,
       };
@@ -1001,8 +1040,10 @@ class Worker extends EventEmitter {
     }
     // threadId is only assigned once the WebWorker exists; register the hub-side
     // control port with the messaging hub now.
-    this.#messagingThreadId = this.#worker.threadId;
-    messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
+    if (!(USES_THREADS && require("internal/threads").onSpawnedThread())) {
+      this.#messagingThreadId = this.#worker.threadId;
+      messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
+    }
     // The transfer is committed - release fds that were transferred but are
     // not referenced from workerData (nothing will deserialize them).
     options[kFinalizeJSTransferables]?.();
@@ -1035,6 +1076,10 @@ class Worker extends EventEmitter {
     this.#worker.addEventListener("messageerror", this.#onMessageError.bind(this));
 
     if (this.#urlToRevoke) {
+      if (USES_THREADS && !urlRevokeRegistry) {
+        const made = new FinalizationRegistry<string>(url => URL.revokeObjectURL(url));
+        require("internal/threads").exclusively(() => (urlRevokeRegistry ??= made));
+      }
       if (!urlRevokeRegistry) {
         urlRevokeRegistry = new FinalizationRegistry<string>(url => {
           URL.revokeObjectURL(url);
@@ -1088,6 +1133,15 @@ class Worker extends EventEmitter {
   }
 
   get performance() {
+    if (USES_THREADS && !this.#performance) {
+      const made = {
+        eventLoopUtilization() {
+          warnNotImplementedOnce("worker_threads.Worker.performance");
+          return { idle: 0, active: 0, utilization: 0 };
+        },
+      };
+      require("internal/threads").storeUnderLock(this, made, it => (this.#performance ??= it));
+    }
     return (this.#performance ??= {
       eventLoopUtilization() {
         warnNotImplementedOnce("worker_threads.Worker.performance");
@@ -1101,6 +1155,7 @@ class Worker extends EventEmitter {
   }
 
   terminate(callback?: (error: null, exitCode: number) => unknown) {
+    if (USES_THREADS) checkWorker(this);
     const onExitPromise = this.#onExitPromise;
     if (typeof callback === "function") {
       process.emitWarning(
@@ -1138,6 +1193,7 @@ class Worker extends EventEmitter {
   }
 
   postMessage(...args: [any, any]) {
+    if (USES_THREADS) checkWorker(this, "To reach it from other threads, use a BroadcastChannel");
     if (this.#exited) return;
     return this.#publicPort.postMessage.$apply(this.#publicPort, args);
   }
@@ -1152,6 +1208,7 @@ class Worker extends EventEmitter {
   }
 
   startCpuProfile(options?: { sampleInterval?: number; maxBufferSize?: number }) {
+    if (USES_THREADS) checkWorker(this);
     // node validates synchronously before starting; the underlying JSC sampler
     // ignores these knobs but the range checks must still match.
     if (options !== undefined && options !== null) {

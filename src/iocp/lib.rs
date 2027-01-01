@@ -17,6 +17,7 @@ mod sys;
 #[cfg(test)]
 mod tests;
 mod timer;
+mod watcher;
 
 pub use afd::{Readiness, ReadinessHandler, SocketRegistration};
 pub use port::{Event, ExitHandler, ExitRegistration, LoopRef, Port, Waker};

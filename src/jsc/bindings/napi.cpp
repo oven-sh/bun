@@ -874,10 +874,10 @@ extern "C" napi_status napi_wrap(napi_env env,
     }
 
     if (result) {
-        ref->weakValueRef = JSC::Weak<JSCell>(jsc_object, &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), ref);
+        ref->weakValueRef = JSC::Weak<JSCell>(Bun::standInOnThisThread(env->globalObject(), jsc_object), &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), ref);
         *result = toNapi(ref);
     } else {
-        ref->weakValueRef = JSC::Weak<JSCell>(jsc_object, &Napi::NapiRefSelfDeletingWeakHandleOwner::weakValueHandleOwner(), ref);
+        ref->weakValueRef = JSC::Weak<JSCell>(Bun::standInOnThisThread(env->globalObject(), jsc_object), &Napi::NapiRefSelfDeletingWeakHandleOwner::weakValueHandleOwner(), ref);
     }
 
     NAPI_RETURN_SUCCESS(env);
@@ -1160,7 +1160,7 @@ extern "C" napi_status napi_add_finalizer(napi_env env, napi_value js_object,
         *result = toNapi(ref);
     } else {
         // Otherwise, it's cheaper to just call .addFinalizer.
-        vm.heap.addFinalizer(object, [env = WTF::Ref<NapiEnv>(*env), finalize_cb, native_object, finalize_hint](JSCell* cell) -> void {
+        vm.heap.addFinalizer(Bun::standInOnThisThread(env->globalObject(), object), [env = WTF::Ref<NapiEnv>(*env), finalize_cb, native_object, finalize_hint](JSCell* cell) -> void {
             NAPI_LOG("finalizer %p", finalize_hint);
             env->doFinalizer(finalize_cb, native_object, finalize_hint);
         });
@@ -1267,8 +1267,6 @@ extern "C" napi_status napi_detach_arraybuffer(napi_env env,
     NAPI_PREAMBLE_NO_PENDING_CHECK(env);
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, arraybuffer);
-    Zig::GlobalObject* globalObject = toJS(env);
-    JSC::VM& vm = JSC::getVM(globalObject);
 
     JSC::JSArrayBuffer* jsArrayBuffer = dynamicDowncast<JSC::JSArrayBuffer>(toJS(arraybuffer));
     // V8's IsArrayBuffer() is false for SharedArrayBuffer; JSC uses the same
@@ -1281,7 +1279,9 @@ extern "C" napi_status napi_detach_arraybuffer(napi_env env,
     // is a no-op in both engines, so treat that as success.
     NAPI_RETURN_EARLY_IF_FALSE(env, arrayBuffer->isDetached() || arrayBuffer->isDetachable(), napi_detachable_arraybuffer_expected);
     if (!arrayBuffer->isDetached()) {
-        arrayBuffer->detach(vm);
+        arrayBuffer->detach(JSC::getVM(toJS(env)));
+        // It stays attached if another thread has pinned it since the test above.
+        NAPI_RETURN_EARLY_IF_FALSE(env, !JSC::threadsEnabled() || arrayBuffer->isDetached(), napi_detachable_arraybuffer_expected);
     }
     NAPI_RETURN_SUCCESS(env);
 }
@@ -1480,6 +1480,20 @@ static void finalizeExternalString(Ref<NapiEnv>&& env, napi_finalize finalizeCal
         delete finalizer;
 }
 
+// Without a finalizer, only the addon's cleanup can free the characters, while a terminated Thread may still read the string.
+// `copied` stays false, because addons take true for a failure.
+template<typename Char>
+static NEVER_INLINE napi_status copyExternalString(napi_env env, std::span<const Char> characters, napi_value* result)
+{
+    std::span<Char> own;
+    RefPtr copy = WTF::StringImpl::tryCreateUninitialized(characters.size(), own);
+    if (!copy)
+        return napi_set_last_error(env, napi_generic_failure);
+    memcpySpan(own, characters);
+    *result = toNapi(JSC::jsString(env->vm(), WTF::move(copy)), toJS(env));
+    return napi_set_last_error(env, napi_ok);
+}
+
 // On `disposeNow` the caller runs the addon's finalizer, which must not run under this function's preamble.
 template<typename ExternalChar, typename Char>
 static napi_status createExternalString(napi_env env, Char* str, size_t length, napi_finalize finalize_callback, void* finalize_hint, napi_value* result, bool* copied, bool& disposeNow)
@@ -1506,7 +1520,13 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         NAPI_RETURN_SUCCESS(env);
     }
 
-    bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString;
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (!finalize_callback)
+            return copyExternalString<ExternalChar>(env, { reinterpret_cast<const ExternalChar*>(str), length }, result);
+    }
+
+    // With threads no external string is shared in place.
+    bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString && !JSC::threadsEnabled();
     if (isLong)
         env->charactersOfAddons->add(str);
     Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) mutable {
@@ -2379,6 +2399,8 @@ extern "C" napi_status napi_create_buffer_copy(napi_env env, size_t length,
     return napi_set_last_error(env, napi_ok);
 }
 
+extern "C" void Bun__VmHandle__countExternalBuffer(const BunVmHandleRef*, int delta);
+
 // SharedTask subclass with an armed flag so that the destructor can be
 // armed only after the wrapping JS object (JSUint8Array / JSArrayBuffer)
 // is successfully created. If creation throws, the destructor runs
@@ -2390,6 +2412,20 @@ extern "C" napi_status napi_create_buffer_copy(napi_env env, size_t length,
 // Neither survives a transfer to another thread, hence the untransferable mark, as in Node: https://github.com/nodejs/node/blob/v26.3.0/src/node_buffer.cc#L484-L490
 class NapiExternalBufferDestructor final : public SharedTask<void(void*)> {
 public:
+    // This test of threadsEnabled() takes the place of the one in ref().
+    static ALWAYS_INLINE Ref<NapiExternalBufferDestructor> create(NapiEnv& env, napi_finalize cb, void* hint)
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return adoptRef(newWithThreads(env, cb, hint));
+        return adoptRef(*new NapiExternalBufferDestructor(env, cb, hint));
+    }
+
+    static NEVER_INLINE NapiExternalBufferDestructor& newWithThreads(NapiEnv& env, napi_finalize cb, void* hint)
+    {
+        Bun__VmHandle__countExternalBuffer(env.vmHandle(), 1);
+        return *new NapiExternalBufferDestructor(env, cb, hint);
+    }
+
     NapiExternalBufferDestructor(WTF::Ref<NapiEnv>&& env, napi_finalize cb, void* hint)
         : m_env(WTF::move(env))
         , m_cb(cb)
@@ -2399,6 +2435,22 @@ public:
 
     // The contents died (GC, or the heap going away).
     void run(void* data) override
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return runWithThreads(data);
+        finalize(data);
+    }
+
+    NEVER_INLINE void runWithThreads(void* data)
+    {
+        Bun__VmHandle__countExternalBuffer(m_env->vmHandle(), -1);
+        if (!m_armed || !m_cb || m_env->isOnJSThread())
+            return finalize(data);
+        ref();
+        m_env->doFinalizer([](napi_env, void* data, void* self) { adoptRef(*static_cast<NapiExternalBufferDestructor*>(self))->finalize(data); }, data, this);
+    }
+
+    ALWAYS_INLINE void finalize(void* data)
     {
         if (!m_armed || m_finalized)
             return;
@@ -2484,7 +2536,7 @@ extern "C" napi_status napi_create_external_buffer(napi_env env, size_t length,
 
     // Uses NapiExternalBufferDestructor instead of createSharedTask because
     // JSUint8Array::create can throw, and we must not call finalize_cb on failure.
-    Ref<NapiExternalBufferDestructor> destructor = adoptRef(*new NapiExternalBufferDestructor(WTF::Ref<NapiEnv>(*env), finalize_cb, finalize_hint));
+    Ref<NapiExternalBufferDestructor> destructor = NapiExternalBufferDestructor::create(*env, finalize_cb, finalize_hint);
     // Get pointer before using WTF::move
     auto* destructorPtr = destructor.ptr();
     auto arrayBuffer = ArrayBuffer::createFromBytesInPlace({ reinterpret_cast<const uint8_t*>(data), length }, WTF::move(destructor));
@@ -2522,7 +2574,7 @@ extern "C" napi_status napi_create_external_arraybuffer(napi_env env, void* exte
     // reachable failure between createFromBytes and arm() today; the
     // pattern is kept for parity with napi_create_external_buffer and to
     // guard any future early return added in between.
-    Ref<NapiExternalBufferDestructor> destructor = adoptRef(*new NapiExternalBufferDestructor(WTF::Ref<NapiEnv>(*env), finalize_cb, finalize_hint));
+    Ref<NapiExternalBufferDestructor> destructor = NapiExternalBufferDestructor::create(*env, finalize_cb, finalize_hint);
     // Get pointer before using WTF::move
     auto* destructorPtr = destructor.ptr();
     auto arrayBuffer = ArrayBuffer::createFromBytesInPlace({ reinterpret_cast<const uint8_t*>(external_data), byte_length }, WTF::move(destructor));

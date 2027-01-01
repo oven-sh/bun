@@ -110,9 +110,9 @@ test("Transform reads this.push once per chunk", () => {
   }
 });
 
-test("Proxy traps seen by node:stream match the expected output", async () => {
+async function expectTraps(...flags: string[]) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), join(import.meta.dir, "../../../aot/parallel/library-modules/stream-proxy-traps.js")],
+    cmd: [bunExe(), ...flags, join(import.meta.dir, "../../../aot/parallel/library-modules/stream-proxy-traps.js")],
     env: bunEnv,
     stdout: "pipe",
     stderr: "ignore",
@@ -121,4 +121,7 @@ test("Proxy traps seen by node:stream match the expected output", async () => {
   const expected = await Bun.file(join(import.meta.dir, "node-stream-proxy-traps.expected.txt")).text();
   expect(stdout.split("\n")).toEqual(expected.split("\n"));
   expect(exitCode).toBe(0);
-}, 60_000);
+}
+
+test.concurrent("Proxy traps seen by node:stream match the expected output", () => expectTraps(), 60_000);
+test.concurrent("node:stream calls the same Proxy traps with threads", () => expectTraps("--useJSThreads"), 60_000);

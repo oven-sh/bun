@@ -107,13 +107,13 @@ void didFinishMicrotaskThatMayHaveBegunWithoutAsyncContextTracking(VM& vm, Zig::
     }
     if (isJobOfLoader) {
         forgetAsyncContextOfLoadedFile();
-        if (JSValue asyncContext = globalObject->m_asyncContextData->getInternalField(0); asyncContext.isCell() && !currentModuleGraph(globalObject)) {
+        if (JSValue asyncContext = globalObject->asyncContextData()->getInternalField(0); asyncContext.isCell() && !currentModuleGraph(globalObject)) {
             asyncContextOfLoadedFile = asyncContext.asCell();
             gcProtect(asyncContextOfLoadedFile);
         }
     }
     if (isJob)
-        globalObject->m_asyncContextData->putInternalField(vm, 0, jsUndefined());
+        globalObject->asyncContextData()->putInternalField(vm, 0, jsUndefined());
 }
 
 void updateOnEachMicrotaskTick(VM&);
@@ -123,12 +123,13 @@ FileOfLoaderScope::FileOfLoaderScope(Zig::GlobalObject* globalObject, JSModuleGr
 {
     VM& vm = globalObject->vm();
     // A graph has a context of its own. require() runs the file as a part of its caller.
-    if (graph || vm.m_synchronousModuleQueue)
+    // On a VM that Threads take turns on, the next file may be another Thread's.
+    if (graph || vm.m_synchronousModuleQueue || vm.isThreadVM())
         return;
     isInFileOfLoader = true;
     if (!asyncContextOfLoadedFile) [[likely]]
         return;
-    auto* asyncContextData = globalObject->m_asyncContextData.get();
+    auto* asyncContextData = globalObject->asyncContextData();
     if (!asyncContextData->getInternalField(0).isUndefined())
         return;
     asyncContextData->putInternalField(vm, 0, asyncContextOfLoadedFile);
@@ -149,6 +150,17 @@ static void waitForMicrotasksInProgress(VM& vm)
         entriesWithoutTracking = nullptr;
         updateOnEachMicrotaskTick(vm);
     });
+}
+
+// The engine sets the callback of whenIdle() aside with them.
+void setEntriesWithoutTrackingAside(VM& vm, const ScopedLambda<void()>& function)
+{
+    auto entries = std::exchange(entriesWithoutTracking, nullptr);
+    function();
+    if (!entries)
+        return;
+    entriesWithoutTracking = WTF::move(entries);
+    updateOnEachMicrotaskTick(vm);
 }
 
 static void waitForEntriesFromBeforeFirstConstructor(VM& vm)

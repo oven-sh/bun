@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/DeferGC.h>
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/VM.h>
@@ -30,7 +31,9 @@
 #include <variant>
 #include <vector>
 
+extern "C" bool Bun__thisThreadHasVM();
 extern "C" void Bun__napi_register_cleanup_zig(napi_env env);
+extern "C" void Bun__napi_register_cleanup_with_threads(napi_env env);
 extern "C" void Bun__napi_threadsafe_function_env_teardown(napi_env env, void* tsfn);
 extern "C" void Bun__napi_run_finalizers_after_teardown_wait(napi_env env);
 extern "C" void Bun__napi_suppress_crash_on_abort_if_desired();
@@ -173,7 +176,7 @@ struct napi_async_cleanup_hook_handle__ {
     } while (0)
 
 // Named this way so we can manipulate napi_env values directly (since napi_env is defined as a pointer to struct napi_env__)
-struct NapiEnv : public WTF::RefCounted<NapiEnv> {
+struct NapiEnv : public Bun::SharedRefCounted<NapiEnv> {
     WTF_MAKE_STRUCT_TZONE_ALLOCATED(NapiEnv);
 
 public:
@@ -184,7 +187,6 @@ public:
         , m_vm(JSC::getVM(globalObject))
         , m_vmHandle(*WebCore::clientData(JSC::getVM(globalObject))->vmHandle)
     {
-        Bun__napi_register_cleanup_zig(this);
     }
 
     static Ref<NapiEnv> create(Zig::GlobalObject* globalObject, const napi_module& napiModule)
@@ -198,7 +200,8 @@ public:
     const ::BunVmHandleRef* vmHandle() const { return m_vmHandle.ptr(); }
 
     // Reads nothing of the VM: any thread that holds an env ref can ask, also once the VM has gone.
-    bool isOnJSThread() const { return &WTF::Thread::currentSingleton() == m_jsThread.ptr(); }
+    // With threads, the JS thread can work for the collector. It has no VM meanwhile, and counts as another thread.
+    bool isOnJSThread() const { return &WTF::Thread::currentSingleton() == m_jsThread.ptr() && (!JSC::threadsEnabled() || Bun__thisThreadHasVM()); }
 
     // Only the JS thread reads and writes it.
     const Box<HashCountedSet<const void*>> charactersOfAddons;
@@ -463,6 +466,7 @@ public:
             return;
         }
         // The collector's thread, in a collection's end phase: the JS thread is stopped, so the env's count, which is not atomic, can be taken.
+        // With threads this can be any of them, and the count is atomic.
         Bun__napi_enqueue_finalizer(this, finalize_cb, data, finalize_hint);
     }
 
@@ -815,7 +819,7 @@ public:
     JSC::JSValue value() const
     {
         if (refCount == 0 && !m_isEternal) {
-            return weakValueRef.get();
+            return Bun::cellOfStandIn(weakValueRef.get());
         }
 
         return strongRef.get();
@@ -829,7 +833,7 @@ public:
 
         // Like Node's Reference::SetWeak(), a value that cannot be held weakly is released once the count reaches zero.
         if (can_be_weak) {
-            weakValueRef = JSC::Weak<JSCell>(value.asCell(), &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), this);
+            weakValueRef = JSC::Weak<JSCell>(Bun::standInOnThisThread(env->globalObject(), value.asCell()), &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), this);
         }
 
         if (value.isSymbol()) {

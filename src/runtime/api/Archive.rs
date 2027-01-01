@@ -1207,8 +1207,8 @@ fn parse_pattern_arg(
         return Ok(Some(patterns));
     }
 
-    // Array of strings
-    if arg.js_type() == jsc::JSType::Array {
+    // Array of strings. `Thread.restrict()` can make one a `DerivedArray`.
+    if arg.js_type() == jsc::JSType::Array || (jsc::js_threads::enabled() && arg.is_array()) {
         let len = arg.get_length(global)?;
         // Empty array = no filter
         if len == 0 {

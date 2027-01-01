@@ -9,6 +9,9 @@
 pub mod error;
 pub use error::{Error, Result};
 
+use core::ffi::c_void;
+use std::sync::Arc;
+
 #[path = "Chunk.rs"]
 pub mod chunk;
 #[path = "InputSourceMap.rs"]
@@ -373,246 +376,167 @@ impl core::fmt::Display for DebugIDFormatter {
     }
 }
 
-// This is a pointer to a ZigSourceProvider that may or may not have a `//# sourceMappingURL` comment
-// when we want to lookup this data, we will then resolve it to a ParsedSourceMap if it does.
-//
-// This is used for files that were pre-bundled with `bun build --target=bun --sourcemap`
-bun_opaque::opaque_handle! { pub struct SourceProviderMap; }
+// ── Sources that were bundled before they were loaded ─────────────────────
 
-unsafe extern "C" {
-    // `SourceProviderMap` is an UnsafeCell-backed opaque ZST (Rust holds zero
-    // bytes of it), so `&SourceProviderMap` carries no `readonly`/`noalias` —
-    // the foreign side owns all state behind the handle and may mutate it. The
-    // only param is that handle reference, so this is a `safe fn`.
-    safe fn ZigSourceProvider__getSourceSlice(this: &SourceProviderMap)
-    -> bun_core::StringView<'_>;
+/// Where the source map of a [`RegisteredSource`] is, unless it is inline.
+pub enum ExternalMap {
+    /// In `<file>.map`.
+    OnDisk,
+    /// The JSON that the dev server made. Empty if it made none.
+    DevServer(Box<[u8]>),
+    /// The JSON that a production build has of the module. Empty if it has none.
+    BuildOutput(Arc<[u8]>),
 }
 
-impl SourceProviderMap {
-    /// `Bun::toStringView` — a view into the provider's source.
-    pub(crate) fn get_source_slice(&self) -> bun_core::StringView<'_> {
-        ZigSourceProvider__getSourceSlice(self)
-    }
-
-    pub(crate) fn to_source_content_ptr(&self) -> SourceContentPtr {
-        SourceContentPtr::from_source_provider::<Self>(self)
-    }
+/// A source that can have a source map of its own, while JavaScriptCore has a provider for it. With `Thread`s, one can look
+/// for a position in it while another destroys the provider, so this owns all that it reads.
+pub struct RegisteredSource {
+    provider: *const c_void,
+    text: bun_core::String,
+    external_map: ExternalMap,
 }
 
-impl SourceProvider for SourceProviderMap {
-    fn get_source_slice(&self) -> bun_core::StringView<'_> {
-        SourceProviderMap::get_source_slice(self)
-    }
-    fn to_source_content_ptr(&self) -> SourceContentPtr {
-        SourceProviderMap::to_source_content_ptr(self)
-    }
-}
+// SAFETY: `provider` is only compared, and the references to a string are counted atomically.
+unsafe impl Send for RegisteredSource {}
+// SAFETY: as above. Nothing changes the text of a provider.
+unsafe impl Sync for RegisteredSource {}
 
-// ── SourceProvider trait + get_source_map_impl ─────────────────────────────
-
-/// Abstraction over the JSC-runtime provider ([`SourceProviderMap`]) and the
-/// externally-implemented providers that higher tiers pack into a
-/// [`SourceContentPtr`] via `from_source_provider` — a trait with
-/// default-`None` optional capabilities so each provider only overrides what
-/// it actually has.
-pub trait SourceProvider {
-    /// `Bun::toStringView`: a `StringView` into the provider's source.
-    fn get_source_slice(&self) -> bun_core::StringView<'_>;
-    fn to_source_content_ptr(&self) -> SourceContentPtr;
-
-    /// The provider's own in-memory sourcemap JSON for its source. Only
-    /// consulted when [`Self::HAS_SOURCE_MAP_JSON`]. Default: `None`.
-    fn get_source_map_json(&self) -> Option<&[u8]> {
-        None
+impl RegisteredSource {
+    pub fn new(
+        provider: *const c_void,
+        text: &bun_core::String,
+        external_map: ExternalMap,
+    ) -> Arc<RegisteredSource> {
+        Arc::new(RegisteredSource {
+            provider,
+            text: text.clone(),
+            external_map,
+        })
     }
 
-    /// Phrases the user-facing warning emitted when [`Self::get_source_map_json`]
-    /// returned bytes that fail to parse; the host suppresses the
-    /// `--sourcemap=external` hint and aborts the lookup after calling this.
-    fn warn_invalid_source_map_json(&self, source_filename: &[u8], err: crate::Error) {
-        bun_core::warn!(
-            "Could not decode sourcemap in '{}': {}",
-            ::bstr::BStr::new(source_filename),
-            ::bstr::BStr::new(err.name()),
-        );
+    pub fn is_of(&self, provider: *const c_void) -> bool {
+        self.provider == provider
     }
 
-    /// Externally-registered sourcemap JSON keyed by source filename (e.g. an
-    /// in-process build's output table). `None` falls back to reading
-    /// `<source>.map` from disk. Default: `None`.
-    fn get_external_data(&self, _source_filename: &[u8]) -> Option<&[u8]> {
-        None
-    }
+    /// The last two arguments to this specify loading hints.
+    pub fn get_source_map(
+        self: &Arc<Self>,
+        source_filename: &[u8],
+        load_hint: SourceMapLoadHint,
+        result: ParseUrlResultHint,
+    ) -> Option<ParseUrl> {
+        // This was previously 65535 but that is a size that can risk stack overflow
+        // and due to the many layers of indirections and wrappers this function is called in, it
+        // is difficult to reason about how deeply nested of a callstack this
+        // function is called in. 1024 is a safer number.
+        //
+        // TODO: Experiment in debug builds calculating how much stack space we have left and using that to
+        //       adjust the size
+        let arena = bun_alloc::Arena::new();
 
-    /// `true` for providers whose external map comes from
-    /// [`Self::get_source_map_json`]; that JSON is authoritative — when it is
-    /// absent the lookup stops instead of falling back to a `.map` file.
-    const HAS_SOURCE_MAP_JSON: bool = false;
-    /// `true` only for providers that implement `get_external_data`.
-    const HAS_EXTERNAL_DATA: bool = false;
-}
+        let (new_load_hint, mut parsed): (SourceMapLoadHint, ParseUrl) = 'parsed: {
+            let mut inline_err: Option<crate::Error> = None;
 
-/// The last two arguments to this specify loading hints.
-pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
-    provider: &P,
-    source_filename: &[u8],
-    load_hint: SourceMapLoadHint,
-    result: ParseUrlResultHint,
-) -> Option<ParseUrl> {
-    // This was previously 65535 but that is a size that can risk stack overflow
-    // and due to the many layers of indirections and wrappers this function is called in, it
-    // is difficult to reason about how deeply nested of a callstack this
-    // function is called in. 1024 is a safer number.
-    //
-    // TODO: Experiment in debug builds calculating how much stack space we have left and using that to
-    //       adjust the size
-    let arena = bun_alloc::Arena::new();
+            // try to get an inline source map
+            if load_hint != SourceMapLoadHint::IsExternalMap {
+                'try_inline: {
+                    let source = bun_core::StringView::new(&self.text);
+                    let maybe_found_url = if source.is_8bit() {
+                        find_source_mapping_url_u8(source.latin1())
+                    } else {
+                        find_source_mapping_url_u16(source.utf16())
+                    };
 
-    let (new_load_hint, mut parsed): (SourceMapLoadHint, ParseUrl) = 'parsed: {
-        let mut inline_err: Option<crate::Error> = None;
-
-        // try to get an inline source map
-        if load_hint != SourceMapLoadHint::IsExternalMap {
-            'try_inline: {
-                let source = provider.get_source_slice();
-                debug_assert!(source.tag() == bun_core::Tag::EncodedSlice);
-
-                let maybe_found_url = if source.is_8bit() {
-                    find_source_mapping_url_u8(source.latin1())
-                } else {
-                    find_source_mapping_url_u16(source.utf16())
-                };
-
-                let Some(found_url) = maybe_found_url else {
-                    break 'try_inline;
-                };
-
-                match parse_url(&arena, found_url.slice(), result) {
-                    Ok(parsed) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
-                    Err(err) => {
-                        inline_err = Some(err);
+                    let Some(found_url) = maybe_found_url else {
                         break 'try_inline;
+                    };
+
+                    match parse_url(&arena, found_url.slice(), result) {
+                        Ok(parsed) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
+                        Err(err) => {
+                            inline_err = Some(err);
+                            break 'try_inline;
+                        }
                     }
                 }
             }
-        }
 
-        // try to load a .map file
-        if load_hint != SourceMapLoadHint::IsInlineMap {
-            'try_external: {
-                if P::HAS_SOURCE_MAP_JSON {
-                    // The provider carries its own sourcemap JSON; it is
-                    // authoritative, so a missing map ends the external lookup.
-                    let Some(json_slice) = provider.get_source_map_json() else {
-                        break 'try_external;
+            // try to load a .map file
+            if load_hint != SourceMapLoadHint::IsInlineMap {
+                'try_external: {
+                    let from_disk;
+                    let json: &[u8] = match &self.external_map {
+                        // It is authoritative, so there is no file to look for.
+                        ExternalMap::DevServer(json) if json.is_empty() => break 'try_external,
+                        ExternalMap::DevServer(json) => json,
+                        ExternalMap::BuildOutput(json) => json,
+                        ExternalMap::OnDisk => {
+                            let mut load_path = bun_paths::Path::from(source_filename);
+                            load_path.extend_from_slice(b".map");
+                            let load_path: &bun_core::ZStr = &load_path;
+                            from_disk =
+                                match bun_sys::File::read_from(bun_core::Fd::cwd(), load_path) {
+                                    Ok(data) => data,
+                                    Err(_) => break 'try_external,
+                                };
+                            &from_disk
+                        }
                     };
 
-                    // Parse the JSON source map
-                    match parse_json(json_slice, result) {
-                        Ok(parsed) => {
-                            break 'parsed (SourceMapLoadHint::IsExternalMap, parsed);
-                        }
+                    match parse_json(json, result) {
+                        Ok(parsed) => break 'parsed (SourceMapLoadHint::IsExternalMap, parsed),
                         Err(err) => {
-                            // Warn even if this came from non-visible code like
-                            // calling `error.stack`: the sourcemap was found but is
-                            // invalid, such as being invalid JSON text or corrupt
-                            // mappings. The provider phrases the message.
-                            provider.warn_invalid_source_map_json(source_filename, err);
+                            // Print warning even if this came from non-visible code like
+                            // calling `error.stack`. This message is only printed if
+                            // the sourcemap has been found but is invalid, such as being
+                            // invalid JSON text or corrupt mappings.
+                            match &self.external_map {
+                                ExternalMap::DevServer(_) => bun_core::warn!(
+                                    "Could not decode sourcemap in dev server runtime: {} - {}",
+                                    ::bstr::BStr::new(source_filename),
+                                    ::bstr::BStr::new(err.name()),
+                                ),
+                                ExternalMap::OnDisk | ExternalMap::BuildOutput(_) => {
+                                    bun_core::warn!(
+                                        "Could not decode sourcemap in '{}': {}",
+                                        ::bstr::BStr::new(source_filename),
+                                        ::bstr::BStr::new(err.name()),
+                                    )
+                                }
+                            }
                             // Disable the "try using --sourcemap=external" hint
                             crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(true);
                             return None;
                         }
                     }
                 }
+            }
 
-                if P::HAS_EXTERNAL_DATA {
-                    'fallback_to_normal: {
-                        // Externally-registered map (e.g. an in-process build's
-                        // output table); when the provider has nothing for this
-                        // file, fall back to the on-disk `.map` lookup below.
-                        let Some(data) = provider.get_external_data(source_filename) else {
-                            break 'fallback_to_normal;
-                        };
-                        match parse_json(data, result) {
-                            Ok(parsed) => {
-                                break 'parsed (SourceMapLoadHint::IsExternalMap, parsed);
-                            }
-                            Err(err) => {
-                                // Print warning even if this came from non-visible code like
-                                // calling `error.stack`. This message is only printed if
-                                // the sourcemap has been found but is invalid, such as being
-                                // invalid JSON text or corrupt mappings.
-                                bun_core::warn!(
-                                    "Could not decode sourcemap in '{}': {}",
-                                    ::bstr::BStr::new(source_filename),
-                                    ::bstr::BStr::new(err.name()),
-                                );
-                                // Disable the "try using --sourcemap=external" hint
-                                crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(
-                                    true,
-                                );
-                                return None;
-                            }
-                        }
-                    }
-                }
+            if let Some(err) = inline_err {
+                bun_core::warn!(
+                    "Could not decode sourcemap in '{}': {}",
+                    ::bstr::BStr::new(source_filename),
+                    ::bstr::BStr::new(err.name()),
+                );
+                // Disable the "try using --sourcemap=external" hint
+                crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(true);
+                return None;
+            }
 
-                let mut load_path = bun_paths::Path::from(source_filename);
-                load_path.extend_from_slice(b".map");
-                let load_path: &bun_core::ZStr = &load_path;
-
-                // `bun_sys::File::read_from` returns an owned `Vec<u8>`,
-                // freed on scope exit by `Vec`'s Drop.
-                let data = match bun_sys::File::read_from(bun_core::Fd::cwd(), load_path) {
-                    Ok(data) => data,
-                    Err(_) => break 'try_external,
-                };
-
-                match parse_json(&data, result) {
-                    Ok(parsed) => break 'parsed (SourceMapLoadHint::IsExternalMap, parsed),
-                    Err(err) => {
-                        // Print warning even if this came from non-visible code like
-                        // calling `error.stack`. This message is only printed if
-                        // the sourcemap has been found but is invalid, such as being
-                        // invalid JSON text or corrupt mappings.
-                        bun_core::warn!(
-                            "Could not decode sourcemap in '{}': {}",
-                            ::bstr::BStr::new(source_filename),
-                            ::bstr::BStr::new(err.name()),
-                        );
-                        // Disable the "try using --sourcemap=external" hint
-                        crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(true);
-                        return None;
-                    }
-                }
+            return None;
+        };
+        if let Some(ptr) = parsed.map.as_mut() {
+            // The Arc is freshly created in `parse_json` and we hold the only ref
+            // here, so `Arc::get_mut` succeeds. (PORTING.md §Pointers — no raw
+            // *mut cast through Arc::as_ptr.)
+            if let Some(map) = std::sync::Arc::get_mut(ptr) {
+                map.underlying_provider = SourceContentPtr::new(Arc::clone(self), new_load_hint);
+            } else {
+                debug_assert!(false, "ParsedSourceMap Arc should be unique here");
             }
         }
-
-        if let Some(err) = inline_err {
-            bun_core::warn!(
-                "Could not decode sourcemap in '{}': {}",
-                ::bstr::BStr::new(source_filename),
-                ::bstr::BStr::new(err.name()),
-            );
-            // Disable the "try using --sourcemap=external" hint
-            crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(true);
-            return None;
-        }
-
-        return None;
-    };
-    if let Some(ptr) = parsed.map.as_mut() {
-        // The Arc is freshly created in `parse_json` and we hold the only ref
-        // here, so `Arc::get_mut` succeeds. (PORTING.md §Pointers — no raw
-        // *mut cast through Arc::as_ptr.)
-        if let Some(map) = std::sync::Arc::get_mut(ptr) {
-            map.underlying_provider = provider.to_source_content_ptr();
-            map.underlying_provider.set_load_hint(new_load_hint);
-        } else {
-            debug_assert!(false, "ParsedSourceMap Arc should be unique here");
-        }
+        Some(parsed)
     }
-    Some(parsed)
 }
 
 // ── SavedSourceMap leaf state ─────────────────────────────────────────────

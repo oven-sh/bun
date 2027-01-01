@@ -90,6 +90,8 @@ namespace Bun {
 class FFIPointerRoots;
 class StrongRootBlock;
 struct IsolatedInternalModule;
+struct BindingsOfThread;
+struct ThreadState;
 
 struct IsolatedSource {
     // A Zig::SourceProvider.
@@ -253,6 +255,7 @@ public:
     size_t heapSizeAfterLastCollection() const { return m_heapSizeAfterLastCollection.get(); }
 
     Bun::FFIPointerRoots& ffiPointerRoots(JSC::VM&);
+    Bun::FFIPointerRoots* ffiPointerRootsIfExists() { return m_ffiPointerRoots.get(); }
 
     // The VM's default (first) Zig::GlobalObject: what defaultGlobalObject(JSC::VM&) returns on threads whose thread-local
     // default is not this VM's, e.g. the collector thread running a collection's end phase. gcProtect'ed for the VM's life.
@@ -268,6 +271,10 @@ public:
     RefPtr<WTF::SharedTask<void()>> idleCollectionDidFinish;
 
     void* bunVM;
+    // Null but in the VM of a thread that `new Thread` started.
+    Bun::ThreadState* threadState { nullptr };
+    std::unique_ptr<Bun::BindingsOfThread> bindingsOfThread;
+    std::atomic<unsigned> openThreadsafeFFICallbacks { 0 };
     // A count on the Rust VmHandle for this VM: what any *other* thread uses to post work / ref the loop (never bunVM).
     RefPtr<const ::BunVmHandleRef> vmHandle;
     // vmHandle's state byte (Bun__VmHandle__stateAddress): the per-callback "may run script" test is one load.
@@ -428,6 +435,10 @@ struct SubspaceForInit {
         Destructible,
         Custom } cellType;
     bool hasOutputConstraints;
+    // The Thread that has made such a cell: see becomeOwner() in Bindgen/OwningThread.h.
+    enum class Owner : uint8_t { StaysOnVM,
+        TakesTasks,
+        MayMove } owner;
 };
 
 JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM&, const SubspaceForInit&, SubspaceSlots, const JSC::HeapCellType& (*getCustomHeapCellType)());
@@ -440,6 +451,9 @@ inline constexpr SubspaceForInit subspaceForInit {
         : std::is_base_of_v<JSC::JSDestructibleObject, T> ? SubspaceForInit::CellType::Destructible
                                                           : SubspaceForInit::CellType::Cell,
     static_cast<void (*)(JSC::JSCell*, JSC::SlotVisitor&)>(T::visitOutputConstraints) != static_cast<void (*)(JSC::JSCell*, JSC::SlotVisitor&)>(JSC::JSCell::visitOutputConstraints),
+    requires { requires T::ownerTakesTasks; } ? SubspaceForInit::Owner::TakesTasks
+        : requires { requires T::ownerMayMove; } ? SubspaceForInit::Owner::MayMove
+                                                 : SubspaceForInit::Owner::StaysOnVM,
 };
 
 // Holds only `T::destroy`, so every VM uses the same one.

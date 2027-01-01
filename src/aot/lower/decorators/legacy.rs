@@ -52,6 +52,17 @@ pub(in crate::lower) fn has_legacy_decorators(hir: &hir::File<'_>, class: ClassI
         || members.any(|member| is_legacy_decorated_member(hir, member))
 }
 
+pub(in crate::lower) fn legacy_decorators_may_replace(hir: &hir::File<'_>, class: ClassId) -> bool {
+    let is_decorated_constructor = |member| {
+        hir.runtime_member_kind(member) == MemberKind::Constructor
+            && is_legacy_decorated_member(hir, member)
+    };
+    hir.has_typescript_semantics()
+        && hir.legacy_decorators
+        && (has_decorators(hir, hir[class].modifiers)
+            || hir[class].members.iter().any(is_decorated_constructor))
+}
+
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     #[optimize(size)]
     pub(in crate::lower) fn apply_legacy_decorators(

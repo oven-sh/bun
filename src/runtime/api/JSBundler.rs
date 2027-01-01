@@ -133,6 +133,7 @@ pub(crate) mod js_bundler {
         pub(crate) source_map: options::SourceMapOption,
         pub(crate) public_path: OwnedString,
         pub(crate) conditions: StringSet,
+        pub(crate) asks_for_js_threads: bool,
         pub(crate) packages: options::PackagesOption,
         pub(crate) format: options::Format,
         pub(crate) bytecode: bool,
@@ -217,6 +218,7 @@ pub(crate) mod js_bundler {
                 source_map: options::SourceMapOption::None,
                 public_path: OwnedString::default(),
                 conditions: StringSet::default(),
+                asks_for_js_threads: false,
                 packages: options::PackagesOption::Bundle,
                 format: options::Format::Esm,
                 bytecode: false,
@@ -1988,6 +1990,9 @@ pub(crate) mod js_bundler {
 
                         compile.outfile.append_slice_exact(outfile);
                     }
+
+                    this.asks_for_js_threads =
+                        compile_options::asks_for_js_threads(&compile.exec_argv.list);
                 } else {
                     compile.aot = None;
                 }
@@ -2196,6 +2201,7 @@ pub(crate) mod js_bundler {
             return start_build(global, config, target, plugins, returned);
         };
 
+        let setup = global.bun_vm().keep_js_thread_for(setup)?;
         let (parked, promise) = returned.unwrap_or_else(|| {
             let promise = jsc::JSPromise::create(global).to_js();
             (ParkedBuild::new(context), promise)
@@ -2871,11 +2877,9 @@ pub(crate) use bun_bundler::options::OutputKind;
 #[bun_core::define_linked(bun_jsc)]
 fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob {
     // The caller makes the guard.
-    core::mem::ManuallyDrop::new(<BuildArtifact as bun_jsc::JsClass>::from_js(&value))
-        .as_deref()
-        .map_or(core::ptr::null_mut(), |artifact| {
-            (&raw const artifact.blob).cast_mut()
-        })
+    <BuildArtifact as bun_jsc::JsClass>::from_js(&value).map_or(core::ptr::null_mut(), |artifact| {
+        bun_jsc::WrapperGuard::into_ptr(bun_jsc::WrapperGuard::map(artifact, |it| &it.blob))
+    })
 }
 
 impl BuildArtifact {

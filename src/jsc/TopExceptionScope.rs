@@ -12,10 +12,10 @@ const SIZE: usize = 8;
 const ALIGNMENT: usize = 8;
 
 /// A NUL-terminated source location (function name, file, line, column).
-/// Rust's `core::panic::Location` lacks `fn_name`
-/// and is not NUL-terminated, so callers construct this via the [`src!`](crate::src) macro
+/// Rust's `core::panic::Location` lacks `fn_name`,
+/// so callers construct this via the [`src!`](crate::src) macro
 /// (which captures `module_path!()`/`file!()`/`line!()` as NUL-terminated literals) or via
-/// [`SourceLocation::from_caller`] which interns the runtime `Location` for `#[track_caller]`
+/// [`SourceLocation::from_caller`] which uses the runtime `Location` for `#[track_caller]`
 /// chains where the macro can't reach.
 #[derive(Clone, Copy)]
 pub struct SourceLocation {
@@ -25,65 +25,28 @@ pub struct SourceLocation {
 }
 
 impl SourceLocation {
-    /// Build from the runtime `#[track_caller]` location. The `file()` string is not
-    /// NUL-terminated, so we intern it (leaked, bounded by the number of distinct call
-    /// sites in the binary) to hand a stable `*const c_char` to the C++ scope ctor for
-    /// `BUN_JSC_dumpSimulatedThrows` diagnostics.
+    /// The `#[track_caller]` location, for `BUN_JSC_dumpSimulatedThrows` diagnostics. It takes no
+    /// lock: a wait for one would change the `errno` that `bun:ffi`'s `read` is about to read.
     #[track_caller]
     #[inline]
     pub(crate) fn from_caller() -> Self {
         let loc = core::panic::Location::caller();
+        // Release builds don't compile the C++ scope verification, which reads it.
+        let file = if cfg!(any(debug_assertions, bun_asan)) {
+            loc.file_as_c_str()
+        } else {
+            c"<rust>"
+        };
         Self {
             fn_name: c"<rust>".as_ptr(),
-            file: intern_location_file(loc.file()),
+            file: file.as_ptr(),
             line: loc.line(),
         }
     }
 }
 
-/// Intern a `&'static str` (from `Location::file()`) as a NUL-terminated C string.
-/// Cache keyed by string-data pointer identity — `Location::file()` always returns the
-/// same `&'static str` for a given call site, so the cache is bounded by the number of
-/// distinct `#[track_caller]` sites that reach a scope ctor.
-///
-/// The cache is a process-level `static` (not `thread_local!`) on purpose: long-lived
-/// threadpool/worker threads are still parked when the main thread calls `exit()`, so
-/// their TLS destructors never run and LSan does not trace those threads' TLS slots as
-/// roots — every `Box<CStr>` interned from a worker was reported as leaked. A `static`
-/// lives in `.data`/`.bss` (a built-in LSan root), is never dropped, and reaches the
-/// boxed `CStr` data transitively via the `HashMap`'s bucket allocation. The returned
-/// pointer is stable across rehash because the `HashMap` value is `Box<CStr>` — the
-/// boxed bytes never move.
-///
-/// Only compiled under `cfg(any(debug_assertions, bun_asan))`; after warmup the critical
-/// section is a single `HashMap::get`, and this never runs on a release path.
-#[cfg(any(debug_assertions, bun_asan))]
-fn intern_location_file(file: &'static str) -> *const c_char {
-    use bun_collections::HashMap;
-    use bun_threading::Guarded;
-    use std::ffi::{CStr, CString};
-    static CACHE: Guarded<Option<HashMap<usize, Box<CStr>>>> = Guarded::new(None);
-    let mut guard = CACHE.lock();
-    guard
-        .get_or_insert_with(HashMap::new)
-        .entry(file.as_ptr() as usize)
-        .or_insert_with(|| {
-            CString::new(file)
-                .unwrap_or_else(|_| CString::new("<rust>").unwrap())
-                .into_boxed_c_str()
-        })
-        .as_ptr()
-}
-#[cfg(not(any(debug_assertions, bun_asan)))]
-#[inline(always)]
-fn intern_location_file(_file: &'static str) -> *const c_char {
-    // Release builds don't compile the C++ scope-verification machinery; the file string
-    // is never read. Avoid the HashMap.
-    c"<rust>".as_ptr()
-}
-
 /// Expand to a [`SourceLocation`] for the call site, with `file`/`fn_name` as
-/// NUL-terminated `&'static` byte literals (no interning). Prefer this over
+/// NUL-terminated `&'static` byte literals. Prefer this over
 /// `SourceLocation::from_caller()` when the call site is itself a macro expansion
 /// (so `file!()`/`line!()` resolve to the user's code, not a helper).
 #[macro_export]
@@ -509,9 +472,7 @@ pub fn thrown(global: &JSGlobalObject) -> JsError {
 
 /// `[[ZIG_EXPORT(zero_is_throw)]]`: callee returns `JSValue::ZERO` ⟺ it threw.
 ///
-/// `src` is the diagnostic location for `BUN_JSC_dumpSimulatedThrows`; pass [`src!`](crate::src)
-/// to avoid the [`intern_location_file`] HashMap lookup that the `#[track_caller]`
-/// convenience wrapper [`call_zero_is_throw`] pays.
+/// `src` is the diagnostic location for `BUN_JSC_dumpSimulatedThrows`.
 #[inline]
 pub fn call_zero_is_throw_at(
     global: &JSGlobalObject,
@@ -530,8 +491,6 @@ pub fn call_zero_is_throw_at(
 }
 
 /// `[[ZIG_EXPORT(zero_is_throw)]]` — `#[track_caller]` convenience wrapper.
-/// Prefer [`call_zero_is_throw_at`] with [`src!`](crate::src) in hot paths (avoids the
-/// debug-build process-level intern of `Location::file()`).
 #[track_caller]
 #[inline]
 pub fn call_zero_is_throw(

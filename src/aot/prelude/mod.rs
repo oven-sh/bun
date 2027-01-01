@@ -14,6 +14,7 @@ pub const FILES: &[(&str, fn() -> &'static [u8])] = files![
     "iterator-consumers.ts",
     "rejected-imports.ts",
     "test-files.ts",
+    "threads.ts",
     "written-lists.ts",
 ];
 

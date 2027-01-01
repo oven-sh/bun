@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/CommonJS.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 643ce52f6598e6a7708c4c4fc250e007bf615ea9dcd36d131e20351f10496ff3.
+// Written against that file with the SHA-256 c2190b0ec5241e06a5876285e31b12e3b93d8c591fdfaf4a6f62ae12d1425942.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This file contains functions used for the CommonJS module loader
@@ -47,7 +47,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
 
     return $requireNativeModule(id);
   } else {
-    const existing = requireMap.$get(id);
+    const existing = USES_THREADS ? $requireCommonJS(id, requireMap.$get(id)) : requireMap.$get(id);
     if (existing) {
       // Scenario where this is necessary:
       //
@@ -95,6 +95,16 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   // To handle import/export cycles, we need to create a module object and put
   // it into the map before we import it.
   const mod = $createCommonJSModule(id, {}, false, this);
+  if (USES_THREADS) {
+    // Other threads wait for this call to end, so it does all of the rest: see requireCommonJSWithThreads().
+    const loaded = $requireCommonJS(id, mod, parentFilename, $argumentCount(), $argument(1));
+    if (loaded === -1) return mod.exports;
+    const c = $evaluateCommonJSModule(loaded, this);
+    if (c && c.indexOf(loaded) === -1) {
+      c.push(loaded);
+    }
+    return loaded.exports;
+  }
   requireMap.$set(id, mod);
 
   var out: JSCommonJSModule | RequiredESMNamespace | -1;
@@ -286,6 +296,15 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
         const namespace = $esmNamespaceForCjs(key, owner);
         if (namespace !== undefined) {
           const mod = $createCommonJSModule(key, namespace, true, owner);
+          // Another thread may have just stored an entry, or imported a CommonJS module.
+          if (USES_THREADS)
+            return $newCppFunction("InternalThreads.cpp", "jsAddToRequireCacheIfAbsent", 5)(
+              key,
+              owner,
+              namespace,
+              requireMap,
+              mod,
+            );
           requireMap.$set(key, mod);
           return mod;
         }
@@ -303,8 +322,12 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
     },
 
     deleteProperty(_target, key: string) {
-      requireMap.$delete(key);
-      $esmRegistryDelete(key, owner);
+      if (USES_THREADS) {
+        $esmRegistryDelete(key, owner, requireMap);
+      } else {
+        requireMap.$delete(key);
+        $esmRegistryDelete(key, owner);
+      }
       $evictIsolationSourceProviderCache(key);
       return true;
     },
@@ -316,6 +339,8 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
           $arrayPush(array, key);
         }
       }
+      // Another thread can have deleted a key and added it again.
+      if (USES_THREADS) array = [...new Set(array)];
       return array;
     },
 

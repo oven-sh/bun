@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e8e5781f2703c8509bbb7d1d4964fa1c6624fc9915e678dd0ad837b861885ff9.
+// Written against that file with the SHA-256 d57e06d6358dd2af40753bc145cf141e10c8394da61cf9a9b7628df2c3ab814b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -26,6 +26,8 @@ const {
   prepareError,
 } = require("node:_http_common");
 const { parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoing");
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
+const forgetQueuedRequest = USES_THREADS ? require("internal/threads").forgetQueuedRequest : (undefined as never);
 const http = require("internal/http");
 const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
@@ -362,7 +364,9 @@ function ClientRequest(
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   // The same mark keeps what this request's key established out of the Agent's pools and sessions.
@@ -372,7 +376,9 @@ function ClientRequest(
     protocol === "https:" &&
     !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   const defaultPort = options.defaultPort || this.agent?.defaultPort;
@@ -568,7 +574,9 @@ function ClientRequest(
       }
     }
     if (typeof opts.createConnection === "function") {
-      const oncreate = once(onCreateConnection.bind(this));
+      const oncreate = (
+        USES_THREADS ? (require("internal/threads").onceOnThread((this as any).$owningThread) as typeof once) : once
+      )(onCreateConnection.bind(this));
 
       try {
         const newSocket = opts.createConnection(opts, oncreate);
@@ -645,6 +653,7 @@ function requestLine(req: $Node.ClientRequest): string {
 }
 
 ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.ClientRequest) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("render");
   }
@@ -652,6 +661,7 @@ ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.C
 };
 
 ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this.aborted) {
     return;
   }
@@ -661,10 +671,12 @@ ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
 };
 
 ClientRequest.prototype.destroy = function destroy(this: $Node.ClientRequest, err?: Error | null) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
   this.destroyed = true;
+  if (USES_THREADS) forgetQueuedRequest(this);
 
   // Close the http.client.request trace span if no response ever arrived
   // (req.destroy()/abort before headers); deduped by the per-request flag.
@@ -719,7 +731,13 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
   if (res) {
     // Socket closed before we emitted 'end' below.
     if (!res.complete) {
-      res.destroy(new ConnResetException("aborted"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("aborted");
+        const threads = require("internal/threads");
+        if (!threads.excuseIfQuiet(socket, error) && threads.wasCutOff(socket) && threads.wasCutOff(socket.errored))
+          threads.reportCutOffResponse(req, res, error);
+        res.destroy(error);
+      } else res.destroy(new ConnResetException("aborted"));
     }
     closeRequest(req);
     if (!res.aborted && res.readable) {
@@ -731,7 +749,12 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
       // receive a response. The error needs to
       // fire on the request.
       req.socket!._hadError = true;
-      emitErrorEvent(req, new ConnResetException("socket hang up"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("socket hang up");
+        // A throw would skip the rest.
+        if (require("internal/threads").excuseIfQuiet(socket, error)) req.once("error", () => {});
+        emitErrorEvent(req, error);
+      } else emitErrorEvent(req, new ConnResetException("socket hang up"));
     }
     closeRequest(req);
   }
@@ -743,7 +766,8 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
   if (outputData) outputData.length = 0;
 
   if (parser) {
-    parser.finish();
+    // It completes a response that has no length.
+    if (!USES_THREADS || !require("internal/threads").wasCutOff(socket)) parser.finish();
     freeParser(parser, req, socket);
   }
 }
@@ -766,7 +790,8 @@ function socketErrorListenerInner(this: $Node.HttpClientSocket, err: Error) {
 
   const parser = socket.parser;
   if (parser) {
-    parser.finish();
+    if (!USES_THREADS || !(require("internal/threads").wasCutOff(socket) || require("internal/threads").wasCutOff(err)))
+      parser.finish();
     freeParser(parser, req, socket);
   }
 
@@ -777,6 +802,12 @@ function socketErrorListenerInner(this: $Node.HttpClientSocket, err: Error) {
 }
 
 function socketOnEnd(this: $Node.HttpClientSocket) {
+  if (
+    USES_THREADS &&
+    (this._httpMessage as any)?.$abortSignals &&
+    require("internal/threads").putsOffInput(this._httpMessage, socketOnEnd, this)
+  )
+    return;
   return runInFrame(this._httpMessage?.[kClientAsyncContext], socketOnEndInner, this);
 }
 
@@ -799,6 +830,12 @@ function socketOnEndInner(this: $Node.HttpClientSocket) {
 }
 
 function socketOnData(this: $Node.HttpClientSocket, d: Buffer) {
+  if (
+    USES_THREADS &&
+    (this._httpMessage as any)?.$abortSignals &&
+    require("internal/threads").putsOffInput(this._httpMessage, socketOnData, this, d)
+  )
+    return;
   return runInFrame(this._httpMessage?.[kClientAsyncContext], socketOnDataInner, this, d);
 }
 
@@ -1199,6 +1236,9 @@ ClientRequest.prototype.onSocket = function onSocket(
   socket: $Node.HttpClientSocket | null | undefined,
   err?: Error | null,
 ) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
+  // An agent of a package can take it out of the queue itself.
+  if (USES_THREADS) forgetQueuedRequest(this, socket);
   // Attach the error listener synchronously so that any errors emitted on
   // the socket before onSocketNT runs (e.g. from a blocklist check or other
   // next-tick error) are forwarded to the request and can be caught by the
@@ -1303,6 +1343,7 @@ ClientRequest.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this._ended) {
     return this;
   }
@@ -1336,6 +1377,7 @@ function setSocketTimeout(sock: $Node.HttpClientSocket, msecs: number) {
 }
 
 ClientRequest.prototype.setNoDelay = function setNoDelay(this: $Node.ClientRequest, noDelay?: boolean) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   this._deferToConnect("setNoDelay", [noDelay]);
 };
 
@@ -1344,6 +1386,7 @@ ClientRequest.prototype.setSocketKeepAlive = function setSocketKeepAlive(
   enable?: boolean,
   initialDelay?: number,
 ) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   this._deferToConnect("setKeepAlive", [enable, initialDelay]);
 };
 

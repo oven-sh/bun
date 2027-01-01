@@ -1943,3 +1943,29 @@ describe.concurrent("import source", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+test.concurrent.each(["import", "require"])("a source phase import below %s() runs no CommonJS module", async load => {
+  const { stdout, stderr, exitCode } = await run({
+    "main.js": `
+      globalThis.runs = 0;
+      try {
+        await ${load}("./untranspiled.mjs");
+      } catch (error) {
+        console.log(runs, error.code);
+      }
+      try {
+        require("./dep.cjs");
+      } catch (error) {
+        console.log(runs, error.message);
+      }
+      console.log(require("./dep.cjs").run, (await import("./dep.cjs")).run);
+    `,
+    "untranspiled.mjs": `// @bun\nimport source dep from "./dep.cjs";`,
+    "dep.cjs": `if ((exports.run = ++runs) === 1) throw new Error("first run");`,
+  });
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "0 ERR_SOURCE_PHASE_NOT_DEFINED\n1 first run\n2 2\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

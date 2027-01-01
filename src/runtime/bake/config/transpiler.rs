@@ -73,6 +73,9 @@ impl Framework {
         // This helps with package.json imports field resolution
         if renderer == Graph::Server || renderer == Graph::Ssr {
             out.options.conditions.append_slice(&[b"node"]);
+            if mode == Mode::Development && bun_core::js_threads::enabled() {
+                out.options.add_threads_condition();
+            }
         }
 
         out.options.production = mode != Mode::Development;

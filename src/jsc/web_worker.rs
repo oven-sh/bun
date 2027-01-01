@@ -373,7 +373,7 @@ impl WebWorker {
         // its own thread; the worker never dereferences `parent`.
         let mut transform_options = parent.transpiler.transform_options().clone();
         // A compiled program that found no `.env` file at start doesn't load one later.
-        transform_options.disable_default_env_files = parent.transpiler.skips_env_files();
+        transform_options.disable_default_env_files = parent.skips_env_files();
         if let Some(exec_argv) = &plan.options.exec_argv {
             let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
@@ -392,9 +392,10 @@ impl WebWorker {
         // every slice copied is backed by a ref the snapshot holds.
         let mut proxy_env_slots = jsc::rare_data::ProxyEnvSlots::default();
         let mut env_loader = {
+            let parent_env = parent.latest_env_loader();
             let parent_slots = parent.proxy_env_storage.lock();
             proxy_env_slots.clone_from(&parent_slots);
-            parent.env_loader().clone_for_worker()
+            parent_env.clone_for_worker()
         };
         proxy_env_slots.sync_into(&mut env_loader.map);
         let init = WorkerVmInit {
@@ -572,6 +573,7 @@ impl WorkerThread {
         log!("[{}] join", self.execution_context_id);
         // A panic on the worker thread has already been reported by the panic
         // hook; the join result carries nothing further.
+        let _blocking = crate::js_threads::Blocking::enter();
         let _ = handle.join();
         true
     }
@@ -945,7 +947,7 @@ impl WebWorker {
         vm.tick();
         let mut stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
 
-        while !stopped_by_entry && vm.is_event_loop_alive() {
+        while !stopped_by_entry && vm.is_root_alive() {
             vm.tick();
             if self.has_requested_terminate() {
                 break;
@@ -962,6 +964,10 @@ impl WebWorker {
                 stopped_by_entry = true;
             }
         }
+        // `is_root_alive` can have run script.
+        if vm.js_thread_group().is_some() && !stopped_by_entry && !self.has_requested_terminate() {
+            stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
+        }
 
         log!(
             "[{}] before exit {}",
@@ -975,10 +981,23 @@ impl WebWorker {
             }
         );
 
+        // The last callback can have joined a Thread that has failed.
+        let report_rejections = || {
+            if vm.js_thread_group().is_some() && vm.script_allowed() {
+                let _ = vm.global().handle_rejected_promises();
+                vm.judge_deferred_errors();
+            }
+        };
+        report_rejections();
         if !self.has_requested_terminate() && !stopped_by_entry {
             // Only emit 'beforeExit' on a natural drain, not on terminate().
             // TODO: is this able to allow the event loop to continue?
             vm.on_before_exit();
+            if vm.js_thread_group().is_some() && !self.has_requested_terminate() {
+                let _ = observe_entry(vm);
+            }
+            report_rejections();
+            vm.fail_for_deferred_errors();
             // Drained with the entry still pending: an unsettled top-level await,
             // Node's exit 13 (unless the user chose a nonzero exit code).
             if promise.status() == jsc::js_promise::Status::Pending
@@ -1008,13 +1027,15 @@ impl WebWorker {
             && !self.exit_called.load(Ordering::Relaxed)
     }
 
-    /// process.exit() inside the worker. Worker-thread only.
+    /// process.exit() inside the worker. On its thread or one of its Threads.
     pub fn exit(&self) {
+        // If a Thread calls this, the worker must not see the request and shut down unstopped.
+        let handle = self.vm_handle.lock();
         self.exit_called.store(true, Ordering::Relaxed);
         let _ = self.set_requested_terminate();
         // Stop subsequent JS at the next safepoint. `shutdown()` has taken the handle before
         // `vm.on_exit()`, so process.exit() from an exit handler does not re-arm the trap.
-        if let Some(handle) = &*self.vm_handle.lock() {
+        if let Some(handle) = &*handle {
             // From an immediate this runs before the turn's poll; the wake is what ends it.
             handle.request_termination();
         }
@@ -1023,6 +1044,14 @@ impl WebWorker {
     // =========================================================================
     // Helpers (worker thread)
     // =========================================================================
+
+    /// For an error that only another of its threads may read.
+    pub(crate) fn report_text_of_error(&self, text: &BunString) {
+        let mut message = text.thread_isolated_copy();
+        message.make_thread_shareable();
+        let value = None;
+        (self.mailbox).report(ErrorReport::Uncaught { message, value });
+    }
 
     /// Dispatches `error` at the global scope and returns the report for the parent.
     /// Leaves no exception pending. Both callers see a stop by themselves.
@@ -1072,7 +1101,7 @@ fn entry_settled(vm: &VirtualMachine) {
     let _ = JsScope::of(vm.global(), GlobalScope::entry_settled);
 }
 
-fn on_unhandled_rejection(
+pub(crate) fn on_unhandled_rejection(
     vm: &VirtualMachine,
     _: &JSGlobalObject,
     error_instance_or_exception: JSValue,
@@ -1080,6 +1109,7 @@ fn on_unhandled_rejection(
     // Prevent recursion
     vm.on_unhandled_rejection
         .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
+    crate::js_threads::runner::take_turn_to_exit(vm);
 
     // The stop was already requested (terminate(), or the worker's own exit):
     // whatever rejects or throws from here on is a consequence of stopping —
@@ -1087,6 +1117,11 @@ fn on_unhandled_rejection(
     // to report. Node: terminate() wins; no 'error' event.
     if !vm.script_allowed() {
         return;
+    }
+
+    // As on its Threads, where the same code may have run.
+    if vm.js_thread_group().is_some() {
+        vm.exit_handler.exit_code.set(1);
     }
 
     // The realm that raised the error may be a node:vm context.
@@ -1134,7 +1169,9 @@ fn on_unhandled_rejection(
     let report =
         worker.dispatch_error(global_object, BunString::clone_utf8(&array), error_instance);
     // node reports it after the 'exit' handlers: the parent may end the process or this worker when it gets the error.
-    let after_exit = if matches!(worker.options.kind, WorkerKind::Node) {
+    // Other threads would run on meanwhile: they could report success, fail too, or hold a handler up for good.
+    let is_alone = vm.js_thread_group().is_none();
+    let after_exit = if is_alone && matches!(worker.options.kind, WorkerKind::Node) {
         Some(report)
     } else {
         worker.mailbox.report(report);
@@ -1144,12 +1181,15 @@ fn on_unhandled_rejection(
     // they may change process.exitCode). Run them before arming termination — a pending
     // termination exception makes dispatchExitInternal skip 'exit' (as terminate() should),
     // and its processIsExiting guard stops shutdown() from running them twice.
-    vm.exit_handler.exit_code.set(1);
+    vm.set_exit_code_unless_another_thread_exits(1);
     virtual_machine::ExitHandler::dispatch_on_exit(vm);
     if let Some(report) = after_exit {
         worker.mailbox.report(report);
     }
-    let _ = worker.set_requested_terminate();
+    // A Thread calls `exit()` next.
+    if !vm.is_js_thread() {
+        let _ = worker.set_requested_terminate();
+    }
     // Request the stop as `exit()` does, and unwind to `run()`.
     vm.handle_ref().request_termination();
 }

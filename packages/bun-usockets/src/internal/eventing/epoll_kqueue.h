@@ -101,6 +101,9 @@ struct us_loop_t {
      * If non-zero, the event loop will return immediately so we can skip the GC safepoint. */
     unsigned int pending_wakeups;
 
+    /* Bun's file polls, registered or not. Only counted with threads. */
+    int num_file_polls;
+
     /* The list of ready polls */
 #ifdef LIBUS_USE_EPOLL
     alignas(LIBUS_EXT_ALIGNMENT) struct epoll_event ready_polls[1024];

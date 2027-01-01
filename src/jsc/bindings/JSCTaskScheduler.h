@@ -42,11 +42,21 @@ public:
         return !m_pendingTicketsOther.isEmpty();
     }
 
+    unsigned countWorkKeepingEventLoopAlive(const auto& matches)
+    {
+        Locker<Lock> holder { m_lock };
+        unsigned count = 0;
+        for (auto& ticket : m_pendingTicketsKeepingEventLoopAlive.keys())
+            count += !ticket->isCancelled() && matches(ticket.get());
+        return count;
+    }
+
     // What was current when JSC registered the work.
     struct PendingWork {
         // The identifier of the Bun.ModuleGraph context whose script asked for the work, or 0 for
         // the realm's own: the completion of a stopped one is dropped.
         uint32_t graphContext { 0 };
+        const void* addressee { nullptr };
     };
 
     // The only way out of the pending sets. Gives back the event loop ref that onAddPendingWork took.

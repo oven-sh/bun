@@ -363,7 +363,7 @@ export async function fuzz(settings: Settings): Promise<Summary> {
     const until = now() > deadline ? 0 : now() + settings.reduceSeconds * 1000;
     for (let size = Math.max(1, others.length >> 1); others.length && now() < until; size = Math.max(1, size >> 1)) {
       let removed = false;
-      for (let at = 0; at < others.length && now() < until; ) {
+      for (let at = 0; at < others.length && now() < until;) {
         const fewer = [...others.slice(0, at), ...others.slice(at + size)];
         if (await failsWith(generated, fewer)) [others, removed] = [fewer, true];
         else at += size;
@@ -547,11 +547,17 @@ export async function fuzz(settings: Settings): Promise<Summary> {
       !knownAs(runner, mode.name, judged.verdict, generated.group);
     let start = textsOf(generated);
     // Does it need several files? If it also fails as a single file, reduce that.
+    const { plainEnvironment } = generated;
     const failsAsSingleFile =
       generated.singleFileText === undefined
         ? undefined
         : stillFails(
-            await alone(runner, folder, { text: generated.singleFileText, extension: generated.extension }, mode.flags),
+            await alone(
+              runner,
+              folder,
+              { text: generated.singleFileText, extension: generated.extension, plainEnvironment },
+              mode.flags,
+            ),
           );
     if (failsAsSingleFile) start = { text: generated.singleFileText! };
     // The one case that fails alone, if there is one: one build tests all of them.
@@ -574,7 +580,11 @@ export async function fuzz(settings: Settings): Promise<Summary> {
         await alone(
           runner,
           folder,
-          { text: reprinted(generated.singleFileText ?? generated.text), extension: generated.extension },
+          {
+            text: reprinted(generated.singleFileText ?? generated.text),
+            extension: generated.extension,
+            plainEnvironment,
+          },
           mode.flags,
         ),
       );
@@ -678,6 +688,7 @@ export async function fuzz(settings: Settings): Promise<Summary> {
       small.entryPoints?.length
         ? `// Entry points: ${small.entryPoints.map(path => `./${path.replace(/^\.\//, "")}`).join(" ")}`
         : "",
+      ...Object.entries(small.plainEnvironment ?? {}).map(([name, value]) => `// Env: ${name}=${value}`),
       ...mode.flags
         .filter(flag => flag.startsWith(runEnvFlag))
         .map(flag => `// Env of the executable: ${flag.slice(runEnvFlag.length)}`),

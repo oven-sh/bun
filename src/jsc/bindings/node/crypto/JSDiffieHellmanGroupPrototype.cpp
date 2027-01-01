@@ -21,31 +21,37 @@ JSC_DECLARE_HOST_FUNCTION(jsDiffieHellmanGroupProtoFuncGetPrivateKey);
 // Define specific group prototype host functions
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanGroupProtoFuncGenerateKeys, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGenerateKeysTemplate<JSDiffieHellmanGroup>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanGroupProtoFuncComputeSecret, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncComputeSecretTemplate<JSDiffieHellmanGroup>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanGroupProtoFuncGetPrime, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGetPrimeTemplate<JSDiffieHellmanGroup>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanGroupProtoFuncGetGenerator, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGetGeneratorTemplate<JSDiffieHellmanGroup>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanGroupProtoFuncGetPublicKey, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGetPublicKeyTemplate<JSDiffieHellmanGroup>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanGroupProtoFuncGetPrivateKey, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGetPrivateKeyTemplate<JSDiffieHellmanGroup>(globalObject, callFrame);
 }
 

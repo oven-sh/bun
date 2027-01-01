@@ -15,27 +15,22 @@ pub(super) fn bake_load_server_hmr_patch(
 pub(super) fn bake_load_server_hmr_patch_with_source_map(
     global: &JSGlobalObject,
     code: BunString,
-    source_map_json_ptr: *const u8,
-    source_map_json_len: usize,
+    source_map_json: Box<[u8]>,
 ) -> JsResult<JSValue> {
     unsafe extern "C" {
-        // PRECONDITION: `ptr` must be readable for `len` bytes and point to
-        // a heap allocation whose ownership transfers to the C++
-        // `DevServerSourceProvider` (caller wraps the backing `Vec<u8>` in
-        // `ManuallyDrop`). Cannot be `safe fn` — raw ptr+len pair carries a
-        // caller-side validity + ownership precondition.
+        /// `ptr` and `len` are a `Box<[u8]>`, which `Bun__addDevServerSourceProvider` gets.
         fn BakeLoadServerHmrPatchWithSourceMap(
             global: *const JSGlobalObject,
             code: BunString,
-            ptr: *const u8,
+            ptr: *mut u8,
             len: usize,
         ) -> JSValue;
     }
-    // SAFETY: `global` is live; `source_map_json_ptr`/`len` are forwarded from
-    // the sole caller's `ManuallyDrop<Vec<u8>>` (valid for `len`, ownership
-    // ceded to C++) — discharges the ptr+len precondition above.
+    let len = source_map_json.len();
+    let ptr = Box::into_raw(source_map_json).cast::<u8>();
+    // SAFETY: `global` is live, and the box is not used here any more.
     jsc::from_js_host_call(global, || unsafe {
-        BakeLoadServerHmrPatchWithSourceMap(global, code, source_map_json_ptr, source_map_json_len)
+        BakeLoadServerHmrPatchWithSourceMap(global, code, ptr, len)
     })
 }
 

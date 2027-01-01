@@ -70,7 +70,8 @@ type Sockaddr = netc::sockaddr;
 
 #[inline]
 fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
-    crate::jsc_hooks::dns_resolver().get_or_init(|| {
+    let vm = global_this.bun_vm();
+    let resolver = crate::jsc_hooks::dns_resolver().get_or_init(|| {
         let options = bun_dns_client::Options {
             timeout: None,
             max_timeout: None,
@@ -83,8 +84,21 @@ fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
             })
         }));
         // The VM-global resolver serves every context of the realm.
-        RefPtr::new(Resolver::setup(global_this.bun_vm(), None, options))
-    })
+        RefPtr::new(Resolver::setup(vm, None, options))
+    });
+    if bun_core::js_threads::enabled() {
+        let servers = vm.realm_state().dns_servers.lock().clone();
+        if let Some(servers) = servers
+            && resolver
+                .realm_servers
+                .replace(Some(std::sync::Arc::clone(&servers)))
+                .as_ref()
+                != Some(&servers)
+        {
+            resolver.replace_servers(&servers);
+        }
+    }
+    resolver
 }
 
 bun_output::declare_scope!(DNSLookup, visible);
@@ -92,7 +106,7 @@ bun_output::declare_scope!(dns, hidden);
 bun_output::declare_scope!(DNSResolver, visible);
 
 // ──────────────────────────────────────────────────────────────────────────
-// dns_sd (macOS): DNSServiceQueryRecord over one shared mDNSResponder connection, no per-lookup threads.
+// dns_sd (macOS): DNSServiceQueryRecord over one shared mDNSResponder connection, or on the pool for Threads.
 // ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
@@ -214,7 +228,7 @@ mod lib_c {
         bun_jsc::Job::<LibcLookup>::schedule(&cx, lookup, request);
     }
 
-    /// The blocking `getaddrinfo` of one libc-backend lookup, run on the pool.
+    /// One blocking lookup, run on the pool: `getaddrinfo`, or dns_sd for a Thread on macOS.
     struct LibcLookup {
         backend: LibcBackend,
     }
@@ -239,6 +253,12 @@ mod lib_c {
             this: &mut Self,
             done: bun_jsc::Completion<Self>,
         ) -> Option<bun_jsc::Completion<Self>> {
+            #[cfg(target_os = "macos")]
+            if bun_core::js_threads::enabled()
+                && this.backend.run_dns_sd(&|| done.ticket().script_allowed())
+            {
+                return Some(done);
+            }
             this.backend.run();
             Some(done)
         }
@@ -248,12 +268,13 @@ mod lib_c {
             _: &bun_jsc::JsThread<'_>,
         ) -> bun_jsc::JsResult<()> {
             bun_output::scoped_log!(DNSLookup, "then");
-            let query = request.0.take().expect("query");
-            query.complete_native(match this.backend {
+            let result = match this.backend {
                 LibcBackend::Success(list) => Ok(list),
                 LibcBackend::Err(status) => Err(status),
-                LibcBackend::Query(_) => unreachable!(),
-            });
+                // Abandoned because the VM is stopping.
+                LibcBackend::Query(_) => return Ok(()),
+            };
+            request.0.take().expect("query").complete_native(result);
             Ok(())
         }
     }
@@ -276,6 +297,26 @@ mod lib_c {
     }
 
     impl LibcBackend {
+        /// `false` leaves the lookup to `run`.
+        #[cfg(target_os = "macos")]
+        fn run_dns_sd(&mut self, is_wanted: &dyn Fn() -> bool) -> bool {
+            let LibcBackend::Query(query) = self else {
+                unreachable!()
+            };
+            if !matches!(query.options.backend, GetAddrInfoBackend::System)
+                || !dns_sd::can_answer(query)
+            {
+                return false;
+            }
+            let protocol = dns_sd::protocol_for_family(query.options.family);
+            *self = match dns_sd::lookup_blocking(protocol, &query.name, is_wanted) {
+                Some(results) if results.is_empty() => LibcBackend::Err(AddrInfoError::NOT_FOUND),
+                Some(results) => LibcBackend::Success(results),
+                None => return !is_wanted(),
+            };
+            true
+        }
+
         fn run(&mut self) {
             let LibcBackend::Query(query) = self else {
                 unreachable!()
@@ -792,6 +833,13 @@ impl Resolver {
     ) -> bun_jsc::virtual_machine::SweepResult {
         use bun_jsc::virtual_machine::SweepResult;
         let client = self.client.take();
+        if let Some(client) = &client
+            && self.vm.is_js_thread()
+            && self.made_in.is_some()
+        {
+            self.settings_for_heir.set(Some(client.settings()));
+        }
+        self.realm_servers.set(None);
         let result = if client.is_some() {
             SweepResult::Stopped
         } else {
@@ -1301,6 +1349,16 @@ pub(crate) mod internal {
     }
 
     fn work_pool_callback(req: Arc<Request>) {
+        #[cfg(target_os = "macos")]
+        if bun_core::js_threads::enabled()
+            && !is_dns_sd_disabled()
+            && let Some(host) = &req.key.host
+            && bun_core::ip_address::to_ip_address(host.as_bytes()).is_none()
+            && let protocol = dns_sd::protocol_for_hints(&get_hints())
+            && let Some(mut results) = dns_sd::lookup_blocking(protocol, host.as_bytes(), &|| true)
+        {
+            return dns_sd_complete(req, &mut results);
+        }
         let mut service_buf = [0u8; 21];
         let key = &req.key;
         let host = key.host.as_deref();
@@ -1337,13 +1395,21 @@ pub(crate) mod internal {
     }
 
     #[cfg(target_os = "macos")]
+    fn is_dns_sd_disabled() -> bool {
+        env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DNS_CACHE_LIBINFO
+            .get()
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
     fn lookup_dns_sd(req: Arc<Request>, loop_: &Loop) -> Result<(), Arc<Request>> {
         use bun_uws::InternalLoopDataExt as _;
 
-        if env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DNS_CACHE_LIBINFO
-            .get()
-            .unwrap_or(false)
-        {
+        if is_dns_sd_disabled() {
+            return Err(req);
+        }
+        // Others wait for this entry of the cache, and a script may block its loop until one of them has connected.
+        if bun_core::js_threads::enabled() && VirtualMachine::is_loaded() {
             return Err(req);
         }
         let Some(host) = &req.key.host else {
@@ -1621,14 +1687,14 @@ pub(crate) mod internal {
 
         bun_output::scoped_log!(
             dns,
-            "getaddrinfo({}) = cache miss (libc)",
+            "getaddrinfo({}) = cache miss (pool)",
             bstr::BStr::new(host.unwrap_or(b""))
         );
         run_on_work_pool(req);
         caller_ref.map(Lookup::Pending)
     }
 
-    /// getaddrinfo() on `getaddrinfo_pool()`; the result reaches every waiter through
+    /// A lookup on `getaddrinfo_pool()`; the result reaches every waiter through
     /// the global cache, whichever thread asked. Also how a lookup whose
     /// per-thread mDNSResponder connection went away with its thread is
     /// finished (see `SharedConnection::close_for_terminate`).
@@ -1807,6 +1873,10 @@ pub(crate) struct Resolver {
     /// to query. `None`: the VM-global one, which is the realm's whatever the realm's context is
     /// called by then (`bun test --isolate` renews it for every file).
     made_in: Option<bun_jsc::ContextId>,
+    /// The `RealmState::dns_servers` that the default resolver of a thread has applied.
+    realm_servers: Cell<Option<bun_jsc::realm_state::DnsServers>>,
+    /// The client closes when its Thread ends.
+    settings_for_heir: Cell<Option<bun_dns_client::Settings>>,
     pub(crate) vm: bun_ptr::BackRef<VirtualMachine>, // JSC_BORROW (BACKREF — VirtualMachine outlives the resolver; read-only after init)
     options: bun_dns_client::Options,
 
@@ -1958,6 +2028,8 @@ impl Resolver {
             ref_count: bun_ptr::RefCount::init(),
             client: JsCell::new(None),
             made_in,
+            realm_servers: Cell::new(None),
+            settings_for_heir: Cell::new(None),
             vm: bun_ptr::BackRef::new(vm),
             options,
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DNSResolver),
@@ -2077,7 +2149,11 @@ impl Resolver {
         };
         // SAFETY: it stays in its box, and the handle is disarmed when it drops.
         unsafe { bun_jsc::AbortHandle::arm_owner(self.as_ptr(), context) };
-        Client::new(Os::new(PollOwner(self.as_ptr())), self.options)
+        let mut client = Client::new(Os::new(PollOwner(self.as_ptr())), self.options);
+        if let Some(settings) = self.settings_for_heir.take() {
+            client.restore(settings);
+        }
+        client
     }
 
     // ───────────── poll callbacks ─────────────
@@ -2511,10 +2587,19 @@ impl Resolver {
 
         let entries = Self::servers_from_js(cx.global(), servers.to_js());
         let entries = entries.inspect_err(|_| self.update_timer())?;
-        let answers = self.with_client(|client| client.set_servers(&entries));
+        self.replace_servers(&entries);
+        if bun_core::js_threads::enabled() && self.made_in.is_none() {
+            let servers = Some(entries.into());
+            self.realm_servers.set(servers.clone());
+            *VirtualMachine::get().realm_state().dns_servers.lock() = servers;
+        }
+        Ok(true)
+    }
+
+    fn replace_servers(self: &RefPtr<Self>, servers: &[(IpAddr, u16)]) {
+        let answers = self.with_client(|client| client.set_servers(servers));
         self.update_timer();
         self.complete_later(answers);
-        Ok(true)
     }
 
     pub(crate) fn constructor(
@@ -2591,7 +2676,10 @@ impl Resolver {
 
     pub(crate) fn set_connect_result_order(order: &[u8]) {
         // The order and the DNS cache are process-wide, so a Worker must not change them for the other threads.
-        if !VirtualMachine::get().is_main_thread.get() {
+        let vm = VirtualMachine::get();
+        let is_of_main_thread =
+            (vm.js_thread_group()).is_some_and(|group| group.root_is_main_thread());
+        if !vm.is_main_thread.get() && !is_of_main_thread {
             return;
         }
         if let Some(order) = Order::from_string(order) {
@@ -2601,6 +2689,7 @@ impl Resolver {
 
     /// The `node:dns` of a new global starts from the default order.
     pub(crate) fn reset_for_test_isolation(vm: &VirtualMachine) {
+        *vm.realm_state().dns_servers.lock() = None;
         if !vm.test_isolation_state.shares_global.get() {
             internal::set_connect_order(Self::runtime_default_result_order());
         }

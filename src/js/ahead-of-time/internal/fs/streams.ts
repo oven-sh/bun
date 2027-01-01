@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bf135d9431d466936e88dd76bafbbd9c6107b69eb40bba40806f2b9fc2744cd5.
+// Written against that file with the SHA-256 bdefb97120116e75aadf5abd34f90b8d956bff29e1f9238139386167dcee027a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -136,6 +136,8 @@ function takeFileHandleInternals(internals: FileHandleInternals) {
   } = FileHandle.prototype as FileHandle & { fsync?: undefined });
 }
 
+// Two threads that load one module each could both miss the other.
+if (USES_THREADS) require("node:fs/promises");
 const { internals } = fileHandles;
 if (internals) takeFileHandleInternals(internals);
 else fileHandles.whenLoaded = takeFileHandleInternals;
@@ -155,7 +157,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
           pos: number | undefined,
           cb: (error: Error | null, bytesRead?: number, buffer?: Buffer) => void,
         ) {
-          return fh.read(buf, offset, length, pos).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.read(buf, offset, length, pos))
+              : fh.read(buf, offset, length, pos)
+          ).then(
             ({ bytesRead, buffer }) => cb(null, bytesRead, buffer),
             err => cb(err, 0, buf),
           );
@@ -171,7 +177,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
           position: number | undefined,
           cb: (error: Error | null, bytesWritten?: number, buffer?: Buffer) => void,
         ) {
-          return fh.write(buffer, offset, length, position).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.write(buffer, offset, length, position))
+              : fh.write(buffer, offset, length, position)
+          ).then(
             ({ bytesWritten, buffer }) => cb(null, bytesWritten, buffer),
             err => cb(err, 0, buffer),
           );
@@ -181,7 +191,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.sync === fileHandlePrototypeFsync
       ? fsync
       : function (fd: number, cb: ErrorCallback) {
-          return fh.sync().then(() => cb(), cb);
+          return (USES_THREADS ? require("internal/threads").here(fh.sync()) : fh.sync()).then(() => cb(), cb);
         },
   close: streamFileHandleClose.bind(fh),
 });
@@ -189,6 +199,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
 function streamFileHandleClose(this: FileHandle, fd: FD, cb: ErrorCallback) {
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
+  if (USES_THREADS) cb = require("internal/threads").onThisThread(cb);
   this.close().then(() => cb(), cb);
 }
 
@@ -316,8 +327,11 @@ function ReadStream(
     }
     this[kFs] = fileHandleStreamFs(fd);
     this.fd = fd[kFd];
-    fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd[kRef]("createReadStream");
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
   }
@@ -356,6 +370,9 @@ function ReadStream(
   // HANDLE on those errors. The base constructor below still validates options
   // such as highWaterMark and signal, and a throw there leaks the fd, as in Node.
   if (windowsHandle != null) this.fd = windowsHandleToFd(windowsHandle);
+
+  // That would take a tick of this thread, and another may be the one that reads process.stdin.
+  if (USES_THREADS && this.fd === 0 && this._construct === streamConstruct) this._construct = undefined;
 
   if (StoredReadable === Readable) Readable.$call(this, options);
   else {
@@ -488,7 +505,9 @@ readStreamPrototype._destroy = function (this: $Node.ReadStream, err: Error | nu
 };
 
 readStreamPrototype.close = function (this: $Node.ReadStream, cb?: ErrorCallback) {
-  if (typeof cb === "function") finished(this as $Node.Readable, cb);
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (typeof cb === "function")
+    (USES_THREADS ? require("internal/streams/end-of-stream") : finished)(this as $Node.Readable, cb);
   this.destroy();
 };
 
@@ -578,8 +597,11 @@ function WriteStream(
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");
     }
     this[kFs] = customFs = fileHandleStreamFs(fd);
-    fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd[kRef]("createWriteStream");
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
     this.fd = fd = fd[kFd];
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
@@ -628,7 +650,10 @@ function WriteStream(
   let fastWriter: FileSink | undefined;
   if (fastPath && fd != null) {
     try {
-      fastWriter = Bun.file(fd as number).writer() as FileSink;
+      fastWriter =
+        USES_THREADS && (fd === 1 || fd === 2)
+          ? require("internal/process/shared_stdio").createSink(fd)
+          : (Bun.file(fd as number).writer() as FileSink);
     } catch {
       fastPath = false;
     }
@@ -636,6 +661,7 @@ function WriteStream(
 
   // Enable fast path
   if (fastPath) {
+    if (USES_THREADS && (fd === 1 || fd === 2)) require("internal/process/shared_stdio").markAsShared(this);
     this[kWriteStreamFastPath] = fd != null ? fastWriter : true;
     this._write = underscoreWriteFast;
     this._writev = undefined;
@@ -950,6 +976,7 @@ function writeFast(
     return result;
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast, true);
 
 // One way, so that no later chunk overtakes those that Writable holds. https://github.com/oven-sh/bun/issues/46172
 function handWritesToWritable(stream: $Node.WriteStream, state: $Node.WriteStream["_writableState"] | undefined) {
@@ -998,6 +1025,12 @@ writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.Ch
 writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | null, cb: ErrorCallback) {
   const sink = this[kWriteStreamFastPath];
   if (sink && sink !== true) {
+    if (
+      USES_THREADS &&
+      (this as any)?.$abortSignals &&
+      require("internal/threads").putsOff(this, writeStreamPrototype._destroy, err, cb)
+    )
+      return;
     try {
       const end = sink.end(err!);
       if ($isPromise(end)) {
@@ -1022,6 +1055,7 @@ writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | 
 };
 
 writeStreamPrototype.close = function (this: $Node.WriteStream, cb?: ErrorCallback) {
+  if (USES_THREADS) require("internal/threads").refuseOtherThreads(this, "A stream", "Call close() there");
   if (cb) {
     if (this.closed) {
       process.nextTick(cb);

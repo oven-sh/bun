@@ -80,6 +80,14 @@ const cases: Record<string, Case> = {
     },
     prints: "inner\n",
   },
+  "the entry point is a CommonJS module of a program with threads": {
+    main: "main.cjs",
+    files: {
+      "rows.mjs": rows,
+      "main.cjs": `${enter}if (!/plain(.exe)?$/.test(process.execPath)) new Thread(() => {}).join();\nimport("./rows.mjs").then(({ place }) => console.log(place()));\n`,
+    },
+    prints: "start\n",
+  },
   "a call behind the change in an entry point that is a CommonJS module": {
     main: "main.cjs",
     files: {

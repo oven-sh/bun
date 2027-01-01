@@ -42,6 +42,8 @@ pub struct FileReader {
     pub(crate) max_size_of_pipe: Option<usize>,
     /// `blob::is_slice_of_its_own` of the blob that this reads.
     pub(crate) is_file_slice: bool,
+    /// A pipe, socket or terminal, but not the output of a child.
+    pub(crate) is_outside_input: Cell<bool>,
     /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
     pub(crate) bytes_to_skip: Cell<usize>,
     pub(crate) flow: Cell<Flow>,
@@ -72,6 +74,7 @@ impl Default for FileReader {
             max_size: Cell::new(None),
             max_size_of_pipe: None,
             is_file_slice: false,
+            is_outside_input: Cell::new(false),
             bytes_to_skip: Cell::new(0),
             flow: Cell::new(Flow::NotStarted),
             io_ref: Cell::new(None),
@@ -329,6 +332,7 @@ impl FileReader {
                             }
                             lazy_file = Some(opened.file);
                             pollable = opened.pollable;
+                            self.is_outside_input.set(pollable);
                             #[cfg(unix)]
                             {
                                 file_type = opened.file_type;
@@ -388,6 +392,7 @@ impl FileReader {
                 Ok(result) => {
                     #[cfg(windows)]
                     if !self.reader.has_flag(ReaderFlags::DISK_FILE) {
+                        self.is_outside_input.set(true);
                         self.io_ref.set(Some(self.ref_guard()));
                     }
                     self.on_read_result(result);
@@ -597,6 +602,9 @@ impl FileReader {
         if self.done.get() {
             self.on_read_result(self.reader.close());
             return false;
+        }
+        if self.is_outside_input.get() {
+            bun_core::js_threads::did_receive_input();
         }
         let has_more = state != ReadState::Eof;
 
@@ -918,6 +926,9 @@ impl readable_stream::SourceContext for FileReader {
             // A consumer is pulling again: undo the highwater pause from `on_read_chunk`.
             self.on_read_result(self.reader.unpause());
             let (amount_read, state, result) = self.reader.read_into(self.event_loop_ctx(), buffer);
+            if amount_read > 0 && self.is_outside_input.get() {
+                bun_core::js_threads::did_receive_input();
+            }
             self.on_read_result(result);
             bun_core::scoped_log!(FileReader, "onPull({}) = {}", buffer.len(), amount_read);
             let done = state == ReadState::Eof || self.reader_finished();

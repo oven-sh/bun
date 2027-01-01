@@ -94,9 +94,11 @@ fn uuid_from_pathname(pathname: &[u8]) -> Option<UUID> {
     UUID::parse(pathname).ok()
 }
 
-pub(crate) fn create_object_url(object: BlobOrBuildArtifact<'_>) -> bun_core::String {
+pub(crate) fn create_object_url(
+    (object, wrapper): (BlobOrBuildArtifact<'_>, bun_jsc::bindgen::JsLocal<'_>),
+) -> bun_core::String {
     let registry = ObjectURLRegistry::singleton();
-    let uuid = registry.register(VirtualMachine::get(), object.blob());
+    let uuid = object.with_blob(wrapper, |it| registry.register(VirtualMachine::get(), it));
     bun_core::String::create_format(format_args!("blob:{}", uuid))
 }
 

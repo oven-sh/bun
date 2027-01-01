@@ -2503,14 +2503,37 @@ unsafe extern "C" {
 /// `env` lives until its VM has run its cleanup hooks.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
-    unsafe extern "C" {
-        fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
-    }
     let rare_data = env.to_js().bun_vm().rare_data();
     // SAFETY: fn contract.
     unsafe {
         rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
     };
+}
+
+/// # Safety
+/// As [`Bun__napi_register_cleanup_zig`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__napi_register_cleanup_with_threads(env: &NapiEnv) {
+    let rare_data = env.to_js().bun_vm().rare_data();
+    // SAFETY: fn contract.
+    unsafe { rare_data.push_cleanup_hook(env.as_mut_ptr().cast(), clean_up_env_with_threads) };
+}
+
+unsafe extern "C" {
+    fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
+}
+
+/// Any hook or finalizer can free the bytes of an external buffer, and the Threads have only been asked to end.
+///
+/// # Safety
+/// `env` is a `NapiEnv` of this thread, which lives until it is cleaned up.
+unsafe extern "C" fn clean_up_env_with_threads(env: *mut c_void) {
+    let vm = VirtualMachine::get();
+    if vm.handle().has_external_buffers() {
+        vm.end_script_of_js_threads();
+    }
+    // SAFETY: fn contract.
+    unsafe { Bun__napi_cleanup_env_cpp(env) };
 }
 
 /// # Safety
@@ -2590,7 +2613,7 @@ impl Finalizer {
 /// which they couldn't if they ran immediately while the garbage collector is still running.
 ///
 /// # Safety
-/// `fun` takes `data` and `hint`, once. This is `env`'s JS thread, or the collector's while that thread is stopped.
+/// `fun` takes `data` and `hint`, once. This is `env`'s JS thread, a `Thread` of its VM, or the collector's while those are stopped.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__napi_enqueue_finalizer(
     env: Option<&NapiEnv>,
@@ -4766,7 +4789,7 @@ impl NapiFinalizerTask {
         // A thread of another VM has a VM too, so the env says whether this is its thread.
         let vm = match VirtualMachine::get_or_null() {
             Some(vm) if self.finalizer.env.is_on_js_thread() => vm,
-            // e.g. an external buffer finalized on the collector's thread.
+            // e.g. an external buffer finalized on the collector's thread, or by a `Thread`.
             _ => {
                 let _ = self.post();
                 return;

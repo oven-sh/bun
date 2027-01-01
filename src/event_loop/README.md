@@ -143,7 +143,7 @@ For each task dequeued from the task queue:
 │          │       (safety net for any remaining microtasks)  │
 │          │                                                   │
 │          └─> RUN DEFERRED TASK QUEUE (event_loop.rs:136-138)│
-│              └─> deferred_tasks.run()                       │
+│              └─> deferred_tasks.begin_pass(), run_pass()    │
 │                  (buffered writes, file sink flushes, etc.) │
 │                                                              │
 └─────────────────────────────────────────────────────────────┘

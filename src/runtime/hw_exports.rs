@@ -42,10 +42,9 @@ pub(crate) fn drain_microtasks(cx: &mut JsScope<'_>) {
     let _ = vm.event_loop().drain_microtasks_with_global(global, jsc_vm);
 }
 
-/// `export fn Bun__logUnhandledException(exception: JSValue) void { get().runErrorHandler(exception, null); }`
 // HOST_EXPORT(Bun__logUnhandledException, c)
 pub(crate) fn log_unhandled_exception(exception: JSValue) {
-    VirtualMachine::get().run_error_handler(exception, None);
+    VirtualMachine::get().print_fatal_error(exception, 1);
 }
 
 /// `export fn Bun__remapStackFramePositions(vm, frames, frames_len)` —
@@ -67,8 +66,10 @@ pub(crate) fn remap_stack_frame_positions(vm: &VirtualMachine, frames: &mut [Zig
 /// `export fn Bun__VirtualMachine__setOverrideModuleRunMain(vm, is_patched)`
 // HOST_EXPORT(Bun__VirtualMachine__setOverrideModuleRunMain, c)
 pub(crate) fn set_override_module_run_main(vm: &VirtualMachine, is_patched: bool) {
-    if vm.is_in_preload.get() {
-        vm.has_patched_run_main.set(is_patched);
+    if vm.is_realm_in_preload() {
+        // SAFETY: the field is atomic.
+        let root = unsafe { vm.root_vm() };
+        root.has_patched_run_main.store(is_patched);
     }
 }
 
@@ -138,10 +139,7 @@ pub(crate) fn note_commonjs_evaluation(this: &VirtualMachine, specifier: JSValue
 /// the next tick on the event loop.
 // HOST_EXPORT(Bun__closeChildIPC, c)
 pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
-    let vm = global.bun_vm();
-    if let Some(current_ipc) = crate::ipc_host::get_ipc_instance(vm) {
-        current_ipc.data().disconnect();
-    }
+    crate::ipc_host::disconnect(global);
 }
 
 // ─── sql_jsc bridge — `bun_sql_jsc::jsc::SqlRuntimeHooks` vtable ─────────────

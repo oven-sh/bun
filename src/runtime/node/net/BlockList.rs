@@ -258,7 +258,8 @@ impl BlockList {
 
     pub(crate) fn get_rules(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
-        let rules = self.da_rules.lock();
+        // An allocation can wait for a collection, which waits for a Thread that wants this lock.
+        let rules = self.da_rules.lock().clone();
         // GC must be able to visit
         let array = JSValue::create_empty_array(global, rules.len())?;
 
@@ -288,6 +289,7 @@ impl BlockList {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Rule {
     Addr(sockaddr),
     Range { start: sockaddr, end: sockaddr },

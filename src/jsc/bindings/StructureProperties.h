@@ -14,7 +14,7 @@ inline bool listsOwnProperties(JSC::Structure* structure)
     if (structure->canPerformFastPropertyEnumeration())
         return true;
     return structure->isUncacheableDictionary()
-        && structure->typeInfo().type() == JSC::FinalObjectType
+        && structure->classInfoForCells() == JSC::JSFinalObject::info()
         && !JSC::hasIndexedProperties(structure->indexingType())
         && !structure->hasAnyKindOfGetterSetterProperties()
         && !structure->hasUnderscoreProtoPropertyExcludingOriginalProto();

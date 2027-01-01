@@ -1,9 +1,10 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82d8c0d4ffd26b2d4e560bc4cff666250db2e441297bab89471c550b338a6f3d.
+// Written against that file with the SHA-256 f82663a3c2d2f65beba8b043d20054036039bfea581d936c52865e0e3d52efcf.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
 const { isAnyArrayBuffer, isArrayBufferView } = require("node:util/types");
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
 const net = require("node:net");
 const Duplex = require("internal/streams/duplex");
 const EventEmitter = require("node:events");
@@ -743,6 +744,7 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
       options = { ...options, allowHalfOpen: wrapped.allowHalfOpen, onread: null };
     }
   }
+  if (USES_THREADS && isNetSocketOrDuplex && options.isServer) require("internal/threads").checkDestination(socket);
 
   this._rejectUnauthorized = !!options.rejectUnauthorized;
 
@@ -831,7 +833,7 @@ Object.defineProperty(TLSSocket.prototype, "ssl", {
     let shim = this[kSSLShim];
     if (!shim) {
       const sock = this;
-      shim = this[kSSLShim] = {
+      shim = {
         verifyError() {
           return sock[kVerifyError] ?? null;
         },
@@ -839,6 +841,9 @@ Object.defineProperty(TLSSocket.prototype, "ssl", {
           return sock._handle?.fd;
         },
       };
+      if (USES_THREADS)
+        return require("internal/threads").storeIfEmpty(this, kSSLShim, undefined, shim) || (this[kSSLShim] = shim);
+      this[kSSLShim] = shim;
     }
     return shim;
   },
@@ -934,6 +939,7 @@ TLSSocket.prototype.renegotiate = function renegotiate(
   options: { requestCert?: boolean; rejectUnauthorized?: boolean },
   callback?: (err: Error | null) => void,
 ) {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   // https://github.com/nodejs/node/blob/v25.2.1/lib/_tls_wrap.js#L878
   if (options === null || typeof options !== "object") {
     throw $ERR_INVALID_ARG_TYPE("options", "object", options);
@@ -977,6 +983,7 @@ TLSSocket.prototype.renegotiate = function renegotiate(
 };
 
 TLSSocket.prototype.disableRenegotiation = function disableRenegotiation(this: $Node.TLSSocket) {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   this[krenegotiationDisabled] = true;
   // disable renegotiation on the socket
   return this._handle?.disableRenegotiation?.();
@@ -992,6 +999,7 @@ TLSSocket.prototype.getTLSTicket = function getTLSTicket(this: $Node.TLSSocket) 
 TLSSocket.prototype[kNativeSecureContextCtor] = NativeSecureContext;
 
 TLSSocket.prototype.setKeyCert = function setKeyCert(this: $Node.TLSSocket, context: $Node.SecureContext | TLSOptions) {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   // Serve this connection's identity from the given context (Node calls this
   // from ALPNCallback/SNICallback before the certificate is sent). Accepts a
   // SecureContext or the same options object createSecureContext takes.
@@ -1031,6 +1039,7 @@ TLSSocket.prototype.enableTrace = function enableTrace(this: $Node.TLSSocket) {
 };
 
 TLSSocket.prototype.setServername = function setServername(this: $Node.TLSSocket, name: string) {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   validateString(name, "name");
   if (this.isServer) {
     throw $ERR_TLS_SNI_FROM_SERVER();
@@ -1041,6 +1050,7 @@ TLSSocket.prototype.setServername = function setServername(this: $Node.TLSSocket
 };
 
 TLSSocket.prototype.setSession = function setSession(this: $Node.TLSSocket, session: string | Uint8Array) {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   this[ksession] = session;
   if (typeof session === "string") session = Buffer.from(session, "latin1");
   return this._handle?.setSession?.(session);
@@ -1180,6 +1190,12 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   const contexts = (this[kSNIContexts] = new Map<string, InstanceType<typeof InternalSecureContext>>());
 
   this.addContext = function (this: $Node.TLSServer, hostname, context) {
+    if (USES_THREADS)
+      require("internal/threads").refuseOtherThreads(
+        listenerContext,
+        "A TLS server",
+        "Create the server on this thread",
+      );
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1571-L1574
     if (!hostname) {
       throw $ERR_TLS_REQUIRED_SERVER_NAME();
@@ -1206,6 +1222,12 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   let contextOptions: Record<string, any> = { __proto__: null };
 
   this.setSecureContext = function (options) {
+    if (USES_THREADS)
+      require("internal/threads").refuseOtherThreads(
+        listenerContext,
+        "A TLS server",
+        "Create the server on this thread",
+      );
     const isContext = options instanceof InternalSecureContext;
     // An instance names no key, as in Node.
     let given = isContext ? {} : options;
@@ -1547,6 +1569,10 @@ function convertALPNProtocols(protocols, out) {
 
 let bundledRootCertificates: string[] | undefined;
 function cacheBundledRootCertificates(): string[] {
+  if (USES_THREADS && !bundledRootCertificates) {
+    const made = getBundledRootCertificates() as string[];
+    require("internal/threads").exclusively(() => (bundledRootCertificates ??= made));
+  }
   bundledRootCertificates ||= getBundledRootCertificates() as string[];
   return bundledRootCertificates;
 }
@@ -1554,37 +1580,47 @@ function cacheBundledRootCertificates(): string[] {
 let defaultCACertificates: string[] | undefined;
 function cacheDefaultCACertificates() {
   if (defaultCACertificates) return defaultCACertificates;
-  defaultCACertificates = [];
+  const certificates: string[] = [];
 
   const types = getDefaultCACertificateTypes();
   for (let i = 0; i < types.length; ++i) {
     const certs = getCACertificates(types[i]);
     for (let j = 0; j < certs.length; ++j) {
-      ArrayPrototypePush.$call(defaultCACertificates, certs[j]);
+      ArrayPrototypePush.$call(certificates, certs[j]);
     }
   }
   // Node trusts these only with --use-openssl-ca, and then doesn't list them. Here they also come with the bundled roots.
   if (ArrayPrototypeIncludes.$call(types, "bundled")) {
     const certs = getOpenSSLDefaultCertificates();
     for (let i = 0; i < certs.length; ++i) {
-      if (!ArrayPrototypeIncludes.$call(defaultCACertificates, certs[i])) {
-        ArrayPrototypePush.$call(defaultCACertificates, certs[i]);
+      if (!ArrayPrototypeIncludes.$call(certificates, certs[i])) {
+        ArrayPrototypePush.$call(certificates, certs[i]);
       }
     }
   }
 
-  ObjectFreeze(defaultCACertificates);
+  ObjectFreeze(certificates);
+  if (USES_THREADS) return require("internal/threads").exclusively(() => (defaultCACertificates ??= certificates));
+  defaultCACertificates = certificates;
   return defaultCACertificates;
 }
 
 let systemCACertificates: string[] | undefined;
 function cacheSystemCACertificates(): string[] {
+  if (USES_THREADS && !systemCACertificates) {
+    const made = getSystemCACertificates() as string[];
+    require("internal/threads").exclusively(() => (systemCACertificates ??= made));
+  }
   systemCACertificates ||= getSystemCACertificates() as string[];
   return systemCACertificates;
 }
 
 let extraCACertificates: string[] | undefined;
 function cacheExtraCACertificates(): string[] {
+  if (USES_THREADS && !extraCACertificates) {
+    const made = getExtraCACertificates() as string[];
+    require("internal/threads").exclusively(() => (extraCACertificates ??= made));
+  }
   extraCACertificates ||= getExtraCACertificates() as string[];
   return extraCACertificates;
 }

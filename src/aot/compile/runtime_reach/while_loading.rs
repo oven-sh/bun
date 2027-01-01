@@ -216,6 +216,7 @@ impl<'a> ReachWhileLoading<'a> {
             used_at_start: &[],
             uses: UsesReached::OfFiles,
             can_load_code_at_run_time: false,
+            rereads_files_with_threads: false,
         };
         let mut state = self.state.lock();
         let State { known, told } = &mut *state;

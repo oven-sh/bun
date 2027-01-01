@@ -534,7 +534,8 @@ pub(super) fn find_reloadable_files(
 ) -> Vec<bool> {
     let files = input.files;
     let mut is_reloadable = vec![false; files.modules.len()];
-    if !input.runner_starts_entry_points {
+    // The engine starts no thread in a program that has reloadable files.
+    if !input.runner_starts_entry_points || input.asks_for_threads {
         return is_reloadable;
     }
     let is_program = |file: &&FileId| input.sources.kind(**file) == SourceKind::Program;
@@ -548,7 +549,9 @@ pub(super) fn find_reloadable_files(
         }
         return is_reloadable;
     };
-    if named.is_empty() && absent.is_empty() && test_files_that_ask_loader.is_empty() {
+    let mocks_nothing = named.is_empty() && absent.is_empty();
+    let spares_threads = input.may_use_threads && !input.entry_points_run_again;
+    if mocks_nothing && (test_files_that_ask_loader.is_empty() || spares_threads) {
         return is_reloadable;
     }
     let mut importers: Vec<(FileId, FileId)> = Vec::new();
@@ -599,6 +602,16 @@ pub(super) fn find_reloadable_files(
     }
     if input.runs_in_several_realms && !input.entry_points_run_again {
         limit_reloadable_files(input, scans, absent, &importers, &mut is_reloadable);
+    } else if spares_threads
+        && input.run.test_files.len() == 1
+        && (files.compiled_files().iter()).all(|&it| scans.of(it).left_to_loader.is_empty())
+    {
+        // The only test file has its realm to itself too.
+        let mut limited = is_reloadable.clone();
+        limit_reloadable_files(input, scans, absent, &importers, &mut limited);
+        if !limited.contains(&true) {
+            return limited;
+        }
     }
     is_reloadable
 }

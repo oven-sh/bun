@@ -3851,13 +3851,22 @@ impl<'a> HTTPClient<'a> {
         self.state.has_pending_compressed() || self.signals.is_receive_paused()
     }
 
+    /// [`Self::holds_off_receiving`] for an HTTP/1 connection. For an upgraded one, true also books the resume.
+    fn try_hold_socket(&self) -> bool {
+        self.holds_off_receiving()
+            && (self.flags.upgrade_state != HTTPUpgradeState::Upgraded
+                || (bun_core::js_threads::enabled() && self.signals.hold_for_delivery()))
+    }
+
     pub(crate) fn maybe_pause_receive<const IS_SSL: bool>(&mut self, socket: HttpSocket<IS_SSL>) {
         if self.state.flags.receive_paused
-            || self.flags.upgrade_state == HTTPUpgradeState::Upgraded
-            || !self.holds_off_receiving()
+            || !self.try_hold_socket()
             // Not `get_error()`: reading SO_ERROR clears it, and the reset would then look like a FIN.
             || socket.is_closed()
-            || socket.is_shutdown()
+            // An upgraded connection goes on receiving after its FIN. For a rejected send, see `stop_sending`.
+            || (socket.is_shutdown()
+                && (self.flags.upgrade_state != HTTPUpgradeState::Upgraded
+                    || socket.rejected_send_error() != 0))
         {
             return;
         }
@@ -3877,7 +3886,7 @@ impl<'a> HTTPClient<'a> {
             Ok(progress) => debug_assert!(progress == Progress::Waiting),
             Err(err) => return self.close_and_fail::<IS_SSL>(err, socket),
         }
-        if self.holds_off_receiving() {
+        if self.try_hold_socket() {
             self.maybe_pause_receive(socket);
         } else if core::mem::take(&mut self.state.flags.receive_paused) {
             // Even with an error or a shutdown latched: a FIN or RST that landed while the poll was paused only shows through the poll.

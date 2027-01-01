@@ -115,6 +115,14 @@ public:
         return new TemplatedApp<SSL>(ctx);
     }
 
+    us_socket_group_t *getSocketGroup(bool ofHttp2) {
+        if (!ofHttp2) {
+            return httpContext->getSocketGroup();
+        }
+        Http2Context *h2 = httpContext->getSocketContextData()->http2Context;
+        return h2 ? &h2->group : nullptr;
+    }
+
     /* Closes all sockets including listen sockets. `thread_ends`: see us_socket_group_close_all_ex. */
     TemplatedApp &&close(int thread_ends) {
         std::vector<us_socket_t *> connections;

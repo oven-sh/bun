@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 27ba3e10b153bf5e63b90a610587e9ac7540813b2a96f0491ae2edebbe522302.
+// Written against that file with the SHA-256 7262802ecbb116d376ec4a7b518b69b105f121a5af37354a6e7e6c4d8576db82.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -117,6 +117,20 @@ declare global {
   }
 }
 
+// A socket belongs to the thread that connected it.
+function giveEachThreadItsOwnPool(agent: object) {
+  const { perThread } = require("internal/threads");
+  const newTable = () => ({ __proto__: null });
+  Object.$defineProperty(agent, "requests", perThread(newTable));
+  Object.$defineProperty(agent, "sockets", perThread(newTable));
+  Object.$defineProperty(agent, "freeSockets", perThread(newTable));
+  Object.$defineProperty(
+    agent,
+    "totalSocketCount",
+    perThread(() => 0),
+  );
+}
+
 function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
   if (!(this instanceof Agent)) return new Agent(options) as any;
 
@@ -144,6 +158,7 @@ function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
   this.scheduling = this.options.scheduling || "lifo";
   this.maxTotalSockets = this.options.maxTotalSockets!;
   this.totalSocketCount = 0;
+  if (USES_THREADS) giveEachThreadItsOwnPool(this);
 
   this.agentKeepAliveTimeoutBuffer =
     typeof this.options.agentKeepAliveTimeoutBuffer === "number" &&
@@ -196,6 +211,7 @@ function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
         return;
       }
       const req = requests.shift()!;
+      if (USES_THREADS) require("internal/threads").forgetQueuedRequest(req, socket);
       const reqAsyncRes = req[kRequestAsyncResource];
       if (reqAsyncRes) {
         // Run request within the original async context.
@@ -300,6 +316,7 @@ const cachedName: { host: string | undefined; port: unknown; name: string } = {
 Agent.prototype.getName = function getName(this: $Node.Agent, options: $Node.ClientRequestOptions = kEmptyObject) {
   const { host, port, localAddress, family, socketPath } = options;
   const isCacheable =
+    !(USES_THREADS && require("internal/threads").onSpawnedThread()) &&
     typeof host === "string" &&
     (typeof port === "number" || typeof port === "string" || port === undefined) &&
     !localAddress &&
@@ -414,6 +431,7 @@ Agent.prototype.addRequest = function addRequest(
     req[kRequestAsyncResource] = new (require("node:async_hooks").AsyncResource)("QueuedRequest");
 
     this.requests[name].push(req);
+    if (USES_THREADS) require("internal/threads").didQueueRequest(req);
 
     // It can take no pooled socket, and only maxTotalSockets blocks it: an idle socket gives up its slot.
     if (options[kPerRequestCheckServerIdentity]) destroyOneFreeSocket(this);
@@ -464,7 +482,9 @@ Agent.prototype.createSocket = function createSocket(
   // what follows runs in the requester's frame; otherwise wherever the answer came in, as in node.
   const requesterFrame = AsyncContextFrame.current();
   const requesterGraph = AsyncContextFrame.currentGraph();
-  const oncreate = once((err: Error | null, s?: $Node.HttpClientSocket | null) =>
+  const oncreate = (
+    USES_THREADS ? (require("internal/threads").onceOnThread((req as any)?.$owningThread) as typeof once) : once
+  )((err: Error | null, s?: $Node.HttpClientSocket | null) =>
     requesterGraph === AsyncContextFrame.currentGraph()
       ? onSocketReady.$call(this, err, s)
       : AsyncContextFrame.run(requesterFrame, onSocketReady, this, err, s),
@@ -660,6 +680,7 @@ function onSocketCreatedForPending(
     const index = queue ? queue.indexOf(req) : -1;
     if (index !== -1) {
       queue.splice(index, 1);
+      if (USES_THREADS) require("internal/threads").forgetQueuedRequest(req);
       if (queue.length === 0) delete this.requests[queueName];
     }
     dropEmptySocketsEntry(this, queueName);

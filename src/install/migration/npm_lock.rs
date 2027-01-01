@@ -186,6 +186,7 @@ fn unverified_packages(
     ids
 }
 
+#[optimize(size)]
 pub(super) fn migrate_packages(
     manager: &mut PackageManager,
     log: &bun_ast::Log,
@@ -350,6 +351,7 @@ impl<'a> Migrator<'a> {
         self.build_package(j, via_link, hint, None)
     }
 
+    #[optimize(size)]
     fn build_package(
         &mut self,
         j: u32,

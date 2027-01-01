@@ -113,7 +113,7 @@ JSC_DEFINE_HOST_FUNCTION(constructDiffieHellman, (JSC::JSGlobalObject * globalOb
             return {};
         }
 
-        dh = ncrypto::DHPointer::New(bits, generator);
+        dh = withoutHeapAccess([&] { return ncrypto::DHPointer::New(bits, generator); });
         if (!dh) {
             throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "Invalid DH parameters"_s);
             return {};
@@ -185,7 +185,7 @@ JSC_DEFINE_HOST_FUNCTION(constructDiffieHellman, (JSC::JSGlobalObject * globalOb
 
     // Node's DiffieHellman JS constructor eagerly reads `verifyError`, so DH parameter
     // checking happens at construction time and a failed DH_check throws here.
-    auto checkResult = dh.check();
+    auto checkResult = withoutHeapAccess([&] { return dh.check(); });
     if (checkResult == ncrypto::DHPointer::CheckResult::CHECK_FAILED) {
         return Bun::ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Checking DH parameters failed"_s);
     }

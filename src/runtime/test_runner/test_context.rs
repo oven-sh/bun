@@ -404,7 +404,11 @@ pub(crate) fn skip(
     let this = TestContext::of_call(global, this_value)?;
     let this_value = this_value.to_js();
     this.with_running(this_value, |buntest, sequence| {
-        sequence.result.set(ExecutionResult::Skip);
+        sequence.will_excuse_errors();
+        // A test that only waits for Threads is over.
+        if sequence.wait_for_threads.get().is_none() || !sequence.result.get().is_fail() {
+            sequence.result.set(ExecutionResult::Skip);
+        }
         let result = TestContext::result(this_value, global);
         result.put(global, b"pending", JSValue::TRUE);
         let note = if condition.is_string() { condition } else { note };
@@ -412,7 +416,9 @@ pub(crate) fn skip(
             result.put(global, b"note", note);
         }
         TestContext::sync_result(this_value, global, buntest, sequence)?;
-        Err(global.throw(format_args!("test is skipped; abort execution")))
+        let error = global.create_error_instance(format_args!("test is skipped; abort execution"));
+        sequence.error_of_skip.set(error.encoded());
+        Err(global.throw_value(error))
     })
     .unwrap_or_else(|| Err(TestContext::throw_finished(global, "skip")))
 }

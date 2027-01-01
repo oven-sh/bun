@@ -41,6 +41,8 @@ pub(crate) struct FileSink {
     pub(crate) done: Cell<bool>,
     /// From a write that is pending, or a native source that is piped in, until the writer closes.
     keep_alive_ref: Cell<Option<RefPtr<FileSink>>>,
+    /// `keep_alive_ref` is only held for what is buffered.
+    is_kept_until_flushed: Cell<bool>,
     /// `to_result` returned `Backpressure` to a ByteStream; drain callbacks resume it.
     pub(crate) source_pending_pull: Cell<bool>,
 
@@ -59,6 +61,9 @@ pub(crate) struct FileSink {
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
     stream_js_error: Cell<bool>,
+    /// Only with threads: the child whose stdin the stream is.
+    child: Cell<Option<RefPtr<bun_spawn::Process>>>,
+    is_child_starting: Cell<bool>,
     /// A write found the other end closed, before anything else failed.
     reader_closed: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
@@ -77,6 +82,8 @@ pub(crate) struct FileSink {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// It is a test file's: closed once the file's realm is retired, unless something is still unwritten.
     closes_with_test_file: Cell<bool>,
+    /// With threads, for the stdin of a child.
+    pub(crate) signal_of_child: Cell<Option<bun_jsc::AbortSignalRef>>,
 }
 
 // `bun.ptr.RefCount(FileSink, "ref_count", deinit, .{})` — intrusive single-thread
@@ -247,6 +254,18 @@ impl FileSink {
     }
 }
 
+/// The child at the other end of `stdin` does not see its end until the result is closed too.
+#[inline(never)]
+pub(crate) fn keep_open(stdin: Fd) -> Option<sys::File> {
+    // A `File` does not close 0, 1 or 2.
+    #[cfg(unix)]
+    let dup = |fd| sys::dup_at_least(fd, 3);
+    #[cfg(windows)]
+    let dup = sys::dup;
+    let stdin = Some(stdin).filter(|it| it.is_valid())?;
+    dup(stdin).ok().map(sys::File::from_fd)
+}
+
 impl WriteHandler for FileSink {
     fn on_write(&self, amount: usize, status: WriteStatus) {
         bun_core::scoped_log!(FileSink, "onWrite({}, {})", amount, status as u8);
@@ -260,7 +279,13 @@ impl WriteHandler for FileSink {
         if has_pending_data {
             if let Some(vm) = self.js_vm() {
                 AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
+                // On Windows `inflight_write_ref` keeps the sink alive.
+                if cfg!(not(windows)) && bun_jsc::js_threads::enabled() {
+                    self.keep_alive_until_flushed();
+                }
             }
+        } else {
+            self.did_drain();
         }
 
         // if we are not done yet and has pending data we just wait so we do not runPending twice
@@ -329,6 +354,9 @@ impl WriteHandler for FileSink {
         let _entered = self.completion_scope();
 
         self.abort_handle.leave();
+        if bun_core::js_threads::enabled() {
+            self.signal_of_child.take();
+        }
         if self.js_global().is_some() {
             if let Some(stream) = self.pipe.stream() {
                 stream.done();
@@ -440,6 +468,23 @@ impl FileSink {
         self.writer.end(self);
     }
 
+    /// Another thread's abort may have cut a child's input short. The task that kills the child comes first.
+    #[inline]
+    fn withhold_end_if_aborted(&self) {
+        if bun_core::js_threads::enabled() {
+            self.withhold_end_if_behind();
+        }
+    }
+
+    #[inline(never)]
+    fn withhold_end_if_behind(&self) {
+        if let Some(signal) = self.signal_of_child.take().filter(|it| it.is_behind())
+            && let Some(stdin) = keep_open(self.fd.get())
+        {
+            signal.close_after_abort(stdin);
+        }
+    }
+
     fn settle_stream_done(&self) {
         let promise = self.pipe.take_done();
         let Some(promise) = promise.as_promise() else {
@@ -489,6 +534,49 @@ impl FileSink {
         }
         self.pipe.set_error(error);
         self.stream_js_error.set(true);
+        if let Some(child) = self.child.take() {
+            self.report_refusal(&child, error);
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn assign_to_stream_with_threads(
+        self: &RefPtr<Self>,
+        child: &RefPtr<bun_spawn::Process>,
+        stream: &mut ReadableStream,
+        global: &JSGlobalObject,
+    ) -> JsResult<JSValue> {
+        self.child.set(Some(child.clone()));
+        self.is_child_starting.set(true);
+        let result = self.assign_to_stream(stream, global);
+        self.is_child_starting.set(false);
+        if let Some(pump) = result?.as_any_promise()
+            && pump.status() == bun_jsc::js_promise::Status::Rejected
+            && bun_jsc::js_threads::is_concurrent_access_error(pump.result(global.vm()))
+        {
+            // `report_refusal` has reported it.
+            pump.set_handled(global.vm());
+        }
+        result
+    }
+
+    /// Before the pipe closes. It's an unhandled rejection, so that no listener runs inside the sink.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(mordant, allow(promise_abandoned))]
+    #[cfg_attr(mordant, allow(result_let_go))] // The refusal is reported even if the kill fails.
+    fn report_refusal(&self, child: &bun_spawn::Process, error: JSValue) {
+        if bun_jsc::js_threads::is_concurrent_access_error(error)
+            && let Some(global) = self.js_global()
+        {
+            let signal = sys::SignalCode::SIGKILL.0;
+            if self.is_child_starting.get() {
+                let _ = child.kill_before_watching(signal);
+            } else if !child.has_exited() {
+                let _ = child.kill(signal);
+            }
+            bun_jsc::JSPromise::rejected_promise(global, error);
+        }
     }
 
     pub(crate) fn ref_guard(&self) -> RefPtr<FileSink> {
@@ -496,7 +584,39 @@ impl FileSink {
         unsafe { RefPtr::init_ref(self.writer.owner().ptr().cast()) }
     }
 
+    /// Another thread's collection can take the wrapper between a write and the end of its turn.
+    #[inline(never)]
+    fn keep_alive_until_flushed(&self) {
+        if self.keep_alive_ref.is_none() {
+            self.keep_alive_until_eof();
+            self.is_kept_until_flushed.set(true);
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn on_auto_flush_with_threads(self: RefPtr<Self>) -> bool {
+        let is_registered = !self.end_unneeded_auto_flush() && self.on_auto_flush();
+        if !self.writer.has_pending_data() {
+            self.did_drain();
+        }
+        // The next Thread gets this queue. The poll goes to the heir, which writes the rest.
+        if is_registered && self.js_vm().is_some_and(|vm| vm.is_ending_js_thread.get()) {
+            self.auto_flusher.registered.set(false);
+            return false;
+        }
+        is_registered
+    }
+
+    /// Not left to the auto-flush, which never runs on a thread that only blocks.
+    fn did_drain(&self) {
+        if self.is_kept_until_flushed.get() {
+            self.is_kept_until_flushed.set(false);
+            self.keep_alive_ref.set(None);
+        }
+    }
+
     fn keep_alive_until_eof(&self) {
+        self.is_kept_until_flushed.set(false);
         if self.keep_alive_ref.is_none() {
             self.keep_alive_ref.set(Some(self.ref_guard()));
         }
@@ -626,6 +746,10 @@ impl FileSink {
                     // TTY writes are synchronous, as in Node.
                     let force_sync = self.force_sync.get() || opened.target == WriteTarget::Tty;
                     self.writer.set_force_sync(force_sync);
+                    // Even RWF_NOWAIT waits for the mutex of a pipe, which splice() holds while it blocks.
+                    let may_wait = matches!(opened.target, WriteTarget::Tty | WriteTarget::Pipe);
+                    self.writer
+                        .set_lets_other_threads_run(may_wait && bun_core::js_threads::enabled());
 
                     if opened.nonblocking {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Nonblocking);
@@ -794,6 +918,7 @@ impl FileSink {
         // 'beforeExit' listener then re-emits 'beforeExit').
         if had_buffered_data && !self.writer.has_pending_data() {
             self.update_ref(false);
+            self.did_drain();
         }
         let flushed = match rc {
             WriteResult::Done(written)
@@ -868,9 +993,10 @@ impl FileSink {
             return streams::Writable::Done;
         }
         let buffered_before = self.writer.buffered_len();
+        let length = data.slice().len();
         let rc = self.writer.write(self, data.slice());
         if self.counting_stream_bytes() {
-            self.count_stream_bytes(&rc, data.slice().len());
+            self.count_stream_bytes(&rc, length);
         }
         let accepted = self.bytes_accepted(buffered_before, &rc);
         self.to_result(rc, accepted)
@@ -952,6 +1078,7 @@ impl FileSink {
 
     /// The source is done; `err` settles a piped stream. A failed ByteStream closes without a flush.
     pub(crate) fn end_from_stream(&self, err: Option<streams::StreamError>) {
+        self.withhold_end_if_aborted();
         let is_byte_stream = matches!(self.source.get(), streams::SourceHandle::ByteStream(_));
         if is_byte_stream {
             // Source drove this call and already cleared its own `sink` field;
@@ -988,6 +1115,7 @@ impl FileSink {
     }
 
     pub(crate) fn end(&self, _err: Option<sys::Error>) -> sys::Result<()> {
+        self.withhold_end_if_aborted();
         if self.done.get() {
             return self.take_auto_flush_error();
         }
@@ -1044,6 +1172,7 @@ impl FileSink {
     }
 
     pub(crate) fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
+        self.withhold_end_if_aborted();
         if self.done.get() {
             if self.pending.is_pending() {
                 return sys::Result::Ok(self.pending.promise(cx));
@@ -1139,8 +1268,10 @@ impl crate::webcore::sink::WrappedSink for FileSink {
         this.release_ref_stranded_by_shutdown();
         this.js_sink_ref.clear();
         // See `run_pending_if_armed`. On Windows `inflight_write_ref` keeps the sink alive.
+        // With threads `keep_alive_until_flushed` does, and this can run on another Thread of the VM.
         #[cfg(not(windows))]
         if this.writer.has_pending_data()
+            && !bun_jsc::js_threads::enabled()
             && !this.done.get()
             && !this.pending.is_pending()
             && this.js_vm().is_some_and(|vm| !vm.is_shutting_down())
@@ -1295,6 +1426,7 @@ impl FileSink {
             source: Cell::default(),
             done: Cell::new(false),
             keep_alive_ref: Cell::new(None),
+            is_kept_until_flushed: Cell::new(false),
             source_pending_pull: Cell::new(false),
             force_sync: Cell::new(false),
             fd: Cell::new(fd),
@@ -1307,10 +1439,13 @@ impl FileSink {
             reader_closed: Cell::new(false),
             flush_error: Cell::new(None),
             stream_bytes: Cell::new(None),
+            child: Cell::new(None),
+            is_child_starting: Cell::new(false),
             pump_promise_ref: Cell::new(None),
             js_sink_ref: bun_jsc::strong::Optional::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FileSink>(),
             closes_with_test_file: Cell::new(false),
+            signal_of_child: Cell::new(None),
         }
     }
 }
@@ -1363,6 +1498,7 @@ impl FileSink {
 impl FileSink {
     /// The JS pump finished: flush what it wrote and end. Does not ref or unref.
     fn handle_resolve_stream(&self, global_this: &JSGlobalObject) {
+        self.withhold_end_if_aborted();
         if let Some(stream) = self.pipe.stream() {
             stream.done();
         }

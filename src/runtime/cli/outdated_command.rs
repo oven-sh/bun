@@ -122,6 +122,7 @@ impl OutdatedCommand {
         Self::outdated_dispatch(&original_cwd, manager)
     }
 
+    #[optimize(size)]
     fn outdated_dispatch(original_cwd: &[u8], manager: &mut PackageManager) -> crate::Result<()> {
         let (workspace_pkg_ids, was_filtered) =
             if !manager.options.filter_patterns.is_empty() || manager.options.do_.recursive() {
@@ -233,6 +234,7 @@ impl OutdatedCommand {
 
     /// Finds the outdated dependencies of `workspace_pkg_ids` and sizes the
     /// table that lists them. `None` when there is nothing to list.
+    #[optimize(size)]
     fn collect_outdated(
         manager: &mut PackageManager,
         workspace_pkg_ids: &[PackageID],
@@ -372,6 +374,7 @@ impl OutdatedCommand {
         })
     }
 
+    #[optimize(size)]
     fn print_outdated_info_table<const ENABLE_ANSI_COLORS: bool>(
         manager: &mut PackageManager,
         outdated: &OutdatedTable,

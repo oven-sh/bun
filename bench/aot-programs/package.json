@@ -1,0 +1,29 @@
+{
+  "name": "aot-programs",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@msgpack/msgpack": "3.1.3",
+    "@noble/hashes": "2.4.0",
+    "acorn": "8.19.0",
+    "astring": "1.9.0",
+    "chess.js": "0.10.3",
+    "d3-force": "3.0.1",
+    "decimal.js": "10.6.0",
+    "diff": "9.0.0",
+    "graphql": "17.0.2",
+    "immutable": "5.2.1",
+    "jpeg-js": "0.4.4",
+    "lodash-es": "4.18.1",
+    "markdown-it": "15.0.3",
+    "minisearch": "7.2.0",
+    "pako": "3.0.2",
+    "papaparse": "5.7.0",
+    "parse5": "8.1.1",
+    "postcss": "8.5.34",
+    "preact": "10.29.8",
+    "preact-render-to-string": "6.8.1",
+    "rbush": "3.0.1",
+    "yaml": "2.9.1"
+  }
+}

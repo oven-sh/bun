@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/destroy.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f6725044ad4f72ea8329fcc94f5f615eaa3f9be7496a901a42e9ba946e4e91e0.
+// Written against that file with the SHA-256 867ceef5340d8dbe98cb4b5bc4118363c9068c5cdfdb7386269111b68a82d72c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -27,6 +27,13 @@ const enum Flag {
 }
 
 const { nextTick: originalNextTick, enqueueTick1 } = require("internal/process/next_tick_queue");
+const checkOwnerUnlessDestroyed = USES_THREADS
+  ? require("internal/threads").checkOwnerUnlessDestroyed
+  : (undefined as never);
+const takeLateCalls = USES_THREADS ? require("internal/threads").takeLateCalls : (undefined as never);
+const checkOwnerOrLeaveCallToIt = USES_THREADS
+  ? require("internal/threads").checkOwnerOrLeaveCallToIt
+  : (undefined as never);
 const ProcessNextTick = process.nextTick;
 
 const kDestroy = Symbol("kDestroy");
@@ -86,6 +93,12 @@ function checkError(err: Error | null | undefined, w: WritableState | undefined,
 // Backwards compat. cb() is undocumented and unused in core but
 // unfortunately might be used by modules.
 const destroy = function destroy(this: $Node.StreamWithState, err?: Error | null, cb?: $Node.ErrorCallback) {
+  if (USES_THREADS && checkOwnerUnlessDestroyed(this)) {
+    if (typeof cb === "function") cb();
+    return this;
+  }
+  if (USES_THREADS && !err && (this as any)?.$abortSignals)
+    err = require("internal/threads").errorForWithheldEnd(this) ?? err;
   const r: ReadableState | undefined = this._readableState;
   const w: WritableState | undefined = this._writableState;
   // With duplex streams we use the writable side for state.
@@ -98,6 +111,8 @@ const destroy = function destroy(this: $Node.StreamWithState, err?: Error | null
 
     return this;
   }
+
+  if (USES_THREADS) takeLateCalls(this);
 
   // We set destroyed to true before firing error callbacks in order
   // to make it re-entrance safe in case destroy() is called within callbacks
@@ -129,6 +144,7 @@ function _destroy(self: $Node.StreamWithState, err: Error | null | undefined, cb
   let called = false;
 
   function onDestroy(err?: Error | null) {
+    if (USES_THREADS && checkOwnerOrLeaveCallToIt(self, onDestroy, err)) return;
     if (called) {
       return;
     }
@@ -402,6 +418,7 @@ function constructNT(stream: $Node.StreamWithState) {
 
   try {
     stream._construct!(err => {
+      if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, onConstruct, err)) return;
       ProcessNextTick(onConstruct, err);
     });
   } catch (err) {
@@ -434,6 +451,7 @@ function destroyer(stream: $Node.AnyStream | null | undefined, err?: Error | nul
 
   // TODO: Remove isRequest branches.
   if (isServerRequest(stream)) {
+    if (USES_THREADS) require("internal/threads").checkGivenStream(stream);
     stream.socket = null;
     stream.destroy!(err);
   } else if (isRequest(stream)) {

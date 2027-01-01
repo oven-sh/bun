@@ -35,7 +35,7 @@ pub struct S3HttpDownloadStreamingTask {
 /// Shared by the HTTP thread, which stores results, and the JS thread, which consumes them.
 #[derive(Default)]
 struct Progress {
-    /// Owns the task. `None` while it is queued.
+    /// Owns the task. `None` while it is queued, and during `on_response_unlocked`.
     update: Option<OwnedConcurrentTask>,
     body: MutableString,
     request_error: Option<bun_http::Error>,
@@ -55,7 +55,12 @@ struct HttpThreadState {
 
 bun_jsc::impl_abort_handle_owner!(S3HttpDownloadStreamingTask, abort_handle, |this, _cause| {
     // SAFETY: trait contract — `this` is live (armed ⇒ not yet freed by `on_response`).
-    unsafe { (*this).abort() };
+    let this = unsafe { &*this };
+    this.abort();
+    // No other Thread can use its stream, so this one waits for the last update.
+    if VirtualMachine::get().is_ending_js_thread.get() && !this.is_cancelled.replace(true) {
+        this.poll_ref.ref_(bun_io::js_vm_ctx());
+    }
 });
 
 impl Taskable for S3HttpDownloadStreamingTask {
@@ -161,6 +166,9 @@ impl S3HttpDownloadStreamingTask {
 
     /// this is the task callback from the last task result and is always in the main thread
     pub(crate) fn on_response(self: AliasableBox<Self>) {
+        if bun_jsc::js_threads::enabled() {
+            return self.on_response_unlocked();
+        }
         // SAFETY: only this thread frees the task: at the end of this function, or in a later task.
         let this = unsafe { &*self.as_ptr() };
         let mut progress = this.progress.lock();
@@ -173,6 +181,33 @@ impl S3HttpDownloadStreamingTask {
         this.report_progress(&mut progress);
         drop(progress);
         drop(finished);
+    }
+
+    /// Script can wait for a Thread that needs the HTTP thread, so it runs without the lock.
+    #[inline(never)]
+    fn on_response_unlocked(self: AliasableBox<Self>) {
+        // SAFETY: only this thread frees the task: when this function returns, or in a later task.
+        let this = unsafe { &*self.as_ptr() };
+        let mut progress = this.progress.lock();
+        let mut taken = Progress {
+            update: None,
+            body: core::mem::take(&mut progress.body),
+            ..*progress
+        };
+        drop(progress);
+        this.report_progress(&mut taken);
+        if taken.is_done {
+            return;
+        }
+
+        let mut progress = this.progress.lock();
+        if progress.is_done || !progress.body.list.is_empty() {
+            drop(progress);
+            // A fast peer always has more, so timers and I/O go first.
+            (VirtualMachine::get().event_loop()).enqueue_task_after_yield(Task::new::<Self>(self));
+        } else {
+            progress.update = Some(self.into_concurrent_task());
+        }
     }
 
     fn into_concurrent_task(self: AliasableBox<Self>) -> OwnedConcurrentTask {

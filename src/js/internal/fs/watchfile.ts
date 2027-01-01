@@ -19,6 +19,7 @@ class StatWatcher extends EventEmitter {
 
   constructor(path: string, options: $Node.WatchFileOptions | undefined) {
     super();
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
     this._handle = fs.watchFile(path, options, this.#onChange.bind(this));
   }
 
@@ -30,6 +31,7 @@ class StatWatcher extends EventEmitter {
   start() {}
 
   stop() {
+    if (USES_THREADS) require("internal/threads").refuseOtherThreads(this, "A StatWatcher", "Call stop() there");
     if (!this._handle) return;
 
     process.nextTick(emitStop, this);
@@ -57,7 +59,12 @@ class StatWatcher extends EventEmitter {
 // graph's listener running on a watcher somebody else made.
 const realmStatWatchers = new Map<string, StatWatcher>();
 const graphStatWatchers = new WeakMap<object, Map<string, StatWatcher>>();
+function newStatWatchers() {
+  return new Map<string, StatWatcher>();
+}
 function statWatchersOfCaller(): Map<string, StatWatcher> {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread())
+    return require("internal/threads").ofThread(newStatWatchers);
   const graph = AsyncContextFrame.currentGraph();
   if (graph === undefined) return realmStatWatchers;
   let watchers = graphStatWatchers.get(graph);

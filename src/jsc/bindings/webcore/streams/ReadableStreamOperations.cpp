@@ -28,6 +28,7 @@
 #include "ObjectBindings.h"
 #include "VectorSizeLimit.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/IteratorOperations.h>
@@ -104,7 +105,7 @@ static JSReadableStreamReaderBase* teeReader(JSStreamTeeState* teeState)
 // carrying the current async context, without allocating a promise.
 static void queueReactionJob(JSC::VM& vm, JSGlobalObject* globalObject, JSFunction* handler, JSValue value, JSValue context)
 {
-    JSValue asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue asyncContext = globalObject->asyncContextData()->getInternalField(0);
     if (asyncContext.isEmpty())
         asyncContext = jsUndefined();
     QueuedTask task { nullptr, InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, handler, asyncContext, value, context };
@@ -474,7 +475,12 @@ JSPromise* readableStreamCancel(JSGlobalObject* globalObject, JSReadableStream* 
     readableStreamClearSourceBarriers(stream);
 
     auto* result = JSPromise::create(vm, globalObject->promiseStructure());
-    sourceCancelPromise->performPromiseThenWithContext(vm, globalObject, runtime->onReturnUndefined(), jsUndefined(), result, jsUndefined());
+    if (threadsEnabled()) [[unlikely]] {
+        // The handlers settle it. A derived promise could be settled by the thread that has sent them here.
+        auto* context = InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), result, stream);
+        sourceCancelPromise->performPromiseThenWithContext(vm, globalObject, runtime->onSourceCancelFulfilled(), runtime->onSourceCancelRejected(), jsUndefined(), context);
+    } else
+        sourceCancelPromise->performPromiseThenWithContext(vm, globalObject, runtime->onReturnUndefined(), jsUndefined(), result, jsUndefined());
     RETURN_IF_EXCEPTION(scope, nullptr);
     return result;
 }
@@ -1078,12 +1084,12 @@ void textDecodeReadRequestChunkSteps(JSGlobalObject* globalObject, JSReadableStr
     if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(chunk)) {
         if (!view->isDetached()) {
             bytes = view->span();
-            isShared = view->isShared();
+            isShared = Bun::hasRacyBytes(view);
         }
     } else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(chunk)) {
         if (buffer->impl() && !buffer->impl()->isDetached()) {
             bytes = buffer->impl()->span();
-            isShared = buffer->impl()->isShared();
+            isShared = Bun::hasRacyBytes(buffer->impl());
         }
     } else {
         auto* error = createTypeError(globalObject, "Body.textStream() received a chunk that is not a BufferSource"_s);
@@ -1600,6 +1606,20 @@ namespace WebCore {
 
 using namespace JSC;
 namespace Streams = Bun::WebStreams;
+
+JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onSourceCancelFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* context = uncheckedDowncast<InternalFieldTuple>(callFrame->argument(1));
+    uncheckedDowncast<JSPromise>(context->getInternalField(0))->fulfill(getVM(globalObject), jsUndefined());
+    return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onSourceCancelRejected, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* context = uncheckedDowncast<InternalFieldTuple>(callFrame->argument(1));
+    uncheckedDowncast<JSPromise>(context->getInternalField(0))->reject(getVM(globalObject), callFrame->argument(0));
+    return JSValue::encode(jsUndefined());
+}
 
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onFromIterablePullFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {

@@ -259,6 +259,8 @@ pub(super) fn promise<'a>(
     cx: &mut JsScope<'a>,
     start: impl FnOnce(&mut JsScope<'a>) -> Fallible<'a, Outcome<'a>>,
 ) -> JsResult<JSValue> {
+    // `start` runs getters, and a Thread that waits in one has to come back to the same context.
+    crate::js_threads::runner::will_use_event_loop();
     let caller = WeakDomContext::current(&cx.heap);
     let value = JSPromise::create(cx.global()).to_js();
     match start(cx) {

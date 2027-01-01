@@ -113,10 +113,14 @@ class JSCallback {
 const CString = ffi.CString;
 
 function toCString(v: number) {
+  if (USES_THREADS && typeof v === "string") return v;
   return v ? new CString(v) : null;
 }
 
-function FFIBuilder(params: unknown[], functionToCall: $Node.FFIFunction, name: string) {
+function FFIBuilder(params: unknown[], symbol: $Node.FFIFunction, name: string) {
+  const functionToCall: $Node.FFIFunction = USES_THREADS
+    ? $newCppFunction("JSFFICString.cpp", "jsReturningCString", 1)(symbol)
+    : symbol;
   // variadic arguments can be expensive
   // most FFI functions are going to be < 5 arguments
   // so we just inline it
@@ -163,8 +167,8 @@ function FFIBuilder(params: unknown[], functionToCall: $Node.FFIFunction, name: 
   Object.defineProperty(wrap, "name", {
     value: name,
   });
-  wrap.native = functionToCall;
-  wrap.ptr = functionToCall.ptr;
+  wrap.native = symbol;
+  wrap.ptr = symbol.ptr;
   return wrap;
 }
 
@@ -218,7 +222,7 @@ function cc(options) {
   if (!path) {
     throw new Error("cc() expects options.source to be the path of a C file, or an array of paths");
   }
-  if ($isJSArray(path)) {
+  if (USES_THREADS ? !$isProxyObject(path) && $isArray(path) : $isJSArray(path)) {
     for (let i = 0; i < path.length; i++) {
       path[i] = normalizePath(path[i]);
     }

@@ -152,6 +152,7 @@ cluster._setupWorker = function () {
 
 // `obj` is a net#Server or a dgram#Socket object.
 cluster._getServer = function (obj, options, cb) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("A port that the cluster shares");
   let address = options.address;
 
   // Resolve unix socket paths to absolute paths. An abstract name (leading NUL) isn't a path.
@@ -221,6 +222,7 @@ function closeUnwantedHandle(_errno: unknown, handle?: { close(): void } | null)
 
 // For a server that binds its own socket. `track` makes worker.disconnect() close it too.
 cluster._trackServer = function (server, bind) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("A port that the cluster shares");
   function track() {
     const handle = { [owner_symbol]: server, close: () => void handles.delete(handle) };
     handles.set(handle, handle);
@@ -386,6 +388,7 @@ function sendClose(key: string) {
 
 // Extend generic Worker with methods specific to worker processes.
 Worker.prototype.disconnect = function (this: ClusterWorker) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("A cluster worker", "Make the call there");
   if (this.state !== "disconnecting" && this.state !== "destroying") {
     this.state = "disconnecting";
     this._disconnect!();
@@ -428,6 +431,7 @@ Worker.prototype._disconnect = function (this: ClusterWorker, primaryInitiated?)
 };
 
 Worker.prototype.destroy = function (this: ClusterWorker) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("A cluster worker", "Make the call there");
   if (this.state === "destroying") return;
 
   this.exitedAfterDisconnect = true;

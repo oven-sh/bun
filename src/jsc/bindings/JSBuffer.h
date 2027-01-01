@@ -47,8 +47,11 @@ std::optional<size_t> byteLength(JSC::JSString* str, JSC::JSGlobalObject* lexica
 // RangeError `new ArrayBuffer(length)` would throw, and returns true.
 bool rejectBytesNoCopyAboveArrayBufferLimit(JSC::JSGlobalObject*, JSC::ThrowScope&, const void* bytes, size_t length, JSTypedArrayBytesDeallocator, void* deallocatorContext);
 
-// Null without a deallocator: to an ArrayBuffer that means the bytes are borrowed, so it never moves them.
+// For a deallocator of Bun's own, which is not null. See destructorForOwnBytes().
 JSC::ArrayBufferDestructorFunction destructorForBytesNoCopy(JSTypedArrayBytesDeallocator, void* deallocatorContext);
+
+// Null without a deallocator: to an ArrayBuffer that means the bytes are borrowed, so it never moves them.
+JSC::ArrayBufferDestructorFunction destructorForForeignBytes(JSTypedArrayBytesDeallocator, void* deallocatorContext);
 
 // Copies bytes out of a SharedArrayBuffer. Another thread can write to it between the UTF-8 decoders'
 // two passes, so they decode the copy. Throws OutOfMemoryError if the copy fails. (StringImplMalloc: the bytes of a caller lie among bytes.)

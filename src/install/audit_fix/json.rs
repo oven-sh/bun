@@ -5,6 +5,7 @@ use bun_core::fmt::push_json_string;
 
 use super::{EditSite, FixOutcome, FixPlan, PackageJsonEdit};
 
+#[optimize(size)]
 pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool) {
     let (fixed, remaining) = match outcome {
         Some(outcome) => (

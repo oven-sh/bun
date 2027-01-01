@@ -47,6 +47,8 @@ const matches = {
 
 export const URLPattern = b.class({
   rustPath: "crate::webcore::URLPattern",
+  threads: "any",
+  ownerMayMove: true,
   webIDL: true,
   construct: [
     { args: { input, options }, ...constructs },

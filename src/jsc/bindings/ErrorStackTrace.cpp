@@ -358,6 +358,9 @@ JSC::JSString* JSCStackFrame::functionName()
 {
     if (!m_functionName) {
         m_functionName = retrieveFunctionName();
+        // An anonymous default export has a private name. With threads, no JSString may hold a SymbolImpl.
+        if (JSC::threadsEnabled() && m_functionName.impl() && m_functionName.impl()->isSymbol()) [[unlikely]]
+            m_functionName = StringView(m_functionName).toString();
     }
 
     return jsString(this->m_vm, m_functionName.impl());
@@ -644,6 +647,7 @@ String functionName(JSC::VM& vm, JSC::JSObject* object)
     // end of a collection, where nothing may be allocated in the heap and no script may run, and a
     // stack must read the same whenever it is formatted, so nothing here or below does either.
     {
+        JSC::SharedCellLocker locker { JSC::threadsEnabled() && !vm.isCollectorBusyOnCurrentThread() ? object : nullptr };
         unsigned attributes;
         PropertyOffset offset = object->structure()->getConcurrently(JSC::Identifiers::nameAtom().impl(), attributes);
         if (offset != invalidOffset && !(attributes & (PropertyAttribute::Accessor | PropertyAttribute::CustomAccessorOrValue))) {
@@ -682,6 +686,12 @@ String functionName(JSC::VM& vm, JSC::JSObject* object)
     return functionName;
 }
 
+static String withNewKeyword(const String& name)
+{
+    String result = tryMakeString("new "_s, name);
+    return result.isNull() ? name : result;
+}
+
 #if ENABLE(AOT)
 static String compiledFunctionName(JSC::VM& vm, const JSC::StackFrame& frame)
 {
@@ -712,7 +722,7 @@ static String functionNameOfCompiledFrame(JSC::VM& vm, const JSC::StackFrame& fr
         functionName = sourceURL(vm, frame);
 
     if ((flags && (*flags & static_cast<unsigned int>(FunctionNameFlags::AddNewKeyword))) && frame.isConstructor() && !functionName.isEmpty())
-        return makeString("new "_s, functionName);
+        return withNewKeyword(functionName);
 
     return functionName;
 }
@@ -770,7 +780,7 @@ String functionName(JSC::VM& vm, const JSC::StackFrame& frame, unsigned int* fla
     }
 
     if ((flags && (*flags & static_cast<unsigned int>(FunctionNameFlags::AddNewKeyword))) && isConstructor && !functionName.isEmpty()) {
-        return makeString("new "_s, functionName);
+        return withNewKeyword(functionName);
     }
 
     return functionName;

@@ -1,5 +1,6 @@
 import type { GraphReading, SectionGraph } from "./graph.ts";
 import type { NamedBytes } from "./icu-data.ts";
+import type { OrderBlock } from "./order-blocks.ts";
 import type { Partition } from "./partition.ts";
 import type { OutputPolicy } from "./ranges.ts";
 
@@ -52,6 +53,8 @@ export interface SectionOrder {
   nodes: number[];
   // Object → section → index into `groups`.
   unnamed: Map<string, Map<string, number>>;
+  // ELF: what the command's order file lists.
+  blocks: OrderBlock[];
 }
 
 export interface LinkerFormat extends OutputPolicy {

@@ -2,6 +2,7 @@
 #include "root.h"
 
 #include <JavaScriptCore/BunFFI.h>
+#include <JavaScriptCore/FFICallHost.h>
 #include <JavaScriptCore/FFIConversions.h>
 #include <JavaScriptCore/FFISignature.h>
 #include <JavaScriptCore/FFIType.h>
@@ -13,8 +14,11 @@
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/JSCast.h>
 #include <JavaScriptCore/JSObject.h>
+#include <JavaScriptCore/ThreadRestriction.h>
 #include <wtf/text/MakeString.h>
 
+#include "BunClientData.h"
+#include "SharedNative.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 
@@ -97,11 +101,18 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(function));
 }
 
-// Of this thread's VM. One that is collected without `close()` stays counted: what it is for may still call it.
-static thread_local unsigned openThreadsafeCallbacks = 0;
+// Of a root VM and its Threads. One that is collected without `close()` stays counted: what it is for may still call it.
+static std::atomic<unsigned>& openThreadsafeCallbacks(JSC::VM& vm)
+{
+    return WebCore::clientData(vm.rootVM())->openThreadsafeFFICallbacks;
+}
 
 static void Bun__jscFFIThreadsafeDispatch(JSC::FFI::ThreadsafeInvocation& invocation)
 {
+    if (JSC::threadsEnabled() && invocation.callback()->owningVM().isThreadVM()) [[unlikely]] {
+        Bun::Bindgen::Owner owner { invocation.callback()->owningVM(), reinterpret_cast<uintptr_t>(invocation.embedderContext()) };
+        return Bun::postToOwner(owner, [protectedInvocation = Ref { invocation }] { JSC::FFI::runThreadsafeInvocation(protectedInvocation.get()); });
+    }
     static_assert(sizeof(WebCore::ScriptExecutionContextIdentifier) <= sizeof(void*));
     auto contextId = static_cast<WebCore::ScriptExecutionContextIdentifier>(reinterpret_cast<uintptr_t>(invocation.embedderContext()));
     WebCore::ScriptExecutionContext::postTaskTo(contextId, [protectedInvocation = Ref { invocation }](WebCore::ScriptExecutionContext&) mutable { JSC::FFI::runThreadsafeInvocation(protectedInvocation.get()); });
@@ -143,7 +154,10 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
     }
 
     void* embedderContext = nullptr;
-    if (threadsafe) {
+    if (threadsafe && vm.isThreadVM()) {
+        // The context of a Thread goes on to the next one.
+        embedderContext = reinterpret_cast<void*>(Bun::Bindgen::becomeOwnerThatTakesTasks(vm));
+    } else if (threadsafe) {
         auto* scriptExecutionContext = globalObject->scriptExecutionContext();
         if (!scriptExecutionContext) [[unlikely]] {
             JSC::throwTypeError(globalObject, scope, "bun:ffi: no script execution context for a threadsafe JSCallback"_s);
@@ -156,7 +170,7 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
     if (!callback)
         RELEASE_AND_RETURN(scope, {});
     if (threadsafe)
-        ++openThreadsafeCallbacks;
+        ++openThreadsafeCallbacks(vm);
 
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(callback));
 }
@@ -164,8 +178,9 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
 extern "C" void Bun__JSCFFICallbackClose(JSC::EncodedJSValue callbackValue)
 {
     if (auto* callback = dynamicDowncast<JSC::JSFFICallback>(JSC::JSValue::decode(callbackValue))) {
+        JSC::CellLocker locker { callback };
         if (callback->isThreadsafe() && !callback->isClosed())
-            --openThreadsafeCallbacks;
+            --openThreadsafeCallbacks(callback->vm());
         callback->close();
     }
 }
@@ -182,6 +197,14 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
     // writeSlotFromJSValue only runs JS to get `ptr` from an object, so read it here without running a getter.
     bool isPointer = type == JSC::FFI::Type::Pointer || type == JSC::FFI::Type::CString || type == JSC::FFI::Type::Function;
     if (auto* object = value.getObject(); isPointer && object && !object->inherits<JSC::JSArrayBuffer>() && !object->inherits<JSC::JSFFICallback>()) {
+        // Throws on another thread. getDirect() does not go through the method table.
+        if (JSC::isRestrictedToThread(object)) [[unlikely]] {
+            object->isExtensible(globalObject);
+            if (scope.exception()) {
+                *threw = true;
+                return 0;
+            }
+        }
         value = object->getDirect(vm, JSC::Identifier::fromString(vm, "ptr"_s));
         if (!value || !(value.isNumber() || value.isBigInt())) {
             JSC::throwTypeError(globalObject, scope, makeString("bun:ffi cannot convert argument to '"_s, JSC::FFI::name(type), '\'').impl());
@@ -209,13 +232,51 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
 
 #endif // defined(BUN_DISABLE_FFI)
 
+// Making the context stops the other threads, and one of them can detach a buffer first.
+// So Bun__FFI__jsValueToSlotSlow must find it made: its caller holds pointers into buffers that are not pinned yet.
+extern "C" void Bun__FFI__ensureContext([[maybe_unused]] JSC::JSGlobalObject* globalObject)
+{
+#if !defined(BUN_DISABLE_FFI)
+    globalObject->ffiContext();
+#endif
+}
+
+extern "C" JSC::EncodedJSValue Bun__FFI__CString__transcode(JSC::JSGlobalObject*, JSC::EncodedJSValue ptr, JSC::EncodedJSValue byteOffset, JSC::EncodedJSValue byteLength);
+
+// With threads, replaces the cstring result of a cc() function with its JSValue. It can point into a buffer, so no poll may come before the copy.
+extern "C" void Bun__FFI__encodeCString([[maybe_unused]] JSC::CallFrame* callFrame, [[maybe_unused]] JSC::EncodedJSValue* result)
+{
+#if !defined(BUN_DISABLE_FFI)
+    auto* globalObject = callFrame->jsCallee()->realm();
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    uintptr_t address = *result;
+    *result = JSC::JSValue::encode(address ? JSC::jsDoubleNumber(address) : JSC::jsNull());
+    RETURN_IF_EXCEPTION(scope, );
+    // A call of `.native` gives the address. See jsReturningCString().
+    JSC::JSValue receiver = callFrame->thisValue();
+    if (!address || !receiver.isSymbol() || !asSymbol(receiver)->uid().isPrivate())
+        return;
+    scope.release();
+    *result = Bun__FFI__CString__transcode(globalObject, *result, JSC::encodedJSUndefined(), JSC::encodedJSUndefined());
+#endif
+}
+
+extern "C" void Bun__FFI__callWithThreads([[maybe_unused]] JSC::CallFrame* callFrame, [[maybe_unused]] void (*invoke)(void*), [[maybe_unused]] void* call, [[maybe_unused]] JSC::EncodedJSValue* cstringResult)
+{
+#if !defined(BUN_DISABLE_FFI)
+    auto encodeResult = [&] { Bun__FFI__encodeCString(callFrame, cstringResult); };
+    ScopedLambda<void()> didReturn { encodeResult };
+    JSC::FFI::callWithThreads(callFrame, [&] { invoke(call); }, cstringResult ? &didReturn : nullptr);
+#endif
+}
+
 // Another thread can call one at any time, and none of them keeps the event loop alive.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__FFI__hasThreadsafeCallbacks()
 {
 #if defined(BUN_DISABLE_FFI)
     return false;
 #else
-    return openThreadsafeCallbacks;
+    return openThreadsafeCallbacks(defaultGlobalObject()->vm());
 #endif
 }
 

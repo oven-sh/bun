@@ -107,6 +107,7 @@ class BroadcastImpl {
   #cachedMinCursorConsumers = 0;
 
   constructor(options: ResolvedBroadcastOptions) {
+    if (USES_THREADS) require("internal/threads").keepToThisThread(this);
     this.#options = options;
     this[kOnBufferDrained] = null;
   }
@@ -132,6 +133,7 @@ class BroadcastImpl {
   }
 
   push(...args) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this, "A broadcast");
     const { transforms, options } = parsePullArgs(args);
     const rawConsumer = this.#createRawConsumer();
 
@@ -188,6 +190,7 @@ class BroadcastImpl {
         return {
           __proto__: null,
           next() {
+            if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(self, "A broadcast");
             if (state.detached) {
               if (self.#error) return Promise.reject(self.#error);
               return kDone;
@@ -223,11 +226,13 @@ class BroadcastImpl {
           },
 
           return() {
+            if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(self, "A broadcast");
             detach();
             return kDone;
           },
 
           throw() {
+            if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(self, "A broadcast");
             detach();
             return kDone;
           },
@@ -237,6 +242,7 @@ class BroadcastImpl {
   }
 
   cancel(reason?) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this, "A broadcast");
     if (this.#cancelled) return;
     this.#cancelled = true;
     this.#ended = true; // Prevents [kAbort]() from redundantly iterating consumers
@@ -458,6 +464,7 @@ class BroadcastWriter {
   // The drainable protocol works with Stream.ondrain to provide a notification
   // when the writer can accept more data after being backpressured.
   [drainableProtocol]() {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     const desired = this.desiredSize;
     if (desired === null) return null;
     if (desired > 0) return Promise.resolve(true);
@@ -483,6 +490,7 @@ class BroadcastWriter {
   }
 
   write(chunk: Uint8Array | string, options?: WriteOptions) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     // Fast path: no signal, writer open, buffer has space
     if (this.#canUseWriteFastPath(options)) {
       const converted = toUint8Array(chunk);
@@ -494,6 +502,7 @@ class BroadcastWriter {
   }
 
   writev(chunks: Array<Uint8Array | string>, options?: WriteOptions) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     if (!Array.isArray(chunks)) {
       throw $ERR_INVALID_ARG_TYPE("chunks", "Array", chunks);
     }
@@ -545,6 +554,7 @@ class BroadcastWriter {
   }
 
   writeSync(chunk: Uint8Array | string) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     if (this.#isClosedOrAborted()) return false;
     if (!this.#broadcast[kCanWrite]()) return false;
     const converted = toUint8Array(chunk);
@@ -556,6 +566,7 @@ class BroadcastWriter {
   }
 
   writevSync(chunks: Array<Uint8Array | string>) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     if (!Array.isArray(chunks)) {
       throw $ERR_INVALID_ARG_TYPE("chunks", "Array", chunks);
     }
@@ -573,6 +584,7 @@ class BroadcastWriter {
 
   // end() is synchronous internally - signal accepted for interface compliance.
   end(_options) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     if (this.#isClosed()) return this.#closed;
     this.#closed = Promise.resolve(this.#totalBytes);
     this.#broadcast[kEnd]();
@@ -581,6 +593,7 @@ class BroadcastWriter {
   }
 
   endSync() {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     if (this.#closed) return this.#totalBytes;
     this.#closed = Promise.resolve(this.#totalBytes);
     this.#broadcast[kEnd]();
@@ -589,6 +602,7 @@ class BroadcastWriter {
   }
 
   fail(reason?) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     if (this.#isClosedOrAborted()) return;
     this.#aborted = true;
     this.#closed = Promise.resolve(this.#totalBytes);
@@ -762,7 +776,7 @@ const Broadcast = {
       const w = result.writer;
       try {
         if (isAsyncIterable(input)) {
-          for await (const chunks of input) {
+          for await (const chunks of USES_THREADS ? require("internal/threads").iterateHere(input) : input) {
             signal?.throwIfAborted();
             if (Array.isArray(chunks)) {
               if (!w.writevSync(chunks)) {

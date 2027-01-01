@@ -41,6 +41,8 @@ const cached = { cache: true, passThis: true, capability: "heap", throws: true }
 
 export const CryptoKey = b.class({
   rustPath: "crate::webcore::CryptoKey",
+  threads: "any",
+  ownerMayMove: true,
   webIDL: true,
   outlivesFeature: true,
   estimatedSize: true,
@@ -89,6 +91,8 @@ export const supports = b.fn({
 
 export const SubtleCrypto = b.class({
   rustPath: "crate::webcore::SubtleCrypto",
+  threads: "any",
+  ownerMayMove: true,
   webIDL: true,
   outlivesFeature: true,
   construct: "illegal",

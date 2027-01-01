@@ -88,3 +88,10 @@ fn shared_round_trip() {
     assert_eq!(label.text(), "ab");
     assert!(label.starts_with("a"));
 }
+
+#[test]
+fn handles_have_no_padding() {
+    let owner = size_of::<*mut ()>();
+    assert_eq!(size_of::<Shape>(), size_of::<ShapeKind>() + owner);
+    assert_eq!(size_of::<Label>(), size_of::<LabelKind>() + owner);
+}

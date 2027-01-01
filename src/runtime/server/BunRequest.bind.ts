@@ -2,7 +2,7 @@ import * as b from "../../codegen/bindgen-lib.ts";
 import { CookieMap } from "../webcore/Cookie.bind.ts";
 import { Request } from "../webcore/response.bind.ts";
 
-const accessor = { invalidThis: "undefined", passThis: true } as const;
+const accessor = { invalidThis: "undefined", passThis: true, threads: "any" } as const;
 
 /** What a handler of the `routes` option of `Bun.serve()` gets. */
 export const BunRequest = b.class({

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 86a6fe21060c1ef1770437dfaf872060318fff1e7d0486f8de4a913ffc9d2eae.
+// Written against that file with the SHA-256 5989f668b494f29ee5867213061604a89efebfee4b57d1b4610129260bee455a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const FFIType = {
   "0": 0,
@@ -112,10 +112,14 @@ class JSCallback {
 const CString = ffi.CString;
 
 function toCString(v: number) {
+  if (USES_THREADS && typeof v === "string") return v;
   return v ? new CString(v) : null;
 }
 
-function FFIBuilder(params: unknown[], functionToCall: $Node.FFIFunction, name: string) {
+function FFIBuilder(params: unknown[], symbol: $Node.FFIFunction, name: string) {
+  const functionToCall: $Node.FFIFunction = USES_THREADS
+    ? $newCppFunction("JSFFICString.cpp", "jsReturningCString", 1)(symbol)
+    : symbol;
   // variadic arguments can be expensive
   // most FFI functions are going to be < 5 arguments
   // so we just inline it
@@ -162,8 +166,8 @@ function FFIBuilder(params: unknown[], functionToCall: $Node.FFIFunction, name: 
   Object.defineProperty(wrap, "name", {
     value: name,
   });
-  wrap.native = functionToCall;
-  wrap.ptr = functionToCall.ptr;
+  wrap.native = symbol;
+  wrap.ptr = symbol.ptr;
   return wrap;
 }
 
@@ -216,7 +220,7 @@ function cc(options) {
   if (!path) {
     throw new Error("cc() expects options.source to be the path of a C file, or an array of paths");
   }
-  if ($isJSArray(path)) {
+  if (USES_THREADS ? !$isProxyObject(path) && $isArray(path) : $isJSArray(path)) {
     for (let i = 0; i < path.length; i++) {
       path[i] = normalizePath(path[i]);
     }

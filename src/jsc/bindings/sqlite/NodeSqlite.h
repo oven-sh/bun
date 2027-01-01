@@ -138,6 +138,7 @@ public:
     void closeInternal(bool mayCallScript = true);
 
     sqlite3* connection() const { return m_db.get(); }
+    sqlite3* connectionEvenIfClosing() const { return m_db ? m_db.get() : m_deferredClose.get(); }
     bool isOpen() const { return !!m_db; }
 
     // close() and deserialize() finalize the StatementSyncs of this connection, as Node does. Not
@@ -177,6 +178,8 @@ public:
     // collectable (Node stores the callback in an internal field on the
     // wrapper object for the same reason).
     JSC::WriteBarrier<JSC::JSObject> m_authorizer;
+    // It has had an authorizer, or it is a Thread's.
+    bool m_mayOrphanStatements { false };
     JSC::WriteBarrier<JSNodeSqliteLimits> m_limits;
 
     SqliteCallbackRoots m_callbacks;

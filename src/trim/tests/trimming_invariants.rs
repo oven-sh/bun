@@ -703,6 +703,12 @@ fn check_plan(
             if !can_enter_test_runner {
                 entered_by_programs.subtract(&FeatureSet::from_features(&[Feature::Test]));
             }
+            let has_command_line = (Feature::all_entered_from(EnteredFrom::CommandLine).iter())
+                .filter(|feature| !request.remove_internal.contains(feature))
+                .any(|feature| seed.contains(feature));
+            if !has_command_line && !used.has_cause(UnseenCodeCause::ReportMissing) {
+                entered_by_programs.subtract(&FeatureSet::from_features(&[Feature::Threads]));
+            }
         }
         seed.union_with(&entered_by_programs);
     }
@@ -710,6 +716,7 @@ fn check_plan(
     let mut retained = close_over_followed_edges(table, seed, removed);
     if retained.contains(Feature::AotCompiler) && !removed.contains(&Feature::AotCompiler) {
         retained.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
+        retained.insert(Feature::Threads);
         retained = close_over_followed_edges(table, retained, removed);
     }
     for feature in Feature::ALL.iter().copied() {

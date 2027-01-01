@@ -175,6 +175,7 @@ Interface.prototype.question = function question(
   options?: QuestionOptions | QuestionCallback | null,
   cb?: QuestionCallback,
 ) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A readline interface");
   cb = typeof options === "function" ? options : cb;
   if (options === null || typeof options !== "object") {
     options = kEmptyObject as QuestionOptions;
@@ -214,6 +215,7 @@ Interface.prototype.question[kCustomPromisifiedSymbol] = function question(
     options = kEmptyObject as QuestionOptions;
   }
 
+  if (USES_THREADS) require("internal/threads").followSignal(options.signal);
   if (options.signal?.aborted) {
     return PromiseReject(new AbortError(undefined, { cause: options.signal.reason }));
   }

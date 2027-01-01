@@ -1,9 +1,13 @@
+#pragma once
+
 #include "root.h"
 #include "headers-handwritten.h"
 
 #include "JavaScriptCore/JSCInlines.h"
 #include "BunClientData.h"
 #include <JavaScriptCore/JSInternalFieldObjectImpl.h>
+
+#include "ZigGlobalObject.h"
 
 namespace Bun {
 using namespace JSC;
@@ -18,13 +22,22 @@ public:
     static JSNextTickQueue* create(JSC::JSGlobalObject* globalObject);
     static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
+    // Null before the first use. A thread that `new Thread` started keeps its own next to its async context, and ends with it.
+    static JSNextTickQueue* ofCurrentThread(Zig::GlobalObject* globalObject)
+    {
+        if (auto* state = globalObject->threadRealmState()) [[unlikely]]
+            return ofSpawnedThread(*state);
+        return globalObject->m_nextTickQueue.get();
+    }
+    static JSNextTickQueue* ofSpawnedThread(JSC::ThreadRealmState&);
+
     DECLARE_EXPORT_INFO;
     DECLARE_VISIT_CHILDREN;
 
     JSNextTickQueue(JSC::VM&, JSC::Structure*);
     void finishCreation(JSC::VM&);
 
-    // Field 0 is the scheduled flag: 1 from process.nextTick(), 0 from processTicksAndRejections when the queue is empty. Another encoding of zero reads as not empty, which only costs a call into JS.
+    // Field 0 is the scheduled flag: 1 from process.nextTick(), 0 from processTicksAndRejections when the queue is empty. Another encoding of zero reads as not empty, which costs a call into JS and keeps a Thread from sleeping.
     bool isEmpty()
     {
         JSValue scheduled = internalField(0).get();

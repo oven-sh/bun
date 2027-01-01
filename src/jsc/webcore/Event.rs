@@ -1,6 +1,6 @@
 //! https://dom.spec.whatwg.org/#interface-event
 
-use core::cell::Cell;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsStructure, JsWrapper, Result, to_js};
 use crate::generated_bindgen::event::{EventInit, EventName, js_Event as js};
@@ -25,7 +25,8 @@ const STOPPED: Flags = Flags::PROPAGATION_STOPPED.union(Flags::IMMEDIATE_PROPAGA
 const AT_TARGET: u16 = 2;
 
 pub struct Event {
-    flags: Cell<Flags>,
+    /// Only the thread of the event changes them.
+    flags: AtomicU16,
 }
 
 pub(crate) type EventType<'a> = JsLocal<'a, JSAtomString>;
@@ -38,14 +39,14 @@ impl Event {
         flags.set(Flags::CANCELABLE, cancelable);
         flags.set(Flags::COMPOSED, composed);
         Self {
-            flags: Cell::new(flags),
+            flags: AtomicU16::new(flags.bits()),
         }
     }
 
     /// For one that native code fires.
     pub(super) fn trusted() -> Self {
         Self {
-            flags: Cell::new(Flags::TRUSTED),
+            flags: AtomicU16::new(Flags::TRUSTED.bits()),
         }
     }
 
@@ -61,14 +62,27 @@ impl Event {
         js::set_type(this, heap, kind);
     }
 
+    fn check_owner<'a>(this: JsWrapper<'a, Self>, heap: &JsHeap<'a>) -> Result<'a, ()> {
+        if this.to_js().belongs_to_another_thread() {
+            let class = bstr::BStr::new(this.to_js().get_class_info_name().unwrap_or(b"Event"));
+            let message = format!("This {class} belongs to another thread");
+            return Err(heap.concurrent_access_error(&message));
+        }
+        Ok(())
+    }
+
+    fn flags(&self) -> Flags {
+        Flags::from_bits_retain(self.flags.load(Ordering::Relaxed))
+    }
+
     fn has(&self, any_of: Flags) -> bool {
-        self.flags.get().intersects(any_of)
+        self.flags().intersects(any_of)
     }
 
     fn set(&self, flags: Flags, value: bool) {
-        let mut all = self.flags.get();
+        let mut all = self.flags();
         all.set(flags, value);
-        self.flags.set(all);
+        self.flags.store(all.bits(), Ordering::Relaxed);
     }
 
     pub(crate) fn kind<'a>(this: JsWrapper<'a, Self>, heap: &JsHeap<'a>) -> EventType<'a> {
@@ -134,14 +148,25 @@ impl Event {
         }
     }
 
-    pub(crate) fn get_cancel_bubble(&self) -> bool {
-        self.has(STOPPED)
+    pub(crate) fn get_cancel_bubble<'a>(
+        &self,
+        _: JsWrapper<'a, Self>,
+        _: &JsHeap<'a>,
+    ) -> Result<'a, bool> {
+        Ok(self.has(STOPPED))
     }
 
-    pub(crate) fn set_cancel_bubble(&self, cancel: bool) {
+    pub(crate) fn set_cancel_bubble<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        cancel: bool,
+    ) -> Result<'a, ()> {
+        Self::check_owner(this, heap)?;
         if cancel {
             self.stop_propagation();
         }
+        Ok(())
     }
 
     pub(crate) fn get_bubbles(&self) -> bool {
@@ -164,14 +189,25 @@ impl Event {
         0.0
     }
 
-    pub(crate) fn get_return_value(&self) -> bool {
-        !self.has(Flags::CANCELED)
+    pub(crate) fn get_return_value<'a>(
+        &self,
+        _: JsWrapper<'a, Self>,
+        _: &JsHeap<'a>,
+    ) -> Result<'a, bool> {
+        Ok(!self.has(Flags::CANCELED))
     }
 
-    pub(crate) fn set_return_value(&self, value: bool) {
+    pub(crate) fn set_return_value<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        value: bool,
+    ) -> Result<'a, ()> {
+        Self::check_owner(this, heap)?;
         if !value {
             self.prevent_default();
         }
+        Ok(())
     }
 
     pub(crate) fn composed_path<'a>(

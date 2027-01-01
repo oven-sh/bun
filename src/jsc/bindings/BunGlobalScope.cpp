@@ -3,6 +3,7 @@
 #include "ZigGlobalObject.h"
 #include "BunGlobalScope.h"
 #include "JavaScriptCore/VM.h"
+#include "JavaScriptCore/VMGroup.h"
 #include "JavaScriptCore/VMTraps.h"
 #include "JavaScriptCore/VMTrapsInlines.h"
 #include "JavaScriptCore/TypeError.h"
@@ -15,6 +16,13 @@ using namespace JSC;
 bool GlobalScope::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
 {
     VM& vm = globalObject->vm();
+    // Another thread could close a cycle between the check and the two stores.
+    if (threadsEnabled() && !vm.group()->currentThreadHasStoppedOthers()) [[unlikely]] {
+        bool didSet = false;
+        vm.group()->runWithOtherThreadsStopped(vm, [&] { didSet = setPrototype(object, globalObject, prototype, shouldThrowIfCantSet); });
+        return didSet;
+    }
+
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* proxy = uncheckedDowncast<GlobalScope>(object)->globalThis();
 

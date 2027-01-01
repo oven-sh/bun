@@ -559,7 +559,7 @@ Bun lazily resolves and loads each plugin and uses them to bundle your routes.
 
 ## Inline Environment Variables
 
-Bun can replace `process.env.*` references in your frontend JavaScript and TypeScript with their values at build time. Configure the `env` option in your `bunfig.toml`:
+Bun can replace `process.env.*` and `import.meta.env.*` references in your frontend JavaScript and TypeScript with their values at build time. Configure the `env` option in your `bunfig.toml`:
 
 ```toml title="bunfig.toml" icon="settings"
 [serve.static]
@@ -569,11 +569,14 @@ env = "PUBLIC_*"  # only inline env vars starting with PUBLIC_ (recommended)
 ```
 
 <Note>
-  Bun only replaces literal `process.env.FOO` references, not `import.meta.env` or indirect access like `const env =
+  Bun only replaces literal `process.env.FOO` and `import.meta.env.FOO` references, not indirect access like `const env =
   process.env; env.FOO`.
 
-If an environment variable is not set, you may see runtime errors like `ReferenceError: process
-  is not defined` in the browser.
+If an environment variable is not set, `import.meta.env.FOO` is `undefined`, and `process.env.FOO` can throw an error like
+`ReferenceError: process is not defined` in the browser.
+
+A `define` for `import.meta.env` wins over `env`. A `define` for `process.env.FOO` also keeps the variable out of
+`import.meta.env.FOO`, and one for all of `process.env` keeps every variable out of `import.meta.env`.
 
 </Note>
 

@@ -2,8 +2,6 @@
 #include "NodeCryptoJob.h"
 #include "NodeValidator.h"
 #include "CryptoUtil.h"
-#include "JSCryptoKey.h"
-#include "CryptoKey.h"
 #include "JSBuffer.h"
 #include "ErrorCode.h"
 #include "BunString.h"
@@ -114,7 +112,7 @@ KeyObject prepareKey(JSGlobalObject* globalObject, ThrowScope& scope, JSValue ke
         BufferEncodingType encoding = BufferEncodingType::utf8;
         JSValue buffer = JSValue::decode(WebCore::constructFromEncoding(globalObject, keyView, encoding));
         RETURN_IF_EXCEPTION(scope, {});
-        auto* view = dynamicDowncast<JSC::JSArrayBufferView>(buffer);
+        DecodedKey view { dynamicDowncast<JSC::JSArrayBufferView>(buffer) };
 
         auto copy = copyArgumentBytes(globalObject, scope, view->span(), "key"_s);
         if (!copy) return {};

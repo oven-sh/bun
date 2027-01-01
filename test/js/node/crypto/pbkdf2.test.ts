@@ -415,3 +415,26 @@ test("pbkdf2 reports its arguments as Node does", () => {
     );
   }
 });
+
+describe.each([
+  ["pbkdf2", it => [it, it, 1, 16, "sha256"]],
+  ["scrypt", it => [it, it, 16, { N: 2, r: 1 }]],
+  [
+    "argon2",
+    it => [
+      "argon2id",
+      { message: it, secret: it, nonce: "12345678", parallelism: 1, tagLength: 16, memory: 8, passes: 1 },
+    ],
+  ],
+] as [string, (it: string | Buffer) => unknown[]][])("%s", (name, argumentsFor) => {
+  test.each(["", "a\0b", "caf\xe9", "\u9375\u{1f511}", "a\ud800", "\udc00b"])("reads %j as UTF-8", async text => {
+    const [derive, deriveSync, bytes] = [promisify(crypto[name]), crypto[`${name}Sync`], Buffer.from(text)];
+    const expected = deriveSync(...argumentsFor(bytes));
+    expect([
+      deriveSync(...argumentsFor(text)),
+      await derive(...argumentsFor(text)),
+      await derive(...argumentsFor(bytes)),
+    ]).toEqual([expected, expected, expected]);
+    expect(bytes).toEqual(Buffer.from(text));
+  });
+});

@@ -1,7 +1,18 @@
 import type { Server, Subprocess } from "bun";
 import { describe, expect, test } from "bun:test";
 import { writeFileSync } from "fs";
-import { bunEnv, bunExe, bunRun, forEachLine, isDebug, isLinux, isWindows, tempDir, tempDirWithFiles } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  forEachLine,
+  isDebug,
+  isLinux,
+  isWindows,
+  nodeExe,
+  tempDir,
+  tempDirWithFiles,
+} from "harness";
 import { join } from "path";
 
 function replaceHash(html: string) {
@@ -2633,5 +2644,256 @@ describe.concurrent("bunfig [serve.static] cssTarget", () => {
       stderr: expect.stringContaining(message),
       exitCode: 1,
     });
+  });
+});
+
+describe("import.meta.env in a page", () => {
+  const reads = {
+    named: "import.meta.env.BUN_PUBLIC_NAMED",
+    notNamed: "import.meta.env.NOT_NAMED",
+    notSet: "import.meta.env.NOT_SET",
+    notSetProperty: "(() => { try { return import.meta.env.NOT_SET.length; } catch (e) { return e.name; } })()",
+    computed: 'import.meta.env["NOT" + "_SET"]',
+    mode: "import.meta.env.MODE",
+    fallback: 'import.meta.env?.NOT_SET ?? "fallback"',
+    guard: 'typeof import.meta.env === "undefined" ? "no env" : import.meta.env.NOT_SET',
+  };
+
+  async function read(development: string, env?: string, app?: string, define = "") {
+    using dir = tempDir("html-import-meta-env", {
+      "index.html": `<!DOCTYPE html><html><body><script type="module" src="./app.ts"></script></body></html>`,
+      "app.ts":
+        app ??
+        Object.entries(reads)
+          .map(([name, code]) => `console.log(${JSON.stringify(name)}, ${code});`)
+          .join("\n"),
+      "bunfig.toml": env ? `[serve.static]\nenv = ${JSON.stringify(env)}\n${define}\n` : "",
+      "serve.ts": `
+        import index from "./index.html";
+        using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        const script = await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url));
+        process.stdout.write(await script.text());
+      `,
+    });
+    await using server = Bun.spawn({
+      cmd: [bunExe(), "serve.ts"],
+      env: { ...bunEnv, NODE_ENV: undefined, BUN_PUBLIC_NAMED: "named value", NOT_NAMED: "secret", MODE: "staging" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [script, exitCode] = await Promise.all([server.stdout.text(), server.exited]);
+    expect(script).not.toContain("secret");
+    expect(exitCode).toBe(0);
+    return script;
+  }
+
+  async function run(script: string) {
+    using dir = tempDir("html-import-meta-env-run", {
+      "page.mjs": "delete import.meta.env;\n" + script.replace(/^\/\/# .*$/gm, ""),
+    });
+    await using page = Bun.spawn({
+      cmd: [nodeExe() ?? bunExe(), "page.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([page.stdout.text(), page.stderr.text(), page.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return stdout;
+  }
+
+  const definesOwn = [
+    ["import.meta.env", "globalThis.ownEnv"],
+    ["import.meta", "globalThis.ownMeta"],
+  ];
+  const readsOwn = `
+    globalThis.ownEnv = { BUN_PUBLIC_NAMED: "own value" };
+    globalThis.ownMeta = { env: globalThis.ownEnv };
+    console.log(import.meta.env.BUN_PUBLIC_NAMED, import.meta.env.NOT_SET, process.env.BUN_PUBLIC_NAMED);
+  `;
+
+  for (const [development, mode] of [
+    ["false", "production"],
+    ["{ hmr: false }", "development"],
+  ]) {
+    test.concurrent.each([
+      [undefined, "undefined"],
+      ["BUN_PUBLIC_*", "named value"],
+    ])(`development: ${development}, env: %p`, async (env, named) => {
+      expect(await run(await read(development, env))).toBe(
+        [
+          `named ${named}`,
+          "notNamed undefined",
+          "notSet undefined",
+          "notSetProperty TypeError",
+          "computed undefined",
+          `mode ${mode}`,
+          "fallback fallback",
+          "guard no env",
+          "",
+        ].join("\n"),
+      );
+    });
+
+    test.concurrent.each(definesOwn)(
+      `development: ${development}, a define for %s wins over env`,
+      async (name, value) => {
+        const script = await read(development, "BUN_PUBLIC_*", readsOwn, `define = { "${name}" = "${value}" }`);
+        expect(await run(script)).toBe("own value undefined named value\n");
+      },
+    );
+  }
+
+  test.concurrent.each(definesOwn)("development: true, a define for %s wins over env", async (name, value) => {
+    const script = await read("true", "BUN_PUBLIC_*", readsOwn, `define = { "${name}" = "${value}" }`);
+    const env = name === "import.meta" ? `${value}.env` : value;
+    expect(script).toContain(`console.log(${env}.BUN_PUBLIC_NAMED, ${env}.NOT_SET, "named value")`);
+  });
+
+  describe("a define keeps a variable out of the page", () => {
+    const hidden = "value of the server";
+    const app = `
+      import "./other";
+      console.log(import.meta.env.BUN_PUBLIC_HIDDEN, import.meta.env?.BUN_PUBLIC_HIDDEN);
+      console.log(import.meta.env["BUN_PUBLIC_HIDDEN"], import.meta["env"].BUN_PUBLIC_HIDDEN);
+      console.log(import.meta.env["BUN_PUBLIC_HIDDEN.WITH_DOT"]);
+      console.log(import.meta.env);
+    `;
+    const other = `
+      const { BUN_PUBLIC_HIDDEN } = import.meta.env ?? {};
+      console.log(BUN_PUBLIC_HIDDEN, import.meta.env.BUN_PUBLIC_HIDDEN);
+    `;
+
+    // The page, its scripts and their source maps
+    async function textOfPage(development: string, env: string, define: Record<string, string>, app: string) {
+      const defines = Object.entries(define).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`);
+      using dir = tempDir("html-define-hides-env", {
+        "index.html": `<!DOCTYPE html><html><body>
+          <script type="module" src="./app.ts"></script>
+          <script type="module" src="./second.ts"></script>
+        </body></html>`,
+        "app.ts": app,
+        "other.ts": other,
+        "second.ts": `console.log("second", import.meta.env.BUN_PUBLIC_HIDDEN);`,
+        "bunfig.toml": `[serve.static]\nenv = ${JSON.stringify(env)}\ndefine = { ${defines.join(", ")} }\n`,
+        "serve.ts": `
+          import index from "./index.html";
+          using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+          const html = await (await fetch(server.url)).text();
+          let scripts = "", maps = "";
+          for (const [, src] of html.matchAll(/src="([^"]+\\.js)"/g)) {
+            const url = new URL(src, server.url);
+            const script = await (await fetch(url)).text();
+            scripts += script;
+            for (const [, map] of script.matchAll(/^\\/\\/# sourceMappingURL=(\\S+)/gm)) {
+              maps += await (await fetch(new URL(map, url))).text();
+            }
+          }
+          process.stdout.write(JSON.stringify({ html, scripts, maps }));
+        `,
+      });
+      await using server = Bun.spawn({
+        cmd: [bunExe(), "serve.ts"],
+        env: {
+          ...bunEnv,
+          NODE_ENV: undefined,
+          BUN_PUBLIC_HIDDEN: hidden,
+          "BUN_PUBLIC_HIDDEN.WITH_DOT": hidden,
+          BUN_PUBLIC_NAMED: "named value",
+        },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([server.stdout.text(), server.exited]);
+      expect(exitCode).toBe(0);
+      const { html, scripts, maps } = JSON.parse(stdout);
+      expect(scripts).toContain("second");
+      if (development !== "false") expect(maps).toContain("BUN_PUBLIC_HIDDEN");
+      return html + scripts + maps;
+    }
+
+    const forOne = [
+      "process.env.BUN_PUBLIC_HIDDEN",
+      'process.env["BUN_PUBLIC_HIDDEN"]',
+      'process["env"].BUN_PUBLIC_HIDDEN',
+      "import.meta.env.BUN_PUBLIC_HIDDEN",
+      'import.meta.env["BUN_PUBLIC_HIDDEN"]',
+    ];
+    const forAll = ["process.env", 'process["env"]', "import.meta.env", 'import.meta["env"]', "import.meta"];
+    const readsNamed = "\nconsole.log(import.meta.env.BUN_PUBLIC_NAMED);";
+
+    describe.each(["false", "{ hmr: false }", "true"])("development: %s", development => {
+      test.concurrent.each(forOne)("%s", async key => {
+        const text = await textOfPage(development, "inline", { [key]: '"of the project"' }, app + readsNamed);
+        expect(text).not.toContain(hidden);
+        expect(text).toContain("named value");
+      });
+
+      test.concurrent.each(forAll)("%s", async key => {
+        const text = await textOfPage(development, "inline", { [key]: "globalThis.own" }, app + readsNamed);
+        expect(text).not.toContain(hidden);
+        expect(text).not.toContain("named value");
+      });
+
+      test.concurrent.each([
+        ["process.env.BUN_PUBLIC_HIDDEN", "undefined"],
+        ["process.env", "{}"],
+      ])("%s as %s, with a prefix", async (key, value) => {
+        expect(await textOfPage(development, "BUN_PUBLIC_*", { [key]: value }, app)).not.toContain(hidden);
+      });
+
+      test.concurrent("a variable with a dot in its name", async () => {
+        const app = `console.log(import.meta.env["BUN_PUBLIC_HIDDEN.WITH_DOT"], process.env.BUN_PUBLIC_HIDDEN.WITH_DOT);`;
+        const keys = ["process.env.BUN_PUBLIC_HIDDEN.WITH_DOT", 'process.env["BUN_PUBLIC_HIDDEN.WITH_DOT"]'];
+        const texts = keys.map(key =>
+          textOfPage(development, "inline", { [key]: '"of the project"', "process.env.BUN_PUBLIC_HIDDEN": "0" }, app),
+        );
+        for (const text of await Promise.all(texts)) expect(text).not.toContain(hidden);
+      });
+
+      test.concurrent("one for each name", async () => {
+        const app = `console.log(import.meta.env.BUN_PUBLIC_HIDDEN, process.env.BUN_PUBLIC_HIDDEN);`;
+        const define = {
+          "import.meta.env.BUN_PUBLIC_HIDDEN": '"own of import.meta"',
+          "process.env.BUN_PUBLIC_HIDDEN": '"own of process"',
+        };
+        const text = await textOfPage(development, "inline", define, app);
+        expect(text).not.toContain(hidden);
+        expect(text).toMatch(/"own of import\.meta", ?"own of process"/);
+      });
+
+      test.concurrent("the variable is there without one", async () => {
+        const app = `console.log(import.meta.env.BUN_PUBLIC_HIDDEN, process.env.BUN_PUBLIC_HIDDEN);`;
+        const define = { "process.env.BUN_PUBLIC_NAMED": '"of the project"' };
+        expect(await textOfPage(development, "inline", define, app)).toMatch(
+          /"value of the server", ?"value of the server"/,
+        );
+      });
+    });
+  });
+
+  test.concurrent("development: true", async () => {
+    const script = await read("true", "BUN_PUBLIC_*");
+    expect(script).toContain('"named", "named value"');
+    expect(script).toContain('"notNamed", hmr.importMeta.env?.NOT_NAMED');
+    expect(script).toContain("(hmr.importMeta.env?.NOT_SET).length");
+    expect(script).toContain('"mode", "development"');
+    expect(script).toContain('typeof hmr.importMeta.env === "undefined"');
+  });
+
+  test.concurrent("a page can assign its own", async () => {
+    const app = `
+      import.meta.env ??= {};
+      import.meta.env.OWN = "own";
+      console.log(import.meta.env.OWN, import.meta.env.NOT_SET);
+      delete import.meta.env.OWN;
+      console.log(import.meta.env.OWN);
+    `;
+    expect(await run(await read("false", undefined, app))).toBe("own undefined\nundefined\n");
   });
 });

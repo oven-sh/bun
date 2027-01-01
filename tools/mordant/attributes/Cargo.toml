@@ -1,0 +1,13 @@
+[package]
+name = "mordant_attributes"
+version = "0.1.0"
+description = "The attribute macros of cargo mordant prove"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+proc-macro = true
+
+[dev-dependencies]
+mordant_ghost = { path = "../ghost" }

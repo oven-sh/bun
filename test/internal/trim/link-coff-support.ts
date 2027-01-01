@@ -14,6 +14,7 @@ import { arm64Trap, expectFunctionTableWithout, readPe, x64Trap, type PeFile, ty
 import {
   baseSources,
   cleanExit,
+  compileOnce,
   cxxFlags,
   embedderSource,
   Extra,
@@ -80,7 +81,7 @@ function compile(folder: string, name: string, { machine = "x64", compileFlags =
   const isCxx = existsSync(join(folder, `${name}.cpp`));
   const languageFlags = [...(isCxx ? cxxFlags : []), ...(isFreestanding ? freestandingCompileFlags : [])];
   const flags = ["-O1", "-ffunction-sections", "-fdata-sections", ...languageFlags, ...(compileFlags[name] ?? [])];
-  return run([tools.clang!, ...targetFlags(machine), ...flags, "-c", `${name}.${isCxx ? "cpp" : "c"}`, "-o", `${name}.obj`], folder);
+  return compileOnce([tools.clang!, ...targetFlags(machine), ...flags], `${name}.${isCxx ? "cpp" : "c"}`, `${name}.obj`, folder);
 }
 
 function linkCommand({ machine = "x64", linkFlags = [], isFreestanding = false }: LinkOptions, pathOf: (name: string) => string) {

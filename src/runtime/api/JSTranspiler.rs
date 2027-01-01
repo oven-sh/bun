@@ -619,6 +619,31 @@ impl jsc::JobContext for TransformTask {
     }
 }
 
+impl Drop for TransformTask {
+    fn drop(&mut self) {
+        // `ManuallyDrop` doesn't free these, and the copy owns them (see `copy_of_transpiler`).
+        self.transpiler.resolver.debug_logs = None;
+        self.transpiler.resolver.esm_failure = None;
+    }
+}
+
+/// A bitwise copy, for `TransformTask::run`, which replaces its `resolver.log` before anything reads it. The wrapper owns what
+/// it points to, except for what the resolver stores when it resolves a macro: the copy starts without any.
+fn copy_of_transpiler(
+    original: &JSTranspiler,
+) -> core::mem::ManuallyDrop<Transpiler::Transpiler<'static>> {
+    // SAFETY: `ManuallyDrop` keeps the copy from freeing what the wrapper owns.
+    let mut copy =
+        core::mem::ManuallyDrop::new(unsafe { core::ptr::read(original.transpiler.as_ptr()) });
+    let resolver = &mut copy.resolver;
+    // SAFETY: both are fields of the copy. An assignment would free the wrapper's.
+    unsafe {
+        core::ptr::write(&raw mut resolver.debug_logs, None);
+        core::ptr::write(&raw mut resolver.esm_failure, None);
+    }
+    copy
+}
+
 impl TransformTask {
     // `pub const new = bun.TrivialNew(@This())` → Box::new
 
@@ -647,11 +672,7 @@ impl TransformTask {
             err: None,
             loader,
             replace_exports: config.replace_exports.clone(),
-            // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
-            // wrapper owns. Only `run` reads it, after replacing `resolver.log`.
-            transpiler: core::mem::ManuallyDrop::new(unsafe {
-                core::ptr::read(transpiler.transpiler.as_ptr())
-            }),
+            transpiler: copy_of_transpiler(transpiler),
         };
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
@@ -1175,7 +1196,7 @@ impl JSTranspiler {
         let log = bun_ast::Log::init();
         log.level.set(self.config.log.level.get());
 
-        let last_argument = macro_context.as_deref();
+        let last_argument = macro_context.as_ref().map(|it| it.bytes());
         let Some(parse_result) =
             self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
         else {
@@ -1210,9 +1231,12 @@ impl JSTranspiler {
 }
 
 #[inline(never)]
-fn clone_for_macros(global: &JSGlobalObject, value: JSValue) -> JsResult<Box<[u8]>> {
+fn clone_for_macros(
+    global: &JSGlobalObject,
+    value: JSValue,
+) -> JsResult<jsc::webcore::structured_clone::Serialized> {
     // All of the value is in the bytes, Blobs included.
-    (value.serialize(global, jsc::SerializeFor::Storage)).map(Vec::into_boxed_slice)
+    value.serialize(global, jsc::SerializeFor::Storage)
 }
 
 fn named_exports_to_js(

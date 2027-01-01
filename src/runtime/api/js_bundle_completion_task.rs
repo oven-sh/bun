@@ -903,6 +903,7 @@ impl JSBundleCompletionTask {
         if config.force_node_env != options::ForceNodeEnv::Unspecified {
             transpiler.options.force_node_env = config.force_node_env;
             transpiler.options.env.node_env = config.force_node_env;
+            transpiler.options.env.is_for_served_page = true;
             transpiler.options.production =
                 config.force_node_env == options::ForceNodeEnv::Production;
             // A page has the `.env` files that its server has loaded, not those of its mode.

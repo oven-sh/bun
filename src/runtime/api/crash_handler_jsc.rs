@@ -117,7 +117,7 @@ pub(crate) fn abort() {
     crash_handler::suppress_core_dumps_if_necessary();
     // Under ASAN the POSIX signal handlers are not installed; invoke the
     // handler directly so the reporter test still observes the upload.
-    if Environment::ENABLE_ASAN || cfg!(windows) {
+    if Environment::ENABLE_ASAN {
         crash_handler::crash_handler(
             crash_handler::CrashReason::Abort,
             crash_handler::TraceSeed::BeginAddr(crash_handler::debug::return_address()),
@@ -125,6 +125,12 @@ pub(crate) fn abort() {
     }
     #[cfg(unix)]
     std::process::abort();
+    // As C++ code does it. `std::process::abort()` is `__fastfail` there.
+    #[cfg(windows)]
+    // SAFETY: it has no preconditions.
+    unsafe {
+        libc::abort()
+    }
 }
 
 /// Dies like foreign native code, with Bun's crash handler provably out

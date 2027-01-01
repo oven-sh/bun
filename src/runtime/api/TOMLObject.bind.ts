@@ -9,7 +9,7 @@ export const TOML = b.namespace({
         from: ["string", "buffer", "blob"],
         otherwise: "toString",
         refuse: ["undefined", "null"],
-        shared: "copied",
+        held: "handle",
       }),
     },
     returns: b.any,

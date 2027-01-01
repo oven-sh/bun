@@ -130,6 +130,9 @@ pub(crate) struct ParserSnapshot<'a> {
     log: LogPosition,
     allow_in: bool,
     allow_private_identifiers: bool,
+    has_import_meta: bool,
+    has_with_scope: bool,
+    needs_jsx_import: NeedsJSXType,
     has_non_local_export_declare_inside_namespace: bool,
     should_fold_typescript_constant_expressions: bool,
     fn_or_arrow_data_parse: FnOrArrowDataParse,
@@ -243,7 +246,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
-    /// `require_ref` is a `var require` that nothing assigns, so its declaration is left out.
+    /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
     pub(crate) leaves_out_var_require: bool,
     /// A `var require` that the file assigns.
     pub(crate) assigned_var_require: Ref,
@@ -266,6 +269,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) macro_call_count: MacroCallCountType,
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
+    /// Variables, classes and enums that keep a block-level function of their name from being hoisted,
+    /// such as the `let f` in `{ function f() {} } return; let f`.
+    pub(crate) names_that_stop_block_fn: RefMap,
 
     /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
     pub(crate) has_typescript_commonjs_syntax: bool,
@@ -328,6 +334,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) module_exports_rewrite_count: u32,
     /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
     pub(crate) is_module_hidden: bool,
+    /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
+    pub(crate) is_module_initialized: bool,
+    /// In a bundle, where `is_module_hidden` begins to hold for `module.require`.
+    pub(crate) module_require_hidden_from: bun_ast::Loc,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
@@ -359,14 +369,14 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) ts_infer_constraint_backtracks: Vec<usize>,
 
     /// Outcomes of `is_type_script_arrow_return_type_after_question_and_before_colon`,
-    /// keyed by the byte offset of the `:` shifted left by one, with the low bit set
+    /// keyed by the byte offset of the `:` and the parser state that the attempt reads (`memo_key` there), shifted left by one, with the low bit set
     /// when the attempt parsed an arrow function. The outcome depends only on the
-    /// source from that offset on, so the real parse that follows a discarded
+    /// key, so the real parse that follows a discarded
     /// attempt can reuse it. Without this memo every nested
     /// `a ? (b) : c => <body> : e` inside the body is parsed once by the attempt and
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
-    pub(crate) ts_conditional_arrow_attempts: Vec<usize>,
+    pub(crate) ts_conditional_arrow_attempts: Vec<u64>,
 
     /// When this flag is enabled, we attempt to fold all expressions that
     /// TypeScript would consider to be "constant expressions". This flag is
@@ -438,6 +448,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// See [`bun_react_compiler::PendingCompile`]. Set by `visit_func` /
     /// arrow-visit, consumed inside `visit_stmts` between visit and mangle.
     pub(crate) react_compiler_pending: Option<bun_react_compiler::PendingCompile>,
+    /// The `B` of `const A = function B() {}`, while the compiler has that function.
+    pub(crate) react_compiler_own_name: Option<Ref>,
+    /// The parameters with a type that props can't have.
+    pub(crate) react_compiler_non_props: bun_alloc::AstVec<bun_ast::Loc>,
     /// Compiled args/flags written by the `visit_stmts` hook for `visit_func` /
     /// arrow-visit to apply to the original `G::Fn` / `E::Arrow`.
     pub(crate) react_compiler_result: Option<bun_react_compiler::CompileResult>,
@@ -522,6 +536,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+    /// See `Define::insert_in_specifiers`.
+    pub(crate) uses_specifier_defines: bool,
+    /// The next expression is a condition that chooses between paths.
+    pub(crate) is_choice_of_path: bool,
 
     /// The labels around the statement being visited, those of outer functions included.
     pub(crate) open_labels: HashMap<&'a [u8], ()>,
@@ -1592,6 +1610,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    /// After "var require = require || fn", a path can be one that only `fn` knows. Left to run time if it is not found.
+    fn may_require_own_path(&self) -> bool {
+        self.leaves_out_var_require && self.reassignments.has_var_require_with_fallback
+    }
+
     #[inline]
     pub(crate) fn transpose_require_resolve_known_string(
         &mut self,
@@ -1607,6 +1630,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return self.new_expr(E::Null {}, arg.loc);
         }
 
+        let handles_import_errors =
+            self.fn_or_arrow_data_visit.try_body_count != 0 || self.may_require_own_path();
         let import_record_index = self.add_import_record(
             ImportKind::RequireResolve,
             arg.loc,
@@ -1619,7 +1644,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .flags
             .set(
                 bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                self.fn_or_arrow_data_visit.try_body_count != 0,
+                handles_import_errors,
             );
         self.import_records_for_current_part
             .push(import_record_index);
@@ -1657,8 +1682,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let pathname = str_.string(self.arena);
                 let path = fs::Path::init(pathname);
 
+                let was_aliased_require = state.was_aliased_require || self.may_require_own_path();
                 let handles_import_errors =
-                    self.fn_or_arrow_data_visit.try_body_count != 0 || state.was_aliased_require;
+                    self.fn_or_arrow_data_visit.try_body_count != 0 || was_aliased_require;
 
                 // For unwrapping CommonJS into ESM to fully work
                 // we must also unwrap requires into imports.
@@ -1753,7 +1779,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     .flags
                     .set(
                         bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE,
-                        state.was_aliased_require,
+                        was_aliased_require,
                     );
                 self.import_records_for_current_part
                     .push(import_record_index);
@@ -2820,7 +2846,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
         let var_require = self.find_var_of_module(b"require");
-        let assigns_require = var_require.is_some() && self.reassignments.assigns_require();
+        let assigns_require = var_require.is_some()
+            && (self.reassignments.assigns_require()
+                || (self.reassignments.has_var_require_with_fallback
+                    && self.options.is_without_commonjs_wrapper));
         let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
             (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
         });
@@ -2963,17 +2992,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let hash = Scope::get_member_hash(name);
         let mut scopes = outer.iter().rev().map(|(scope, members)| {
             let member = members.get_hashed(hash, name);
-            (*scope, member.map(|it| it.ref_.inner_index() as usize))
+            (*scope, member.map(|it| it.ref_))
         });
         let keeps_names = !self.will_use_renamer();
         for (scope, member) in scopes.by_ref() {
-            if let Some(existing) = member.and_then(|it| self.symbols.get_mut(it)) {
+            if let Some(ref_) = member
+                && let Some(existing) = self.symbols.get_mut(ref_.inner_index() as usize)
+            {
                 match existing.kind {
                     Kind::Unbound | Kind::Hoisted | Kind::CatchIdentifier | Kind::Arguments => {}
                     kind if kind.is_function() && scope.stops_hoisting() => {}
                     _ => {
-                        // If this were inlined, the engine would hoist a function in a `switch`
+                        // If this were inlined or removed, the engine would hoist the function
                         existing.use_count_estimate += u32::from(keeps_names);
+                        if !existing.kind.is_function() {
+                            self.names_that_stop_block_fn.insert(ref_, ());
+                        }
                         return false;
                     }
                 }
@@ -2984,10 +3018,42 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         match scopes.next() {
             Some((js_ast::scope::Kind::FunctionArgs, Some(member))) => {
-                self.symbols[member].kind != Kind::Hoisted
+                self.symbols[member.inner_index() as usize].kind != Kind::Hoisted
+            }
+            // Node.js wraps a CommonJS file in a function with these parameters.
+            // Without a renamer the function stays as it is, and the engine takes care of this.
+            None if !keeps_names
+                && matches!(
+                    name,
+                    b"exports" | b"require" | b"module" | b"__filename" | b"__dirname"
+                ) =>
+            {
+                self.options.module_type != options::ModuleType::Cjs
+                    && !matches!(self.source.path.name().ext, b".cjs" | b".cts")
             }
             _ => true,
         }
+    }
+
+    /// A top-level enum or namespace is printed as a `var`, which the engine would assign this function to.
+    pub(crate) fn would_block_level_fn_replace_enum(&self, name: Ref) -> bool {
+        use js_ast::symbol::Kind;
+        TYPESCRIPT
+            && !self.will_use_renamer()
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && self
+                .hoisted_ref_for_sloppy_mode_block_fn
+                .get(&name)
+                .is_none()
+            && (self
+                .module_scope()
+                .members
+                .get(self.load_name_from_ref(name)))
+            .is_some_and(|it| {
+                let symbol = &self.symbols[it.ref_.inner_index() as usize];
+                matches!(symbol.kind, Kind::TsEnum | Kind::TsNamespace)
+                    && self.names_that_stop_block_fn.contains_key(&it.ref_)
+            })
     }
 
     /// `outer`: the scopes around `scope`, the module's first.
@@ -3473,17 +3539,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let bind = self.convert_expr_to_binding(expr, invalid_log);
-        if let Some(initial) = initializer {
-            let equals_range = self.source.range_of_operator_before(initial.loc, b"=");
-            if is_spread {
-                self.log().add_range_error(
-                    Some(self.source),
-                    equals_range,
-                    b"A rest argument cannot have a default initializer",
-                );
-            } else {
-                // p.markSyntaxFeature();
-            }
+        if is_spread && let Some(initial) = initializer {
+            invalid_log.push(InvalidLoc {
+                loc: self.source.range_of_operator_before(initial.loc, b"=").loc,
+                kind: crate::parser::InvalidLocTag::RestInitializer,
+            });
         }
         ExprBindingTuple {
             binding: bind,
@@ -7141,6 +7201,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             log,
             allow_in: self.allow_in,
             allow_private_identifiers: self.allow_private_identifiers,
+            has_import_meta: self.has_import_meta,
+            has_with_scope: self.has_with_scope,
+            needs_jsx_import: self.needs_jsx_import,
             has_non_local_export_declare_inside_namespace: self
                 .has_non_local_export_declare_inside_namespace,
             should_fold_typescript_constant_expressions: self
@@ -7186,6 +7249,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.allow_in = snapshot.allow_in;
         self.allow_private_identifiers = snapshot.allow_private_identifiers;
+        self.has_import_meta = snapshot.has_import_meta;
+        self.has_with_scope = snapshot.has_with_scope;
+        self.needs_jsx_import = snapshot.needs_jsx_import;
         self.has_non_local_export_declare_inside_namespace =
             snapshot.has_non_local_export_declare_inside_namespace;
         self.should_fold_typescript_constant_expressions =
@@ -8606,6 +8672,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_classic_runtime_warned: false,
             macro_call_count: 0,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
+            names_that_stop_block_fn: Default::default(),
             has_typescript_commonjs_syntax: false,
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,
@@ -8630,6 +8697,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
             is_module_hidden: false,
+            is_module_initialized: false,
+            module_require_hidden_from: bun_ast::Loc::EMPTY,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,
@@ -8648,6 +8717,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_candidate_name: None,
             react_compiler_in_react_hoc: false,
             react_compiler_pending: None,
+            react_compiler_own_name: None,
+            react_compiler_non_props: bun_alloc::AstAlloc::vec(),
             react_compiler_result: None,
             react_compiler_may_replace_body: false,
             react_compiler_outlined_from_nested: Vec::new(),
@@ -8679,6 +8750,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             uninitialized_args: Vec::new(),
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            uses_specifier_defines: false,
+            is_choice_of_path: false,
             open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,

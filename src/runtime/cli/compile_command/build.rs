@@ -1,12 +1,12 @@
 use bun_aot::engine::{
-    EngineModuleId, ExecutableIdentity, TargetImageForm, describe_difference_of_runtime,
-    has_compiler, image_alignment, used_features,
+    EngineModuleId, ExecutableIdentity, describe_difference_of_runtime, has_compiler,
+    image_alignment, used_features,
 };
 use bun_aot::statistics::{log_part_outside_stages, log_time_outside_stages};
 use bun_ast::Loader;
 use bun_bundler::aot::{
     AotBuild, AotBuildFailure, AotBuildRequest, AotEntryPoint, FileIdentity, FilesForFileSystem,
-    read_database_with_log,
+    ReplacedFile, read_database_with_log,
 };
 use bun_bundler::options::{self, OutputFile};
 use bun_core::{CodeGenerationFromStrings, ZBox};
@@ -441,7 +441,6 @@ pub(super) fn corrupted_program() -> CompileFailure {
 #[derive(Copy, Clone)]
 struct Target {
     identity: ExecutableIdentity,
-    image_form: Option<TargetImageForm>,
     left_out: LeftOutOfBuild,
 }
 
@@ -460,7 +459,6 @@ fn check_request(request: &CompileRequest<'_, '_>) -> Result<Target, CompileFail
     find_process_identity()
         .map(|identity| Target {
             identity: ExecutableIdentity(identity),
-            image_form: None,
             left_out: LeftOutOfBuild(Bun__AOT__whatThisBuildLeavesOut()),
         })
         .map_err(CompileFailure::NoIdentity)
@@ -483,17 +481,6 @@ unsafe extern "C" {
     /// The header of the section with the modules, which nothing writes.
     safe static bun_internal_modules_header: BuiltinModulesHeader;
     safe fn Bun__AOT__whatThisBuildLeavesOut() -> u32;
-}
-
-const OFFSET_OF_IMAGE_FORM_IN_DESCRIPTION: usize = 26;
-
-fn image_form_of(template: &Template) -> Option<TargetImageForm> {
-    let engine = template.description.record(RuntimeDescription::ENGINE)?;
-    match engine.get(OFFSET_OF_IMAGE_FORM_IN_DESCRIPTION)? {
-        0 => Some(TargetImageForm::Absolute),
-        1 => Some(TargetImageForm::PositionIndependent),
-        _ => None,
-    }
 }
 
 fn left_out_of(template: &Template) -> LeftOutOfBuild {
@@ -525,7 +512,6 @@ fn check_template(path: &[u8]) -> Result<Target, CompileFailure> {
         }),
         None => Ok(Target {
             identity: ExecutableIdentity(template.identity),
-            image_form: image_form_of(&template),
             left_out: left_out_of(&template),
         }),
     }
@@ -599,21 +585,18 @@ fn build_program(
         with_executable_image(&path, |file| find_file_identity(file).is_ok()).unwrap_or(false)
             || is_program_file(&path)
     };
-    let (outfile, other_file) = match outfile {
-        Some(path) if is_earlier_output(&path) => (Some(path), None),
-        path => (None, path),
-    };
-    let replaced_file = other_file.and_then(|path| find_replaced_file(&path));
+    let replaced_file = outfile.and_then(|path| match is_earlier_output(&path) {
+        true => Some(ReplacedFile::EarlierOutput(path)),
+        false => find_replaced_file(&path).map(ReplacedFile::Other),
+    });
     let built = bun_bundler::aot::build(AotBuildRequest {
         transpiler: bundler.transpiler,
         entry_points: request.entry_points,
         assets: request.executable.assets,
         options: &options,
         executable_identity: target.identity,
-        image_form: target.image_form,
         module_prefix,
-        outfile: outfile.as_deref(),
-        replaced_file: replaced_file.as_deref(),
+        replaced_file: replaced_file.as_ref(),
         arena: bundler.arena,
         event_loop: bundler.event_loop,
         worker_pool: bundler.worker_pool,
@@ -816,15 +799,35 @@ fn emit_not_embedded_warnings(
     let with_text = output_files.iter().filter(is_file);
     let with_text = with_text.filter(|file| !has_no_text(file));
     let with_text = with_text.map(|it| bun_paths::without_leading_dot_slash(&it.dest_path));
-    let mut found: std::collections::BTreeSet<&[u8]> = Default::default();
-    found.extend(fs_only_paths.chain(with_text));
+    let found = fs_only_paths.chain(with_text).map(<[u8]>::to_vec);
+    let found: std::collections::BTreeSet<Vec<u8>> = found.collect();
     for (path, warning) in &files_for_file_system.warnings_if_not_embedded {
         let spelled = to_portable(path);
-        if !found.contains(spelled.get(root.len() + 1..).unwrap_or_default()) {
+        let path_under_root = spelled.strip_prefix(&root[..]);
+        let path_under_root = path_under_root.and_then(|it| it.strip_prefix(b"/"));
+        let is_found = path_under_root
+            .is_some_and(|it| found.contains(it) || is_folder_found_whole(&found, path, it));
+        if !is_found {
             log.warnings.update(|n| n + 1);
             log.add_msg(warning.clone());
         }
     }
+}
+
+/// Whether `found` has every file below `folder`, by their paths from the root. Stops at the first folder that lacks one.
+fn is_folder_found_whole(
+    found: &std::collections::BTreeSet<Vec<u8>>,
+    folder: &[u8],
+    path_under_root: &[u8],
+) -> bool {
+    let join = |parent: &[u8], name: &[u8]| [parent, b"/", name].concat();
+    holds_path_below(found, path_under_root)
+        && list_in(folder).is_some_and(|(files, folders)| {
+            (files.iter()).all(|it| found.contains(&join(path_under_root, it)))
+                && folders.iter().all(|it| {
+                    is_folder_found_whole(found, &join(folder, it), &join(path_under_root, it))
+                })
+        })
 }
 
 fn holds_path_below(paths: &std::collections::BTreeSet<Vec<u8>>, folder: &[u8]) -> bool {

@@ -197,21 +197,25 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(!buffer.isDetached());
-    if (!buffer.isDetachable()) [[unlikely]] {
+    const bool isDetachable = buffer.isDetachable();
+    if (!isDetachable && (buffer.isShared() || buffer.isWasmMemory())) [[unlikely]] {
         throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that is not detachable"_s);
         return nullptr;
     }
-    if (buffer.isResizableNonShared()) [[unlikely]] {
+    if (!isDetachable || buffer.isResizableNonShared()) [[unlikely]] {
         // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
-        // fixed-length block, then detach the original.
+        // fixed-length block, then detach the original. One that is pinned, for example while
+        // fs.write() reads it, stays attached, as in ArrayBuffer::transferTo().
         RefPtr<JSC::ArrayBuffer> copy = JSC::ArrayBuffer::tryCreate(buffer.span());
         if (!copy) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return nullptr;
         }
-        JSC::ArrayBufferContents droppedContents;
-        bool detached = buffer.transferTo(vm, droppedContents);
-        ASSERT_UNUSED(detached, detached);
+        if (isDetachable) {
+            JSC::ArrayBufferContents droppedContents;
+            bool detached = buffer.transferTo(vm, droppedContents);
+            ASSERT_UNUSED(detached, detached);
+        }
         return copy;
     }
     JSC::ArrayBufferContents contents;
@@ -305,7 +309,7 @@ UnderlyingSinkDict convertUnderlyingSinkDict(JSGlobalObject* globalObject, JSVal
     RETURN_IF_EXCEPTION(scope, result);
 
     // `type` is `any`: presence alone is recorded (the constructor's RangeError).
-    JSValue type = sinkObject->get(globalObject, vm.propertyNames->type);
+    JSValue type = sinkObject->get(globalObject, JSC::Identifiers::typeAtom());
     RETURN_IF_EXCEPTION(scope, result);
     result.hasType = !type.isUndefined();
 
@@ -367,7 +371,7 @@ QueuingStrategyDict convertQueuingStrategyDict(JSGlobalObject* globalObject, JSV
         result.highWaterMark = value;
     }
 
-    result.size = getCallbackMember(vm, globalObject, strategyObject, vm.propertyNames->size, "The queuing strategy's 'size' property must be a function"_s);
+    result.size = getCallbackMember(vm, globalObject, strategyObject, JSC::Identifiers::sizeAtom(), "The queuing strategy's 'size' property must be a function"_s);
     RETURN_IF_EXCEPTION(scope, result);
     return result;
 }
@@ -593,7 +597,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsByteLengthQueuingStrategySize, (JSGlobalObj
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    RELEASE_AND_RETURN(scope, JSValue::encode(callFrame->argument(0).get(globalObject, vm.propertyNames->byteLength)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(callFrame->argument(0).get(globalObject, JSC::Identifiers::byteLengthAtom())));
 }
 
 // The per-realm CountQueuingStrategy `size` function: always 1.

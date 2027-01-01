@@ -10,6 +10,7 @@ use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
 use bun_core::CodeGenerationFromStrings;
 use bun_core::strings::{contains_char, is_all_whitespace, split_once_char};
+use bun_core::text_for_json_parse::is_taken_by_json_parse;
 use bun_paths::fs::PathName;
 use bun_paths::path_buffer_pool;
 use bun_resolve_builtins::Alias;
@@ -36,6 +37,7 @@ use bun_sema_driver::host::{
 };
 use bun_sema_parser::{
     CompileParseOptions, JsDocComments, appears_to_be_binary, parse_for_compile,
+    parse_for_compile_with_literals,
 };
 use bun_threading::Guarded;
 
@@ -46,7 +48,7 @@ use crate::diagnostics::{
     FileDiagnostic, LoadMessages, log_diagnostic, range_of_node, syntax_errors_of,
 };
 use crate::load::builtin_uses::{self, BuiltinUseInput};
-use crate::load::bun_run_parser::parses_in_bun_run;
+use crate::load::bun_run_parser::{ReadText, find_text_read_differently, parses_in_bun_run};
 use crate::load::bundled_commonjs::{
     blank_commonjs_wrapper, blank_commonjs_wrapper_with_tail, is_bundled_commonjs,
 };
@@ -93,8 +95,8 @@ use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
 };
+use crate::load::stores_to_exports;
 use crate::load::test_runner_names;
-use crate::load::text_for_json_parse::is_taken_by_json_parse;
 use crate::load::top_level_constants::declare_constants;
 use crate::module_keys::{is_url_with_text, loader_name, name_of_text};
 use crate::options::{EntryText, Options};
@@ -2143,7 +2145,9 @@ impl CodeHost for LoadHost<'_> {
                 && !is_from_plugin
                 && is_all_whitespace(text);
             let is_refused_by_json_parse = is_blank_json_of_executable
-                || load.runs_tests() && loader == Loader::Json && !is_taken_by_json_parse(text);
+                || load.runs_tests()
+                    && loader == Loader::Json
+                    && !bun_core::handle_oom(is_taken_by_json_parse(text));
             let is_empty_markdown_of_executable = loader == Loader::Md
                 && !load.runs_tests()
                 && !self.input.options.aot.runs_in_place
@@ -2233,14 +2237,16 @@ impl CodeHost for LoadHost<'_> {
             false => None,
         };
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
-        let mut hir = parse_for_compile(arena, &compile_options, parsed_text, atoms);
+        let (mut hir, mut literals) =
+            parse_for_compile_with_literals(arena, &compile_options, parsed_text, atoms);
         // A last line that begins with `//` may be a comment or the rest of a template, so then the parser finds the end.
         if is_bundled_commonjs
             && (body_of_bundle.is_none() || syntax_errors_of(&hir).next().is_some())
             && let Some(tail) = find_tail_of_bundled_function(&compile_options, text)
             && let Some(body) = blank_commonjs_wrapper_with_tail(text, tail)
         {
-            hir = parse_for_compile(arena, &compile_options, &body, atoms);
+            (hir, literals) =
+                parse_for_compile_with_literals(arena, &compile_options, &body, atoms);
             body_of_bundle = Some(body);
         }
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
@@ -2271,6 +2277,22 @@ impl CodeHost for LoadHost<'_> {
             let what = b"a file that begins with \"// @bun @bun-cjs\" and does not go on with the function that bun build --format=cjs --target=bun writes";
             self.refuse_file(what, path);
         }
+        // A file that is nested too deeply for the stack is read up to there.
+        let is_compiled = !is_declaration_file_name(path)
+            && parse_failure.is_none()
+            && !hir.ran_out_of_stack
+            && syntax_errors_of(&hir).next().is_none();
+        let read_differently = is_compiled.then(|| {
+            let read = ReadText {
+                parsed: parsed_text,
+                literals: &literals,
+                comments: &hir.comments,
+            };
+            find_text_read_differently(path, text, loader, request.settings, read)
+        });
+        let diagnostics = (read_differently.flatten().into_iter())
+            .map(|range| FileDiagnostic::new(Code::TextIsReadDifferently, range, &[]))
+            .collect();
         let is_only_read_as_typescript = is_language_assumed
             && !script_kind.is_javascript()
             && parse_failure.is_none()
@@ -2292,6 +2314,7 @@ impl CodeHost for LoadHost<'_> {
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),
+                diagnostics,
                 ..ParsedSource::new(SourceKind::Program, loader)
             })),
         }
@@ -2404,6 +2427,26 @@ impl CodeHost for LoadHost<'_> {
             true => declare_constants(hir, bound),
             false => TreeChange::Unchanged,
         }
+    }
+
+    fn export_stored_names<'s>(
+        &self,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        hir: &mut File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+        payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        // `bun run` and `bun test` leave `exports` undefined in an ES module.
+        let options = self.input.options;
+        if options.load.runs_tests()
+            || options.aot.runs_in_place
+            || parsed_source_mut(payload).kind != SourceKind::Program
+        {
+            return TreeChange::Unchanged;
+        }
+        stores_to_exports::export_stored_names(arena, atoms, hir, bound, decisions)
     }
 
     fn copy_factories<'s>(

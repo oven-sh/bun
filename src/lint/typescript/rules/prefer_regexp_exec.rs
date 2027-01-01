@@ -1,7 +1,7 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::union_constituents;
-use bun_lint::types::utils::get_type_name;
+use bun_lint::types::utils::{get_type_name, is_type_inferred_from};
 use bun_lint::types::{IdMap, IdSet, Type};
 use bun_lint::utils::eslint_utils::{find_variable_of, get_static_value};
 use bun_lint::utils::ts_utils::{
@@ -333,6 +333,9 @@ impl Rule for PreferRegexpExec {
             false
         };
 
+        // `exec()` returns a `RegExpExecArray`, and a type predicate can expect what was inferred: a `RegExpMatchArray`.
+        // `lines[1]?.match(/a/)`, where the type of `lines[1]` doesn't have the `undefined`, isn't `/a/.exec(lines[1])`.
+        let is_safe = || !is_type_inferred_from(call_node) && !member_node.is_in_optional_chain();
         if let ExprKind::String(pattern) = argument_node.kind()
             // tsgolint doesn't treat a parenthesized string literal as one.
             && !(tool == Tool::Oxlint && argument_node.is_parenthesized())
@@ -341,7 +344,7 @@ impl Rule for PreferRegexpExec {
                 Ok(reg_exp) => reg_exp,
                 Err(_) => return,
             };
-            cx.report(property, REG_EXP_EXEC_OVER_STRING_MATCH).fix(|fixer| {
+            cx.report(property, REG_EXP_EXEC_OVER_STRING_MATCH).fix_where_safe(is_safe, |fixer| {
                 if tool == Tool::Oxlint {
                     let literal = build_string_to_reg_exp_literal(&reg_exp, pattern.bytes());
                     let object = inner_code(object_node);
@@ -377,7 +380,7 @@ impl Rule for PreferRegexpExec {
             cx.report(property, REG_EXP_EXEC_OVER_STRING_MATCH);
             return;
         }
-        cx.report(property, REG_EXP_EXEC_OVER_STRING_MATCH).fix(|fixer| {
+        cx.report(property, REG_EXP_EXEC_OVER_STRING_MATCH).fix_where_safe(is_safe, |fixer| {
             if tool == Tool::Oxlint {
                 let (object, argument) = (inner_code(object_node), inner_code(argument_node));
                 let suffix: &[u8] = if prefix.is_empty() { b"" } else { b")" };

@@ -108,7 +108,12 @@ bun_core::declare_scope!(cache, visible);
 /// Version 68: Fixes to the parser of version 61.
 /// Version 69: The computed key of a member with an experimental decorator is evaluated once.
 /// `var arguments` is printed in a function with a block function of that name beside parameters that are not simple.
-const EXPECTED_VERSION: u32 = 69;
+/// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
+/// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
+/// Version 72: `module.require()` is printed as it is written in a file that gives its own `module` a value.
+/// Version 79: Source maps count lines after a malformed byte, and map a macro's JSON to its call.
+/// Version 80: In TypeScript, an arrow function between `?` and `:` is read as tsc reads it.
+const EXPECTED_VERSION: u32 = 80;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

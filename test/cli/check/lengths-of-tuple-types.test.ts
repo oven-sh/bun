@@ -1,3 +1,4 @@
+// Runs alone: it judges by the memory that a check holds.
 // A type that counts makes one tuple type after another and requests their lengths. All members of each were made for that.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";

@@ -326,7 +326,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn members_for_a_name_not_recent(&mut self, ty: TypeId) -> Option<Members<'p>> {
-        if self.p.members.get(&self.task, &ty).is_some() {
+        if self.cached_members(ty).is_some() {
             return self.members_not_recent(ty);
         }
         if self.unlisted_intersections.by_type.contains_key(&ty) {

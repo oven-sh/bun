@@ -1,8 +1,9 @@
 /**
  * rust-argon2 — argon2 for `Bun.password`. A cargo path dep like `lolhtml`
  * (see that file), vendored so the patches below can lift the `m >= 8 * lanes`
- * floor (older Bun versions produced hashes with `m < 8` that must still verify)
- * and return an error instead of aborting when the allocation fails.
+ * floor (older Bun versions produced hashes with `m < 8` that must still verify),
+ * return an error instead of aborting when the allocation fails, and clear the
+ * blocks before they are freed.
  */
 
 import type { Dependency } from "../source.ts";
@@ -20,7 +21,11 @@ export const rustArgon2: Dependency = {
     sha256: RUST_ARGON2_SHA256,
   }),
 
-  patches: ["patches/rust-argon2/legacy-low-memory.patch", "patches/rust-argon2/fallible-memory.patch"],
+  patches: [
+    "patches/rust-argon2/legacy-low-memory.patch",
+    "patches/rust-argon2/fallible-memory.patch",
+    "patches/rust-argon2/clear-memory.patch",
+  ],
 
   build: () => ({ kind: "none" }),
 

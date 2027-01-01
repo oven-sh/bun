@@ -3206,17 +3206,25 @@ test.each(["connect", "upgrade"] as const)(
         client.write("unread", () => {
           socket.write(Buffer.alloc(16 * 1024 * 1024, "t"));
           socket.destroy();
+          destroyed.resolve();
         });
       });
     });
     await once(server.listen(0, "127.0.0.1"), "listening");
+    const destroyed = Promise.withResolvers<void>();
     const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
     client.write(requests[event]);
     const events: string[] = [];
     client.on("error", (error: NodeJS.ErrnoException) => events.push(error.code!));
     client.on("end", () => events.push("end"));
+    const closed = new Promise<void>(resolve => client.once("close", () => resolve()));
     client.resume();
-    await new Promise<void>(resolve => client.once("close", () => resolve()));
+    await destroyed.promise;
+    // macOS 26 can lose a reset that is sent while data is on its way, from Node.js too. One that arrived shows within a
+    // few turns of the loop. Otherwise a byte to the connection, which the server has closed by now, draws another.
+    for (let turns = 0; turns < 1000 && !client.destroyed; turns++) await new Promise(resolve => setImmediate(resolve));
+    if (!client.destroyed) client.write("?");
+    await closed;
     expect(events).toEqual(["ECONNRESET"]);
   },
 );

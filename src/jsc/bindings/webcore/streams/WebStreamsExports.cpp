@@ -106,7 +106,7 @@ extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JS
 
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!isNonHostAsyncGeneratorFunction(object)) {
-        JSValue iteratorMethod = object->getIfPropertyExists(globalObject, vm.propertyNames->asyncIteratorSymbol);
+        JSValue iteratorMethod = object->getIfPropertyExists(globalObject, JSC::Identifiers::asyncIteratorSymbol());
         RETURN_IF_EXCEPTION(scope, -1);
         if (!iteratorMethod || !iteratorMethod.isCallable())
             return -1;
@@ -212,6 +212,15 @@ extern "C" bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReada
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
     return stream && stream->m_state == ReadableStreamState::Closed && !stream->m_disturbed && !isReadableStreamLocked(stream);
+}
+
+// Empty unless the stream has failed.
+extern "C" JSC::EncodedJSValue ReadableStream__storedError(JSC::EncodedJSValue possibleReadableStream)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream || stream->m_state != ReadableStreamState::Errored)
+        return JSValue::encode({});
+    return JSValue::encode(stream->m_storedError.get());
 }
 
 // A Body consumer took this stream's contents; its spec reader is never released.

@@ -339,15 +339,8 @@ impl Comparer {
                     b = expression;
                     continue;
                 }
-                // tsgolint's `isNodePrefixOf`: `(a as T) && (a as T).b`
-                let is_assertion_for_tsgolint = matches!(type_a, EsType::As | EsType::TypeAssertion)
-                    && a.expr().file().language().is_oxlint();
                 if must_be_equal
-                    || !(is_assertion_for_tsgolint
-                        || matches!(
-                            type_a,
-                            EsType::Call | EsType::Identifier | EsType::Member | EsType::MetaProperty
-                        ))
+                    || !matches!(type_a, EsType::Call | EsType::Identifier | EsType::Member | EsType::MetaProperty)
                 {
                     return Invalid;
                 }
@@ -908,7 +901,7 @@ impl PreferOptionalChain {
         if ty.is_unresolved() {
             return false;
         }
-        // tsgolint checks the options once per chain, in `tsgolint_should_skip_by_type`.
+        // tsgolint checks the options in `tsgolint_should_skip_by_type`.
         let is_oxlint = node.file().language().is_oxlint();
         union_constituents(ty).iter().all(|ty| {
             intersection_constituents(ty).iter().all(|part| {
@@ -1046,7 +1039,10 @@ impl PreferOptionalChain {
             NullishComparisonType::NotBoolean => operator == BinOp::Or,
             _ => operator == BinOp::And,
         };
-        if are_more_operands && !self.is_valid_false_boolean_check_type(compared_name, disallow_falsey_literal) {
+        if are_more_operands
+            && (!self.is_valid_false_boolean_check_type(compared_name, disallow_falsey_literal)
+                || is_oxlint && self.tsgolint_should_skip_by_type(compared_name))
+        {
             return Operand::Invalid;
         }
         Operand::Valid(ValidOperand {
@@ -1778,20 +1774,22 @@ fn is_maybe_nullish(node: Expr) -> bool {
 }
 
 impl PreferOptionalChain {
-    /// tsgolint's `shouldSkipByType`: an option excludes the type of the first operand's base expression.
+    /// tsgolint's `shouldSkipByType`: an option excludes the type of `node`, which an operand other than the last tests
+    /// for truthiness.
     fn tsgolint_should_skip_by_type(&self, node: Expr) -> bool {
-        let types = union_constituents(tsgolint_base_expression(node).ty());
-        let has = |flags: TypeFlags| types.iter().any(|ty| is_type_flag_set(ty, flags));
-        if self.require_nullish && has(NULLISH_FLAGS) {
-            return false;
-        }
         let checked = TypeFlags::ANY
             | TypeFlags::UNKNOWN
             | TypeFlags::STRING_LIKE
             | TypeFlags::NUMBER_LIKE
             | TypeFlags::BOOLEAN_LIKE
             | TypeFlags::BIG_INT_LIKE;
-        has(checked.difference(self.allowed_flags))
+        let excluded = checked.difference(self.allowed_flags);
+        if excluded.is_empty() {
+            return false;
+        }
+        let types = union_constituents(node.ty());
+        let has = |flags: TypeFlags| types.iter().any(|ty| is_type_flag_set(ty, flags));
+        !(self.require_nullish && has(NULLISH_FLAGS)) && has(excluded)
     }
 
     /// tsgolint's `shouldStopAtStrictNullishCheck`. After `f() !== null` or `a[i] !== undefined`, where the type has
@@ -1826,11 +1824,9 @@ impl PreferOptionalChain {
         };
         if operator == BinOp::And {
             let tested = first.compared_name.expr();
-            // The first tested expression is `void`, has a type that an option excludes, or is `"a" | "b"`.
+            // The first tested expression is `void`.
             if first.comparison_type == T::Boolean
-                && (union_constituents(tested.ty()).iter().any(|ty| is_type_flag_set(ty, TypeFlags::VOID))
-                    || self.tsgolint_should_skip_by_type(tested)
-                    || !allows_unsafe_fixes && tsgolint_would_change_return_type(tested))
+                && union_constituents(tested.ty()).iter().any(|ty| is_type_flag_set(ty, TypeFlags::VOID))
             {
                 return true;
             }
@@ -1903,12 +1899,13 @@ impl PreferOptionalChain {
         {
             return;
         }
-        // tsgolint skips `!a || !a.b` where `b` is a `boolean`.
+        // tsgolint skips `a == null || a.b` where `b` is a `boolean`. It reports `!a || !a.b` since 7.1.2000
+        // (oxc-project/tsgolint#1560).
         if cx.language().is_oxlint()
             && operator == BinOp::Or
             && !self.allow_potentially_unsafe_fixes_that_modify_the_return_type_i_know_what_im_doing
             && chain.iter().any(|operand| {
-                matches!(operand.comparison_type, T::Boolean | T::NotBoolean)
+                operand.comparison_type == T::Boolean
                     && tsgolint_would_change_return_type(operand.compared_name.expr())
             })
         {

@@ -1,18 +1,19 @@
 // Compares `bun lint` with oxlint on small projects, for plugin rules whose oxlint port behaves differently from the
 // plugin. With an oxlint config, `bun lint` follows oxlint.
 //
-//   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2003> bun compare.ts [--record] [name..]
+//   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATHS=<tsgolint 7.0.2003>:<tsgolint 7.1.2000> bun compare.ts [--record] [name..]
 //
 // Without OXLINT_BIN, oxlint's reports are read from expected.json, which `--record` writes. It was recorded with
-// oxlint 1.87.0 and tsgolint 7.0.2003. A report is `file:line:column+length rule`. Duplicates are kept, because two
-// reports can start at the same position. labels.json likewise has `file rule line:column+length "text" | ..` for each
-// report with more than one label or with label text.
+// oxlint 1.87.0 and tsgolint 7.0.2003, and for a project with `tsgolint`, with that version of tsgolint. oxlint runs
+// each typed project with the tsgolint that its recording is from. A report is `file:line:column+length rule`.
+// Duplicates are kept, because two reports can start at the same position. labels.json likewise has
+// `file rule line:column+length "text" | ..` for each report with more than one label or with label text.
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { labelsOf, projects } from "./projects.ts";
+import { labelsOf, projects, tsgolintEnv } from "./projects.ts";
 
 const args = process.argv.slice(2);
 const names = args.filter(it => !it.startsWith("--"));
@@ -30,9 +31,15 @@ const expectedLabels: Record<string, string[]> =
  * `reports` has `file:line:column+length rule` for each diagnostic, at its first label, which is where oxlint prints
  * it. `labels` has all the labels of the diagnostics that `labelsOf` covers.
  */
-function run(command: string, before: string[], cwd: string): { reports: string[]; labels: string[] } {
+function run(
+  command: string,
+  before: string[],
+  cwd: string,
+  env = process.env,
+): { reports: string[]; labels: string[] } {
   const { stdout, stderr, error } = spawnSync(command, [...before, "-f", "json", "."], {
     cwd,
+    env,
     encoding: "utf8",
     timeout: 60_000,
     maxBuffer: 1 << 28,
@@ -99,7 +106,7 @@ for (const project of projects) {
       symlinkSync(join(cwd, target), join(cwd, path), "junction");
     }
     if (oxlint) {
-      const { reports, labels } = run(oxlint, typed, cwd);
+      const { reports, labels } = run(oxlint, typed, cwd, project.typed ? tsgolintEnv(project.tsgolint) : undefined);
       expected[project.name] = reports;
       // The file only lists projects that have labels.
       delete expectedLabels[project.name];

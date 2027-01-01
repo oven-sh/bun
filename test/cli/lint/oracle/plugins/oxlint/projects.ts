@@ -1,6 +1,8 @@
 // One project for each way oxlint's port of a rule differs from the original plugin, and some for behavior that's the
 // same.
 
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 import audit from "./audit.json";
 
 export interface Project {
@@ -12,6 +14,51 @@ export interface Project {
   typed?: boolean;
   /** Directory symlinks, as link path -> target. Both are relative to the project's directory. */
   links?: Record<string, string>;
+  /**
+   * The recording is from this version of tsgolint and not from `TSGOLINT`. Five projects of
+   * typescript/prefer-optional-chain have "7.1.2000". That version applies an option like `checkString` to each operand
+   * that is tested for truthiness, and to its own type (oxc-project/tsgolint#1414, #1418). It reports a chain whose
+   * operand has a literal type, as `boolean` does, and not a chain that starts with a cast (#1560). So does `bun lint`,
+   * which doesn't have the other changes of 7.1.2000 to this rule.
+   */
+  tsgolint?: string;
+}
+
+/** The tsgolint that a recording is from, unless the project or the fix case has `tsgolint`. */
+export const TSGOLINT = "7.0.2003";
+
+/** The version of the tsgolint package that `path` is in, or `undefined` outside one. The binary doesn't print one. */
+function tsgolintVersion(path: string): string | undefined {
+  // The platform's binary, its directory, or the script that node_modules/.bin links to.
+  for (let dir = realpathSync(path), up = 0; up < 3; dir = dirname(dir), up++) {
+    if (!existsSync(join(dir, "package.json"))) continue;
+    const { name, version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    return /tsgolint/.test(name) ? version : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * The environment in which oxlint runs tsgolint `version`. OXLINT_TSGOLINT_PATHS has one tsgolint for each version
+ * that a recording is from, separated like PATH. OXLINT_TSGOLINT_PATH is read too. A tsgolint that isn't in its npm
+ * package, like one built from source, is written as `<version>=<path>` in OXLINT_TSGOLINT_PATHS. It throws if no
+ * path has that version, so a recording is never compared with, or written from, another version.
+ */
+export function tsgolintEnv(version = TSGOLINT): Record<string, string | undefined> {
+  const { OXLINT_TSGOLINT_PATH: one, OXLINT_TSGOLINT_PATHS: more } = process.env;
+  const found = [one, ...(more ?? "").split(delimiter)]
+    .filter(it => !!it)
+    .map(entry => {
+      const [, stated, path = entry!] = /^(\d+\.\d+\.\d+)=(.+)$/.exec(entry!) ?? [];
+      const inPackage = tsgolintVersion(path);
+      if (stated && inPackage && stated !== inPackage)
+        throw new Error(`OXLINT_TSGOLINT_PATHS says that ${path} is tsgolint ${stated}. Its package is ${inPackage}`);
+      return { path, version: stated ?? inPackage };
+    });
+  const match = found.find(it => it.version === version);
+  if (match) return { ...process.env, OXLINT_TSGOLINT_PATH: match.path };
+  const list = found.map(it => `${it.path} (${it.version ?? "not in a tsgolint package: write <version>=<path>"})`);
+  throw new Error(`OXLINT_TSGOLINT_PATHS has no tsgolint ${version}. It has: ${list.join(", ") || "nothing"}`);
 }
 
 type Label = { label?: string; span: { line: number; column: number; length: number } };
@@ -6495,7 +6542,8 @@ const hand: Project[] = [
   },
   {
     name: "prefer-optional-chain/or-chains-that-end-with-a-boolean",
-    about: "tsgolint_would_change_return_type",
+    tsgolint: "7.1.2000",
+    about: "tsgolint_would_change_return_type only for an operand of `||` without `!`",
     config: rules(["typescript"], { "typescript/prefer-optional-chain": "error" }),
     typed: true,
     files: {
@@ -6522,6 +6570,174 @@ const hand: Project[] = [
         `if (n == null || !n.b) {}`,
         `if (u === undefined || !u.b) {}`,
         `class C { m: { h: boolean } | null = null; t() { if (!this.m || !this.m.h) {} if (this.m && this.m.h) {} } }`,
+      ),
+    },
+  },
+  {
+    name: "prefer-optional-chain/literal-types-and-casts",
+    tsgolint: "7.1.2000",
+    about: "no tsgolint_would_change_return_type for the first operand of `&&`, and a cast doesn't start a chain",
+    config: rules(["typescript"], { "typescript/prefer-optional-chain": "error" }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `declare const n: { b: boolean; s: "x" | "y" } | null;`,
+        `declare const m: "r" | "w";`,
+        `declare const t: true;`,
+        `declare const k: 1 | 2;`,
+        `declare const e: "" | "ready";`,
+        `declare const a: { b: "x" | "y" } | undefined;`,
+        `declare const c: { d: string } | undefined;`,
+        `declare const i: number;`,
+        `m && m.length;`,
+        `t && t.toString();`,
+        `k && k.toFixed();`,
+        `e && e.length;`,
+        `!t || !t.toString();`,
+        `!n || !n.s;`,
+        `n == null || n.b;`,
+        `n == null || n.s;`,
+        `n === null || n.b;`,
+        `!a || !a.b || i > 1 || !c || !c.d;`,
+      ),
+      "casts.ts": lines(
+        `type Inner = { name: { x: string } };`,
+        `type Other = { name: { x: string }; more: number };`,
+        `declare const o: { inner?: Inner };`,
+        `declare const n: { b: boolean } | null;`,
+        `declare const m: "r" | "w";`,
+        `declare const x: { b: { c: number } };`,
+        `(o.inner as Inner | undefined) && (o.inner as Inner | undefined).name;`,
+        `(<Inner | undefined>o.inner) && (<Inner | undefined>o.inner).name;`,
+        `(o.inner as Inner | undefined) != null && (o.inner as Inner | undefined).name;`,
+        `!(o.inner as Inner | undefined) || !(o.inner as Inner | undefined).name;`,
+        `!(n as { b: boolean } | null) || !(n as { b: boolean } | null).b;`,
+        `(m as "r") && (m as "r").length;`,
+        `o.inner && (o.inner as Inner).name;`,
+        `(o.inner as Inner).name && (o.inner as Inner).name.x;`,
+        `(o.inner as Inner).name && (o.inner as Other).name.x;`,
+        `(<Inner>o.inner).name && (<Inner>o.inner).name.x;`,
+        `!(o.inner as Inner).name || !(o.inner as Inner).name.x;`,
+        `(x as const).b && (x as const).b.c;`,
+        `(o.inner as Inner).name && (<Inner>o.inner).name.x;`,
+        `((o.inner || x) as Inner).name && ((o.inner || x) as Inner).name.x;`,
+      ),
+      // The test cases of oxc-project/tsgolint#1560 with the default options, each in a block.
+      "upstream.ts": lines(
+        `{ "x" && "x".length; }`,
+        `{ 1 && (1).toFixed(); }`,
+        `{ true && true.toString(); }`,
+        `{ let s!: "x" | undefined; (s as "x") && (s as "x").length; }`,
+        `{ let s!: "x" | undefined; (<"x">s) && (<"x">s).length; }`,
+        `{ let s!: "" | "x"; s && s.length; }`,
+        `{ let flag!: { done: boolean } | null; flag == null || flag.done; }`,
+        `{ let thing!: true; thing && thing.toString(); }`,
+        `{ let s!: "x"; s && s.length; }`,
+        `{ let thing!: true; !thing || !thing.toString(); }`,
+        `{ let box!: { flag: boolean } | null; box == null || !box.flag; }`,
+        `declare const addr: { region?: string | null };`,
+        `declare const region: string;`,
+        `!addr.region || !addr.region.toLowerCase().includes(region);`,
+      ),
+    },
+  },
+  {
+    name: "prefer-optional-chain/check-string-off",
+    tsgolint: "7.1.2000",
+    about: "tsgolint_should_skip_by_type asks the type of each operand but the last that is tested for truthiness",
+    config: rules(["typescript"], { "typescript/prefer-optional-chain": ["error", { checkString: false }] }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `type T = { a: boolean; s: "r" | "w"; n: 1 | 2; big: 1n | 2n; t: true; str: string; num: number; g(): "r" | "w" };`,
+        `declare const nn: T;`,
+        `declare const x: T | null;`,
+        `declare const m: "r" | "w";`,
+        `declare const str: string;`,
+        `nn.s && nn.s.length;`,
+        `nn.str && nn.str.length;`,
+        `nn.g() && nn.g().length;`,
+        `nn.t && nn.t.valueOf();`,
+        `nn.a && nn.a.valueOf();`,
+        `nn.n && nn.n.toFixed();`,
+        `nn.num && nn.num.toFixed();`,
+        `nn.big && nn.big.toString();`,
+        `m && m.length && m.length.toFixed();`,
+        `str && str.length && str.length.toFixed();`,
+        `x && x.s && x.s.length;`,
+        `x && x.str && x.str.length;`,
+        `!nn.s || !nn.s.length;`,
+        `!nn.str || !nn.str.length;`,
+        `!nn.g() || !nn.g().length;`,
+        `!nn.t || !nn.t.valueOf();`,
+        `!nn.a || !nn.a.valueOf();`,
+        `!nn.n || !nn.n.toFixed();`,
+        `!nn.num || !nn.num.toFixed();`,
+        `!nn.big || !nn.big.toString();`,
+        `!m || !m.length;`,
+        `!str || !str.length;`,
+        `!m || !m.length || !m.length.toFixed();`,
+        `!x || !x.s || !x.s.length;`,
+        `!x || !x.str || !x.str.length;`,
+        `!x || !x.a || !x.a.valueOf();`,
+      ),
+      // The test cases of oxc-project/tsgolint#1414 and #1418 with `checkString: false`.
+      "upstream.ts": lines(
+        `export function textSize(obj: { text?: string }) { return obj.text && obj.text.length; }`,
+        `export function f(x?: { s: string }) { return x && x.s && x.s.length; }`,
+        `export function g(x?: { s: string }) { return !x || !x.s || !x.s.length; }`,
+        `declare const x: { s: { t: string } } | undefined;`,
+        `x && x.s && x.s.t && x.s.t.length;`,
+      ),
+    },
+  },
+  {
+    name: "prefer-optional-chain/check-boolean-number-and-bigint-off",
+    tsgolint: "7.1.2000",
+    about: "tsgolint_should_skip_by_type for an operand with a literal type",
+    config: rules(["typescript"], {
+      "typescript/prefer-optional-chain": ["error", { checkBoolean: false, checkNumber: false, checkBigInt: false }],
+    }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `type T = { a: boolean; s: "r" | "w"; n: 1 | 2; big: 1n | 2n; t: true; str: string; num: number; g(): "r" | "w" };`,
+        `declare const nn: T;`,
+        `declare const x: T | null;`,
+        `declare const m: "r" | "w";`,
+        `declare const str: string;`,
+        `nn.s && nn.s.length;`,
+        `nn.str && nn.str.length;`,
+        `nn.g() && nn.g().length;`,
+        `nn.t && nn.t.valueOf();`,
+        `nn.a && nn.a.valueOf();`,
+        `nn.n && nn.n.toFixed();`,
+        `nn.num && nn.num.toFixed();`,
+        `nn.big && nn.big.toString();`,
+        `m && m.length && m.length.toFixed();`,
+        `str && str.length && str.length.toFixed();`,
+        `x && x.s && x.s.length;`,
+        `x && x.str && x.str.length;`,
+        `!nn.s || !nn.s.length;`,
+        `!nn.str || !nn.str.length;`,
+        `!nn.g() || !nn.g().length;`,
+        `!nn.t || !nn.t.valueOf();`,
+        `!nn.a || !nn.a.valueOf();`,
+        `!nn.n || !nn.n.toFixed();`,
+        `!nn.num || !nn.num.toFixed();`,
+        `!nn.big || !nn.big.toString();`,
+        `!m || !m.length;`,
+        `!str || !str.length;`,
+        `!m || !m.length || !m.length.toFixed();`,
+        `!x || !x.s || !x.s.length;`,
+        `!x || !x.str || !x.str.length;`,
+        `!x || !x.a || !x.a.valueOf();`,
+      ),
+      // The test cases of oxc-project/tsgolint#1414 with `checkNumber: false` and of #1560 with `checkBoolean: false`.
+      "upstream.ts": lines(
+        `export function fixed(obj: { n?: number }) { return obj.n && obj.n.toFixed(); }`,
+        `declare const thing: true;`,
+        `thing && thing.toString();`,
       ),
     },
   },
@@ -15540,5 +15756,5 @@ const hand: Project[] = [
 
 // audit.json has programs from an audit of the type-aware rules against tsgolint. Each one is a spot where the two made
 // different type checker queries. Each group is a separate program with its options in its name. Recorded with oxlint
-// 1.86.0 and tsgolint 7.0.2003.
+// 1.86.0 and tsgolint 7.0.2003, or with the `tsgolint` of the group.
 export const projects: Project[] = [...hand, ...(audit as Project[]).map(it => ({ ...it, typed: true }))];

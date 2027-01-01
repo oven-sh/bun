@@ -10,6 +10,7 @@ use bun_core::strings;
 use bun_http_types::Method::Method;
 
 use crate::MultiPartUploadOptions;
+use crate::credentials::encode_query_value;
 use crate::error::S3Error;
 
 /// A longer string is encoded in pieces, so that it is never held twice.
@@ -53,7 +54,7 @@ struct Sending {
     etags: Vec<Box<[u8]>>,
 }
 
-/// Safe to put in a query string as it is. Not an `Rc<[u8]>`: a server chooses the bytes (`global_allocator/sorted.rs`).
+/// Percent-encoded for a query string. Not an `Rc<[u8]>`: a server chooses the bytes (`global_allocator/sorted.rs`).
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct UploadId(Rc<Box<[u8]>>);
@@ -94,7 +95,9 @@ impl UploadId {
     fn parse(id: &[u8]) -> Option<Self> {
         let is_safe = |&b: &u8| b.is_ascii_graphic() && !matches!(b, b'&' | b'#' | b'?');
         (!id.is_empty() && id.len() <= Self::MAX_LEN && id.iter().all(is_safe))
-            .then(|| Self(Rc::new(id.into())))
+            .then(|| encode_query_value(id))
+            .filter(|encoded| encoded.len() <= Self::MAX_LEN)
+            .map(|encoded| Self(Rc::new(encoded.into())))
     }
 }
 

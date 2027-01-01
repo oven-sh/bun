@@ -24,7 +24,7 @@ pub(crate) use error_jsc::throw_sign_error;
 
 pub(crate) use bun_s3_signing::credentials::S3Credentials;
 pub(crate) use bun_s3_signing::credentials::S3CredentialsWithOptions;
-use bun_s3_signing::credentials::encode_uri_component;
+use bun_s3_signing::credentials::encode_query_value;
 
 pub(crate) use crate::webcore::s3::list_objects::S3ListObjectsOptions;
 pub(crate) use crate::webcore::s3::list_objects::get_list_objects_options_from_js;
@@ -154,14 +154,6 @@ pub(crate) fn delete(
         },
         s3_simple_request::Callback::Delete(callback),
     )
-}
-
-fn encode_query_value(value: &[u8]) -> Vec<u8> {
-    let mut buffer = vec![0u8; value.len() * 3];
-    let encoded = encode_uri_component::<true>(value, &mut buffer);
-    let len = encoded.expect("a byte takes at most three").len();
-    buffer.truncate(len);
-    buffer
 }
 
 #[inline(never)]

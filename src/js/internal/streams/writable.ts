@@ -563,6 +563,7 @@ function doWrite(stream, state, writev, len, chunk, encoding, cb) {
   }
   state[kState] |= kWriting | kSync | kExpectWriteCb;
   if ((state[kState] & kDestroyed) !== 0) state.onwrite($ERR_STREAM_DESTROYED("write"));
+  else if ((state[kState] & kErrored) !== 0 && isFailedTransport(stream, state)) state.onwrite(state[kErroredValue]);
   else if (writev) stream._writev(chunk, state.onwrite);
   else stream._write(chunk, encoding, state.onwrite);
   state[kState] &= ~kSync;
@@ -571,6 +572,11 @@ function doWrite(stream, state, writev, len, chunk, encoding, cb) {
 // Other errors, such as a write after end(), do not stop the writes that are already buffered.
 function hasFailedWrite(state) {
   return (state[kState] & kErrored) !== 0 && state[kErroredValue] === state[kWriteErrorValue];
+}
+
+// Not in Node: an http2 session's frames cannot continue after a failed write, so doWrite fails the buffered ones.
+function isFailedTransport(stream, state) {
+  return hasFailedWrite(state) && stream[require("internal/net/symbols").kCarriesHttp2] === true;
 }
 
 function onwriteError(stream, state, er, cb) {
@@ -723,6 +729,9 @@ function clearBuffer(stream, state) {
   ) {
     return;
   }
+
+  // A callback that errorBuffer calls has uncorked. doWrite would fail the same writes again.
+  if ((state[kState] & kErrored) !== 0 && state[kBufferedValue][kFailing] && isFailedTransport(stream, state)) return;
 
   writeBuffered(stream, state);
   if ((state[kState] & (kBuffered | kEnding)) !== 0 && (state[kState] & kWriting) === 0) {

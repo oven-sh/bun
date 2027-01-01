@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9095ef63b6b5b7a48c1b1554d817aeb3dd0bfd1960fdfd9c3ea7a49ae3c00f9e.
+// Written against that file with the SHA-256 a49a0dcba917bd17bb4c744d9199debbc926d55ee2d05ca3fed11359b42dd4d7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -425,6 +425,8 @@ function doWrite(
   }
   state[kState] |= Flag.Writing | Flag.Sync | Flag.ExpectWriteCb;
   if ((state[kState] & Flag.Destroyed) !== 0) state.onwrite($ERR_STREAM_DESTROYED("write"));
+  else if ((state[kState] & Flag.Errored) !== 0 && isFailedTransport(stream, state))
+    state.onwrite(state[kErroredValue]);
   else if (writev) stream._writev!(chunk, state.onwrite);
   else stream._write(chunk, encoding, state.onwrite);
   state[kState] &= ~Flag.Sync;
@@ -433,6 +435,11 @@ function doWrite(
 // Other errors, such as a write after end(), do not stop the writes that are already buffered.
 function hasFailedWrite(state: WritableState): boolean {
   return (state[kState] & Flag.Errored) !== 0 && state[kErroredValue] === state[kWriteErrorValue];
+}
+
+// Not in Node: an http2 session's frames cannot continue after a failed write, so doWrite fails the buffered ones.
+function isFailedTransport(stream: $Node.Writable, state: WritableState): boolean {
+  return hasFailedWrite(state) && stream[require("internal/net/symbols").kCarriesHttp2] === true;
 }
 
 function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: WriteCallback): void {
@@ -597,6 +604,10 @@ function clearBuffer(stream: $Node.Writable, state: WritableState): void {
   ) {
     return;
   }
+
+  // A callback that errorBuffer calls has uncorked. doWrite would fail the same writes again.
+  if ((state[kState] & Flag.Errored) !== 0 && state[kBufferedValue]![kFailing] && isFailedTransport(stream, state))
+    return;
 
   writeBuffered(stream, state);
   if ((state[kState] & (Flag.Buffered | Flag.Ending)) !== 0 && (state[kState] & Flag.Writing) === 0) {

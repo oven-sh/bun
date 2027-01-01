@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20539a0002b538ed276ec53b628ae704dd8caa0118c3b560e01495495151fd6a.
+// Written against that file with the SHA-256 063ae9a3f18a7682e3b9574911bb94c7202387c17303d1a9cb5daed075c6f03b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -58,6 +58,10 @@ const kTransportClosed = Symbol("transportClosed");
 const kProxySocket = Symbol("proxySocket");
 const kSessions = Symbol("sessions");
 const kOptions = Symbol("options");
+const kEmittedChunks = Symbol("emittedChunks");
+const kPendingEmits = Symbol("pendingEmits");
+const kBytesInSocket = Symbol("bytesInSocket");
+const kBytesReadAhead = Symbol("bytesReadAhead");
 const kQuotedString = /^[\x09\x20-\x5b\x5d-\x7e\x80-\xff]*$/;
 const MAX_ADDITIONAL_SETTINGS = 10;
 const Stream = require("node:stream");
@@ -103,7 +107,9 @@ const ArrayIsArray = Array.isArray;
 const ObjectKeys = Object.keys;
 const FunctionPrototypeBind = Function.prototype.bind;
 const StringPrototypeTrim = String.prototype.trim;
+const ArrayPrototypeIndexOf = Array.prototype.indexOf;
 const ArrayPrototypePush = Array.prototype.push;
+const ArrayPrototypeShift = Array.prototype.shift;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
 const RegExpPrototypeExec = RegExp.prototype.exec;
@@ -1945,6 +1951,14 @@ abstract class Http2Session extends EventEmitter {
   [bunHTTP2AsyncContextFrame] = $getInternalField($asyncContext, 0);
   // process.nextTick or setImmediate.
   [kDeferWriteCallback]: (callback: $Node.ErrorCallback) => unknown = setImmediate;
+  // Chunks that the socket is emitting to the 'data' listeners ahead of the session's.
+  [kEmittedChunks]: Uint8Array[] | undefined = undefined;
+  // How many of those events have yet to reach the session's listener.
+  [kPendingEmits] = 0;
+  // How much the socket still held when the session's listener was added or last called.
+  [kBytesInSocket] = 0;
+  // How much of the socket's next 'data' the parser already has, see readAhead.
+  [kBytesReadAhead] = 0;
   [kTransportClosed] = false;
   // The GOAWAY this side received (not one it sent), like node's Http2Session getters.
   get goawayCode() {
@@ -4620,11 +4634,12 @@ class ServerHttp2Session extends Http2Session {
       }
       return -1;
     },
+    readAhead,
   };
   #onRead(data: Uint8Array) {
     // Inbound traffic refreshes the session's idle timer (node's [kUpdateTimer]).
     if (this[kTimeout]) this[kTimeout].refresh();
-    this.#parser?.read(data);
+    readSocketData(this, data);
   }
   #onClose() {
     this[kTransportClosed] = true;
@@ -4817,7 +4832,7 @@ class ServerHttp2Session extends Http2Session {
     socket.on("error", this.#onError.bind(this));
     closeDuplexTransportOnEnd(socket);
     initHttp2SessionPerf(this, "server");
-    socket.on("data", this.#onRead.bind(this));
+    listenForData(this, socket, this.#onRead.bind(this));
     // on("data") leaves a socket paused that was handed over after pause() and unshift().
     socket.resume();
     socket.on("drain", this.#onDrain.bind(this));
@@ -5170,6 +5185,55 @@ function destroyTransportSoon(this: $Node.Duplex) {
 // Node wraps a transport that isn't a net.Socket in a JSStreamSocket, which has allowHalfOpen off.
 function closeDuplexTransportOnEnd(socket) {
   if (!(socket instanceof net.Socket)) socket.on("end", destroyTransportSoon);
+}
+// What the socket read before the session took it arrives as 'data', while the native socket feeds the parser
+// directly. The parser calls this before its first native read, for the bytes that 'data' has yet to deliver.
+function readAhead(session: Http2Session) {
+  const state = session[bunHTTP2Socket]?._readableState;
+  const emitted = session[kEmittedChunks];
+  if (!state || state.decoder || (!state.length && !emitted?.length)) return;
+  const chunks: Uint8Array[] = [];
+  for (let i = 0; emitted && i < emitted.length; i++) ArrayPrototypePush.$call(chunks, emitted[i]);
+  for (let i = state.bufferIndex; i < state.buffer.length; i++) ArrayPrototypePush.$call(chunks, state.buffer[i]);
+  const bytes = Buffer.concat(chunks);
+  // The chunk before these bytes has left the socket unseen, and they must not overtake it.
+  if (bytes.length < session[kBytesInSocket]) return;
+  session[kBytesReadAhead] = bytes.length;
+  return bytes;
+}
+// A listener ahead of the session's can make more input arrive, which must not overtake the chunk it was called with.
+function trackEmittedChunks(session: Http2Session, socket: TLSSocket | Socket, onData: (chunk: Uint8Array) => void) {
+  const emitted: Uint8Array[] = (session[kEmittedChunks] = []);
+  socket.prependListener("data", function onChunkEmitted(chunk: Uint8Array) {
+    const listeners = socket.rawListeners("data");
+    // The program has wrapped, moved or removed the session's listener, so this chunk may never reach it.
+    if (ArrayPrototypeIndexOf.$call(listeners, onData) <= ArrayPrototypeIndexOf.$call(listeners, onChunkEmitted))
+      return;
+    ArrayPrototypePush.$call(emitted, chunk);
+    session[kPendingEmits]++;
+  });
+}
+function listenForData(session: Http2Session, socket: TLSSocket | Socket, onData: (chunk: Uint8Array) => void) {
+  if (socket instanceof Readable && socket.listenerCount("data") > 0) trackEmittedChunks(session, socket, onData);
+  session[kBytesInSocket] = socket.readableLength ?? 0;
+  socket.on("data", onData);
+}
+function readSocketData(session: Http2Session, chunk: Uint8Array) {
+  session[kBytesInSocket] = session[bunHTTP2Socket]?.readableLength ?? 0;
+  if (session[kPendingEmits] === 0) return readChunk(session, chunk);
+  session[kPendingEmits]--;
+  const emitted = session[kEmittedChunks]!;
+  while (emitted.length > 0) readChunk(session, ArrayPrototypeShift.$call(emitted));
+}
+function readChunk(session: Http2Session, chunk: Uint8Array) {
+  const skip = session[kBytesReadAhead];
+  // While the socket still holds exactly those bytes, this chunk is not one of them.
+  if (skip > 0 && skip !== session[kBytesInSocket]) {
+    session[kBytesReadAhead] = skip - chunk.length;
+    if (skip >= chunk.length) return;
+    chunk = chunk.subarray(skip);
+  }
+  session[bunHTTP2Native]?.read(chunk);
 }
 // node callTimeout (lib/internal/http2/core.js): when the timer expires while writes are still in
 // flight and bytes have reached the wire since the previous expiry, the session is not idle —
@@ -5687,12 +5751,13 @@ class ClientHttp2Session extends Http2Session {
       }
       return -1;
     },
+    readAhead,
   };
 
   #onRead(data: Uint8Array) {
     // Inbound traffic refreshes the session's idle timer (node's [kUpdateTimer]).
     if (this[kTimeout]) this[kTimeout].refresh();
-    this.#parser?.read(data);
+    readSocketData(this, data);
   }
 
   get originSet() {
@@ -6057,7 +6122,7 @@ class ClientHttp2Session extends Http2Session {
       socket.destroy();
       throw e;
     }
-    socket.on("data", this.#onRead.bind(this));
+    listenForData(this, socket, this.#onRead.bind(this));
     // on("data") leaves a socket paused that was handed over after pause() and unshift().
     socket.resume();
     socket.on("drain", this.#onDrain.bind(this));

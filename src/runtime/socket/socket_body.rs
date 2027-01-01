@@ -600,7 +600,7 @@ impl<const SSL: bool> Consumer<SSL> {
     pub(super) fn on_data(self, data: &[u8]) -> JsResult<()> {
         match self {
             Self::Js(socket) | Self::JsThenH2(socket) => socket.emit_data(data),
-            Self::H2(h2) => h2.on_native_read(data),
+            Self::H2(h2) => h2.on_native_data(data),
         }
     }
 
@@ -2350,7 +2350,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let Some(h2) = self.h2() else {
             return self.emit_data(data);
         };
-        h2.on_native_read(data)
+        h2.on_native_data(data)
     }
 
     /// `false`: a late event, see [`Self::begin_drain`].

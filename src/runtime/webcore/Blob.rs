@@ -1199,6 +1199,7 @@ impl BlobExt for Blob {
                     self.content_type_or_mime_type(),
                     content_disposition_str.as_ref().map(|s| s.slice()),
                     content_encoding_str.as_ref().map(|s| s.slice()),
+                    credentials_with_options.acl,
                     credentials_with_options.storage_class,
                     credentials_with_options.request_payer,
                 );
@@ -1208,11 +1209,12 @@ impl BlobExt for Blob {
                 s3.get_credentials().clone(),
                 path,
                 &cx,
-                Default::default(),
+                s3.options,
                 self.content_type_or_mime_type(),
                 None,
                 None,
-                None,
+                s3.acl,
+                s3.storage_class,
                 s3.request_payer,
             );
         }
@@ -3292,7 +3294,7 @@ pub(crate) fn write_file_with_source_destination(
                         s3.path(),
                         stream,
                         cx,
-                        s3.options,
+                        aws_options.options,
                         aws_options.acl,
                         aws_options.storage_class,
                         destination_blob.content_type_or_mime_type(),

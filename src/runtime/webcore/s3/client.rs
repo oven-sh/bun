@@ -324,6 +324,7 @@ pub(crate) fn writable_stream(
     content_type: Option<&[u8]>,
     content_disposition: Option<&[u8]>,
     content_encoding: Option<&[u8]>,
+    acl: Option<ACL>,
     storage_class: Option<StorageClass>,
     request_payer: bool,
 ) -> JsResult<JSValue> {
@@ -342,7 +343,7 @@ pub(crate) fn writable_stream(
         content_type: content_type.map(Box::from),
         content_disposition: content_disposition.map(Box::from),
         content_encoding: content_encoding.map(Box::from),
-        acl: None,
+        acl,
         storage_class,
         request_payer,
     };

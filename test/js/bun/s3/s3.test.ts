@@ -1825,6 +1825,49 @@ describe("s3 multipart upload id validation", () => {
   }, 60_000);
 });
 
+describe.concurrent("the options of writer()", () => {
+  const options = { acl: "public-read", storageClass: "STANDARD_IA" } as const;
+  const sent = ["public-read", "STANDARD_IA"];
+
+  it.each<[string, S3Options, S3Options, S3Options | undefined, (string | null)[]]>([
+    ["the client", options, {}, undefined, sent],
+    ["the file", {}, options, undefined, sent],
+    ["the call", {}, {}, options, sent],
+    ["the client, if the call has others", options, {}, { retry: 1 }, sent],
+    ["the call, before the client", options, {}, { acl: "private", storageClass: "STANDARD" }, ["private", "STANDARD"]],
+    ["nowhere", {}, {}, undefined, [null, null]],
+  ])("acl and storageClass come from %s", async (_, client, file, call, expected) => {
+    await using server = serve({ buckets: ["bucket"] });
+    const writer = new S3Client({ ...server.clientOptions("bucket"), ...client }).file("key", file).writer(call);
+    writer.write("content");
+    await writer.end();
+    const { headers } = server.requests[0];
+    expect([headers.get("x-amz-acl"), headers.get("x-amz-storage-class")]).toEqual(expected);
+  });
+
+  it("a multipart upload takes partSize and acl from the client", async () => {
+    await using server = serve({ buckets: ["bucket"] });
+    const partSize = 5 * 1024 * 1024 + 1;
+    const writer = new S3Client({ ...server.clientOptions("bucket"), ...options, partSize }).file("key").writer();
+    writer.write(Buffer.alloc(partSize));
+    await writer.end();
+    expect(server.requests.map(({ operation, headers }) => [operation, headers.get("x-amz-acl")])).toEqual([
+      ["CreateMultipartUpload", "public-read"],
+      ["UploadPart", null],
+      ["CompleteMultipartUpload", null],
+    ]);
+  });
+
+  it("write() of a file takes partSize from the call, too", async () => {
+    await using server = serve({ buckets: ["bucket"] });
+    const partSize = 5 * 1024 * 1024 + 1;
+    using dir = tempDir("s3-part-size", { file: Buffer.alloc(partSize + 2) });
+    await S3Client.file("key", server.clientOptions("bucket")).write(file(path.join(dir, "file")), { partSize });
+    const parts = server.requests.filter(({ operation }) => operation === "UploadPart");
+    expect(parts.map(({ headers }) => headers.get("content-length")).sort()).toEqual(["2", `${partSize}`]);
+  });
+});
+
 describe("s3 upload stream body error", () => {
   // The readStreamIntoSink abrupt path dispatches a single-file PUT before
   // the pump promise rejects; the PUT's response callback must not read a

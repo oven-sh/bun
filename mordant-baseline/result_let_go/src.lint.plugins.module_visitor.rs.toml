@@ -1,0 +1,2 @@
+[bun_lint_plugins]
+"result_let_go:src/lint/plugins/module_visitor.rs" = 1

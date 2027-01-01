@@ -1,0 +1,2 @@
+[bun_lint_typescript]
+"result_let_go:src/lint/typescript/rules/no_empty_object_type.rs" = 1

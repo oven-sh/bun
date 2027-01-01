@@ -143,6 +143,8 @@ DB_PORT=5432
 DB_URL=postgres://$DB_USER:$DB_PASSWORD@$DB_HOST:$DB_PORT/$DB_NAME
 ```
 
+To fall back to a default when the other variable is unset or empty, write `BAR=${FOO:-default}`.
+
 To disable expansion, escape the `$` with a backslash.
 
 ```ini .env icon="settings"

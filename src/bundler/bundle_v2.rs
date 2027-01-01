@@ -1847,8 +1847,18 @@ pub mod bv2_impl {
                 .iter()
                 .map(|s| s.as_bytes().to_vec().into_boxed_slice())
                 .collect();
-            ct.options.conditions =
-                options::ESMConditions::init(Target::Browser.default_conditions(), false, &[]);
+            if this_transpiler.options.no_default_conditions {
+                let custom: Vec<&[u8]> = this_transpiler
+                    .options
+                    .custom_conditions
+                    .iter()
+                    .map(|s| &**s)
+                    .collect();
+                ct.options.conditions = options::ESMConditions::init(&[], false, &custom);
+            } else {
+                ct.options.conditions =
+                    options::ESMConditions::init(Target::Browser.default_conditions(), false, &[]);
+            }
 
             // We need to make sure it has [hash] in the names so we don't get conflicts.
             if this_compile {

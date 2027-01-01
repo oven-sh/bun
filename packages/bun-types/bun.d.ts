@@ -3597,6 +3597,17 @@ declare module "bun" {
     conditions?: Array<string> | string;
 
     /**
+     * Disable default package.json `exports` conditions (such as `"bun"`, `"node"`, `"browser"`,
+     * `"module"`, `"node-addons"`, `"module-sync"`, and `"development"`), resolving only the
+     * conditions specified in `conditions` along with `"import"`, `"require"`, and `"default"`.
+     *
+     * Equivalent to `--no-default-conditions` in `bun build` or `bun run`.
+     *
+     * @default false
+     */
+    noDefaultConditions?: boolean;
+
+    /**
      * Controls how environment variables are handled during bundling.
      *
      * Can be one of:

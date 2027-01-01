@@ -133,6 +133,7 @@ pub(crate) mod js_bundler {
         pub(crate) source_map: options::SourceMapOption,
         pub(crate) public_path: OwnedString,
         pub(crate) conditions: StringSet,
+        pub(crate) no_default_conditions: bool,
         pub(crate) packages: options::PackagesOption,
         pub(crate) format: options::Format,
         pub(crate) bytecode: bool,
@@ -217,6 +218,7 @@ pub(crate) mod js_bundler {
                 source_map: options::SourceMapOption::None,
                 public_path: OwnedString::default(),
                 conditions: StringSet::default(),
+                no_default_conditions: false,
                 packages: options::PackagesOption::Bundle,
                 format: options::Format::Esm,
                 bytecode: false,
@@ -1496,6 +1498,10 @@ pub(crate) mod js_bundler {
                     true => options::TreeShaking::Always,
                     false => options::TreeShaking::Never,
                 };
+            }
+
+            if let Some(flag) = config.get_boolean_loose(global_this, "noDefaultConditions")? {
+                this.no_default_conditions = flag;
             }
 
             if let Some(conditions_value) = config.get_truthy(global_this, "conditions")? {

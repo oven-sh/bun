@@ -1322,6 +1322,8 @@ pub struct BundleOptions<'a> {
     pub type_check: Option<TypeCheck>,
     /// `--conditions`, `conditions`: those of `conditions` that are not there by default.
     pub custom_conditions: Vec<Box<[u8]>>,
+    /// `--no-default-conditions`, `noDefaultConditions`: omit target/runtime default export conditions.
+    pub no_default_conditions: bool,
 
     pub ignore_dce_annotations: bool,
     pub emit_dce_annotations: bool,
@@ -1548,6 +1550,7 @@ impl<'a> BundleOptions<'a> {
             module_preload: self.module_preload,
             type_check: self.type_check,
             custom_conditions: self.custom_conditions.clone(),
+            no_default_conditions: self.no_default_conditions,
             ignore_dce_annotations: self.ignore_dce_annotations,
             emit_dce_annotations: self.emit_dce_annotations,
             deprecated_namespace_object_setters: self.deprecated_namespace_object_setters,
@@ -1779,6 +1782,7 @@ impl<'a> BundleOptions<'a> {
             module_preload: true,
             type_check: None,
             custom_conditions: transform.conditions.clone(),
+            no_default_conditions: transform.no_default_conditions,
             drop: transform.drop.clone().into_boxed_slice(),
             drop_labels: Box::default(),
             bundler_feature_flags,
@@ -1927,9 +1931,19 @@ impl<'a> BundleOptions<'a> {
             // 2. module-sync
             // 3. node-addons
             // 4. user conditions
+            let default_conditions = if transform.no_default_conditions {
+                &[][..]
+            } else {
+                Target::default_conditions_map()[opts.target]
+            };
+            let allow_addons = if transform.no_default_conditions {
+                false
+            } else {
+                transform.allow_addons.unwrap_or(true)
+            };
             opts.conditions = ESMConditions::init(
-                Target::default_conditions_map()[opts.target],
-                transform.allow_addons.unwrap_or(true),
+                default_conditions,
+                allow_addons,
                 &transform
                     .conditions
                     .iter()

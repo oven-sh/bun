@@ -309,9 +309,11 @@ impl ShellMvBatchedTask {
             }
         }
 
-        // As in POSIX `mv`, a time that can't be set doesn't fail the move.
-        let [atime, mtime] = [bun_sys::stat_atime(&st), bun_sys::stat_mtime(&st)]
-            .map(|bun_core::Timespec { sec, nsec }| bun_sys::TimeLike { sec, nsec });
+        // Like the owner and the mode, a time that can't be set is skipped silently.
+        let times = |st: &bun_sys::Stat| {
+            [bun_sys::stat_atime(st), bun_sys::stat_mtime(st)]
+                .map(|bun_core::Timespec { sec, nsec }| bun_sys::TimeLike { sec, nsec })
+        };
 
         if S::ISLNK(mode) {
             let mut buf = bun_paths::path_buffer_pool::get();
@@ -322,9 +324,15 @@ impl ShellMvBatchedTask {
             let target = ZStr::nul_terminate(&mut buf, n);
             let _ = bun_sys::unlinkat(dst_dir, dst);
             bun_sys::symlinkat(target, dst_dir, dst)?;
-            #[cfg(unix)]
+            // mordant honors an `allow` only if every target compiles it, hence the block.
             #[cfg_attr(mordant, allow(result_let_go))]
-            let _ = bun_sys::lutimensat(dst_dir, dst, atime, mtime);
+            {
+                #[cfg(unix)]
+                {
+                    let [atime, mtime] = times(&st);
+                    let _ = bun_sys::lutimensat(dst_dir, dst, atime, mtime);
+                }
+            }
             return bun_sys::unlinkat(src_dir, src);
         }
 
@@ -374,9 +382,11 @@ impl ShellMvBatchedTask {
                 Self::move_across_devices(sd.fd(), name, dd.fd(), name, Some(output))?;
             }
             // On Windows `dd` lacks FILE_WRITE_ATTRIBUTES.
-            #[cfg(unix)]
             #[cfg_attr(mordant, allow(failed_write_let_go))]
-            let _ = bun_sys::futimens(dd.fd(), atime, mtime);
+            if cfg!(unix) {
+                let [atime, mtime] = times(&st);
+                let _ = bun_sys::futimens(dd.fd(), atime, mtime);
+            }
             #[cfg(unix)]
             let _ = bun_sys::fchown(dd.fd(), st.st_uid as _, st.st_gid as _);
             let _ = bun_sys::fchmod(dd.fd(), mode & 0o7777);
@@ -411,6 +421,7 @@ impl ShellMvBatchedTask {
         )?;
         let _ = bun_sys::preallocate_file(out.file.fd().native(), 0, st.st_size as _);
         bun_sys::copy_file(in_.fd(), out.file.fd())?;
+        let [atime, mtime] = times(&st);
         #[cfg_attr(mordant, allow(failed_write_let_go))]
         let _ = bun_sys::futimens(out.file.fd(), atime, mtime);
         #[cfg(unix)]

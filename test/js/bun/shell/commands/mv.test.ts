@@ -265,13 +265,14 @@ describe("mv", async () => {
         writeFileSync(join(src, "tree", "sub", "read-only"), "B\n", { mode: 0o444 });
         symlinkSync("does-not-exist", join(src, "tree", "link"));
         const names = ["file", "tree", "tree/sub", "tree/sub/read-only", "tree/link"];
-        names.forEach((name, i) => lutimesSync(join(src, name), 2e9 + i, 1e9 + i + 0.5));
+        names.forEach((name, i) => lutimesSync(join(src, name), 1.1e9 + i, 1e9 + i + 0.5));
         const times = (root: string) =>
           names.map(name => {
             const { atimeMs, mtimeMs } = lstatSync(join(root, name));
             return { name, atimeMs, mtimeMs };
           });
         const before = times(src);
+        expect(before[0]).toEqual({ name: "file", atimeMs: 1.1e12, mtimeMs: 1e12 + 500 });
 
         const r = await $`mv ${join(src, "file")} ${join(src, "tree")} ${dst}`.quiet();
         expect(r.stderr.toString()).toBe("");

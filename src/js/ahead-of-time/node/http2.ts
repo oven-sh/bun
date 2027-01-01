@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7bd247d15edee6ad7c0e8d19480e677a55c6589e027dcbd595c3505f6db25eb5.
+// Written against that file with the SHA-256 cc39c9dc2c20ea35b42551b56b2c573c929057c1238570786915675ab5136390.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -2912,7 +2912,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       } else {
         // The final DATA is still in flight; the drain-side streamEnd(5) dispatch
         // completes the writable through markWritableDone.
-        this[bunHTTP2StreamFinal] = callback;
+        this[bunHTTP2StreamFinal] = withWriteFrame(callback);
       }
       return;
     }
@@ -3003,7 +3003,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     if ((status & StreamState.WritableClosed) !== 0 || (status & StreamState.Closed) !== 0) {
       callback();
     } else {
-      this[bunHTTP2StreamFinal] = callback;
+      this[bunHTTP2StreamFinal] = withWriteFrame(callback);
     }
   }
 
@@ -3418,7 +3418,14 @@ function doSendFileFD(
         return;
       }
       if (stream[kTimeout]) stream[kTimeout].refresh();
-      const status = native.writeStream(stream.id, chunk as Uint8Array, undefined, false, cb, true) as number;
+      const status = native.writeStream(
+        stream.id,
+        chunk as Uint8Array,
+        undefined,
+        false,
+        withWriteFrame(cb),
+        true,
+      ) as number;
       if (status & kWriteFlushedWithoutCallback) process.nextTick(cb);
     },
     final(cb) {

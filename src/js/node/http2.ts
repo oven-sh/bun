@@ -2835,7 +2835,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       } else {
         // The final DATA is still in flight; the drain-side streamEnd(5) dispatch
         // completes the writable through markWritableDone.
-        this[bunHTTP2StreamFinal] = callback;
+        this[bunHTTP2StreamFinal] = withWriteFrame(callback);
       }
       return;
     }
@@ -2926,7 +2926,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     if ((status & StreamState.WritableClosed) !== 0 || (status & StreamState.Closed) !== 0) {
       callback();
     } else {
-      this[bunHTTP2StreamFinal] = callback;
+      this[bunHTTP2StreamFinal] = withWriteFrame(callback);
     }
   }
 
@@ -3318,7 +3318,7 @@ function doSendFileFD(options, fd, headers, err, stat) {
         return;
       }
       if (stream[kTimeout]) stream[kTimeout].refresh();
-      const status = native.writeStream(stream.id, chunk, undefined, false, cb, true);
+      const status = native.writeStream(stream.id, chunk, undefined, false, withWriteFrame(cb), true);
       if (status & kWriteFlushedWithoutCallback) process.nextTick(cb);
     },
     final(cb) {

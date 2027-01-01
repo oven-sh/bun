@@ -254,6 +254,24 @@ test.concurrent(".env value expansion", async () => {
   expect(stdout).toBe("foo|foo bar|foo foo bar moo");
 });
 
+test.concurrent(".env ${VAR:-default} takes the default when VAR is empty", async () => {
+  using dir = tempDir("dotenv-expand-empty", {
+    ".env": [
+      "DFLT_EMPTY=",
+      'DFLT_SPACE=" "',
+      "DFLT_A=${DFLT_EMPTY:-a}",
+      "DFLT_B=${DFLT_EXPORTED:-b}",
+      "DFLT_C=${DFLT_EMPTY:-${DFLT_EXPORTED:-c}}",
+      "DFLT_D=<${DFLT_SPACE:-d}>",
+      "DFLT_E=<${DFLT_EMPTY}>",
+      "DFLT_EXPORTED=e",
+    ].join("\n"),
+    "index.ts": `console.log(JSON.stringify(["A", "B", "C", "D", "E", "EXPORTED"].map(key => process.env["DFLT_" + key])));`,
+  });
+  const { stdout } = await bunRun(`${dir}/index.ts`, { DFLT_EXPORTED: "" });
+  expect(JSON.parse(stdout)).toEqual(["a", "b", "c", "< >", "<>", ""]);
+});
+
 test(".env ${VAR:-default} with nested references (issue #32411)", async () => {
   // https://github.com/oven-sh/bun/issues/32411
   // `${` pairs with its matching `}` by depth and the `:-` default is expanded

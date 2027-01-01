@@ -1331,7 +1331,7 @@ impl<'a> Parser<'a> {
                         out.extend_from_slice(v);
                     }
                 } else if let Some(default) = rest.strip_prefix(b":-") {
-                    if let Some(v) = Self::read_variable(map, key, read) {
+                    if let Some(v @ [_, ..]) = Self::read_variable(map, key, read) {
                         out.extend_from_slice(v);
                     } else if depth < 200 {
                         Self::expand_into(map, default, out, read, depth + 1);

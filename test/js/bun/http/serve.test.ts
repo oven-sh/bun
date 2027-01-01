@@ -1474,6 +1474,164 @@ describe("file and stream bodies arrive whole from every handler path", () => {
   });
 });
 
+const sendCountCC = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+
+it.skipIf(!isLinux || !sendCountCC)("batches the headers and body of a large deferred HTTP/1 response", async () => {
+  using dir = tempDir("serve-deferred-send-count", {
+    "shim.c": /* c */ `
+      #define _GNU_SOURCE
+      #include <dlfcn.h>
+      #include <errno.h>
+      #include <netinet/in.h>
+      #include <stdio.h>
+      #include <sys/socket.h>
+      #include <sys/uio.h>
+      #include <unistd.h>
+      #define REAL(name) ((__typeof__(&name)) dlsym(RTLD_NEXT, #name))
+
+      static ssize_t record(int fd, size_t requested, ssize_t result) {
+        int saved = errno;
+        struct sockaddr_in local = {0}, peer = {0};
+        socklen_t local_len = sizeof(local), peer_len = sizeof(peer);
+        if (getsockname(fd, (struct sockaddr *)&local, &local_len) == 0 &&
+            getpeername(fd, (struct sockaddr *)&peer, &peer_len) == 0 &&
+            local.sin_family == AF_INET && peer.sin_family == AF_INET &&
+            local.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+            peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+          char line[96];
+          int size = snprintf(line, sizeof(line), "SEND %u %u %zu %zd\\n",
+                              ntohs(local.sin_port), ntohs(peer.sin_port), requested, result);
+          if (size <= 0 || (size_t)size >= sizeof(line)) _exit(125);
+          ssize_t written;
+          do {
+            written = write(STDERR_FILENO, line, (size_t)size);
+          } while (written == -1 && errno == EINTR);
+          if (written != (ssize_t)size) _exit(125);
+        }
+        errno = saved;
+        return result;
+      }
+
+      static size_t iov_bytes(const struct iovec *iov, size_t count) {
+        size_t bytes = 0;
+        for (size_t i = 0; i < count; i++) bytes += iov[i].iov_len;
+        return bytes;
+      }
+
+      ssize_t send(int fd, const void *bytes, size_t len, int flags) {
+        return record(fd, len, REAL(send)(fd, bytes, len, flags));
+      }
+      ssize_t sendto(int fd, const void *bytes, size_t len, int flags, const struct sockaddr *addr, socklen_t addr_len) {
+        return record(fd, len, REAL(sendto)(fd, bytes, len, flags, addr, addr_len));
+      }
+      ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
+        return record(fd, iov_bytes(msg->msg_iov, msg->msg_iovlen), REAL(sendmsg)(fd, msg, flags));
+      }
+      ssize_t writev(int fd, const struct iovec *iov, int count) {
+        return record(fd, iov_bytes(iov, count > 0 ? (size_t)count : 0), REAL(writev)(fd, iov, count));
+      }
+    `,
+  });
+  await using compile = Bun.spawn({
+    cmd: [sendCountCC!, "-O2", "-shared", "-fPIC", "-o", "shim.so", "shim.c", "-ldl"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [compileOut, compileError, compileExit] = await Promise.all([
+    compile.stdout.text(),
+    compile.stderr.text(),
+    compile.exited,
+  ]);
+  expect({ compileOut, compileError, compileExit }).toEqual({ compileOut: "", compileError: "", compileExit: 0 });
+
+  const shim = join(String(dir), "shim.so");
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        import { once } from "node:events";
+        import { connect } from "node:net";
+
+        const large = Buffer.alloc(20_000, "x").toString();
+        const small = Buffer.alloc(2_000, "x").toString();
+        const server = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch(request) {
+            const path = new URL(request.url).pathname;
+            const respond = () => new Response(path === "/small" ? small : large, {
+              headers: { "Content-Type": "text/plain", "X-Response-Path": path },
+            });
+            // Unlike an already-settled async handler, this returns a pending promise.
+            return path === "/sync" ? respond() : new Promise(resolve => setImmediate(() => resolve(respond())));
+          },
+        });
+
+        try {
+          const results = [];
+          for (const path of ["/sync", "/deferred", "/small"]) {
+            const socket = connect(server.port, "127.0.0.1");
+            try {
+              await once(socket, "connect");
+              const peer = socket.localPort;
+              socket.write("GET " + path + " HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n");
+              const chunks = [];
+              for await (const chunk of socket) chunks.push(chunk);
+              const raw = Buffer.concat(chunks);
+              const split = raw.indexOf("\\r\\n\\r\\n");
+              if (split < 0) throw Error("Incomplete response: " + path);
+              const [status, ...headers] = raw.toString("latin1", 0, split).split("\\r\\n");
+              const header = name => headers.find(line => line.toLowerCase().startsWith(name + ":"))
+                ?.slice(name.length + 1).trim();
+              const expected = path === "/small" ? small : large;
+              results.push({ peer, bytes: raw.length, response: [
+                status, header("content-type"), header("content-length"),
+                header("x-response-path"), raw.subarray(split + 4).toString() === expected,
+              ] });
+            } finally {
+              socket.destroy();
+            }
+          }
+          console.log(JSON.stringify({ port: server.port, results }));
+        } finally {
+          await server.stop(true);
+        }
+      `,
+    ],
+    env: { ...bunEnv, LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim },
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 5_000,
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout, stderr).not.toBe("");
+  const { port, results } = JSON.parse(stdout) as {
+    port: number;
+    results: Array<{ peer: number; bytes: number; response: [string, string, string, string, boolean] }>;
+  };
+  expect(results.map(({ response }) => response)).toEqual([
+    ["HTTP/1.1 200 OK", "text/plain", "20000", "/sync", true],
+    ["HTTP/1.1 200 OK", "text/plain", "20000", "/deferred", true],
+    ["HTTP/1.1 200 OK", "text/plain", "2000", "/small", true],
+  ]);
+  const firstAttempts = results.map(({ peer, bytes }) => {
+    const prefix = `SEND ${port} ${peer} `;
+    const attempts = stderr
+      .split("\n")
+      .filter(line => line.startsWith(prefix))
+      .map(line => line.slice(prefix.length).split(" ").map(Number));
+    expect(attempts.every(([requested, written]) => requested > 0 && written >= -1 && written <= requested)).toBe(true);
+    expect(attempts.reduce((sum, [, written]) => sum + Math.max(0, written), 0)).toBe(bytes);
+    return attempts[0]?.[0];
+  });
+  // The first write should offer the headers and body together, even if the kernel accepts only part of them.
+  expect(firstAttempts).toEqual(results.map(({ bytes }) => bytes));
+  expect(exitCode).toBe(0);
+});
+
 it("should work for a hello world", async () => {
   await runTest(
     {

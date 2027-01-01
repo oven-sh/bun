@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2b585413685d14cf5a6e54d8a4ec300c398bc5166b865829e5334c8c58266133.
+// Written against that file with the SHA-256 d0012df606073edee0a5a275c2435cb5b2c84c6b20af5dc89842be4e03e324ad.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5647,9 +5647,10 @@ class ClientHttp2Session extends Http2Session {
       const status = stream[bunHTTP2StreamStatus];
       if ((status & StreamState.WantTrailer) !== 0) return;
       stream[bunHTTP2StreamStatus] = status | StreamState.WantTrailer;
-      if (stream.listenerCount("wantTrailers") === 0) {
+      // sendTrailers() throws after close(). Without an error code, that still waits for END_STREAM.
+      if (stream.listenerCount("wantTrailers") === 0 || (stream.closed && !stream.rstCode)) {
         self[bunHTTP2Native]?.noTrailers(stream.id);
-      } else {
+      } else if (!stream.closed) {
         stream.emit("wantTrailers");
       }
     }),

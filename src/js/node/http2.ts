@@ -5517,9 +5517,10 @@ class ClientHttp2Session extends Http2Session {
       const status = stream[bunHTTP2StreamStatus];
       if ((status & StreamState.WantTrailer) !== 0) return;
       stream[bunHTTP2StreamStatus] = status | StreamState.WantTrailer;
-      if (stream.listenerCount("wantTrailers") === 0) {
+      // sendTrailers() throws after close(). Without an error code, that still waits for END_STREAM.
+      if (stream.listenerCount("wantTrailers") === 0 || (stream.closed && !stream.rstCode)) {
         self[bunHTTP2Native]?.noTrailers(stream.id);
-      } else {
+      } else if (!stream.closed) {
         stream.emit("wantTrailers");
       }
     }),

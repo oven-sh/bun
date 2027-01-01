@@ -38,7 +38,8 @@ use bun_sema::config::{
 use bun_sema::hir::ResolutionMode;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
-    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors, join,
+    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors,
+    is_javascript, join, mangle_scoped, node_module_path_parts, split_package_name,
     typescript_path,
 };
 use bun_sema::session::Session;
@@ -132,6 +133,10 @@ struct Complete {
 /// The extensions that oxlint tries, in oxlint's order.
 const EXTENSIONS: [&[u8]; 8] = [
     b".js", b".mjs", b".cjs", b".jsx", b".ts", b".mts", b".cts", b".tsx",
+];
+
+const TYPESCRIPT_EXTENSIONS: &[&[u8]] = &[
+    b".ts", b".tsx", b".d.ts", b".js", b".jsx", b".json", b".node",
 ];
 
 struct ProjectResolver<'h> {
@@ -706,6 +711,54 @@ impl<'h> Graph<'h> {
         };
         let found = resolver.resolve_as_require(specifier, from, &how);
         Some(found.or_else(from_base_url)?.0)
+    }
+
+    /// TypeScript searches every ancestor for types before considering JavaScript. For
+    /// eslint-import-resolver-typescript, a nearer JavaScript dependency wins over another version's types.
+    fn resolve_nearer_package(
+        &self,
+        config: &[u8],
+        from: &[u8],
+        specifier: &[u8],
+        found: &[u8],
+        module_system: ModuleSystem,
+    ) -> Option<Vec<u8>> {
+        if !matches!(
+            ScriptKind::from_file_name(found),
+            Some(ScriptKind::Ts | ScriptKind::Tsx)
+        ) || specifier.starts_with(b".")
+            || specifier.starts_with(b"@types/")
+            || is_absolute(specifier)
+        {
+            return None;
+        }
+        let (name, _) = split_package_name(specifier);
+        let (_, _, end) = node_module_path_parts(found)?;
+        let root = &found[..end];
+        let parent = root.strip_suffix(name)?;
+        if !parent.ends_with(b"/node_modules/") {
+            return None;
+        }
+        let package = &root[parent.len() - b"node_modules/".len()..];
+        let disk = self.store.disk();
+        let nearest = ancestors(directory_of(from))
+            .filter(|dir| !dir.ends_with(b"/node_modules"))
+            .map(|dir| join(dir, package))
+            .find(|dir| disk.is_dir(dir))?;
+        // Under pnpm different node_modules entries can link to the same package.
+        if nearest == root || disk.realpath(&nearest) == disk.realpath(root) {
+            return None;
+        }
+        let file = self.resolve_other_file(config, (specifier, from), TYPESCRIPT_EXTENSIONS)?;
+        // A directory can exist without providing the requested subpath.
+        if !is_javascript(&file) || !file.strip_prefix(nearest.as_slice())?.starts_with(b"/") {
+            return None;
+        }
+        let types = [b"@types/".as_slice(), &mangle_scoped(specifier)].concat();
+        if let Some((path, _)) = self.resolve_any_path(&|| config, from, &types, module_system) {
+            return Some(path.into_owned());
+        }
+        Some(self.real(file))
     }
 
     /// Returns the path that identifies the file linted as `path`. oxlint follows links. eslint-plugin-import
@@ -1420,11 +1473,20 @@ impl Modules for Graph<'_> {
                         return Some((Cow::Owned(exact_file), false));
                     }
                     let found = self.resolve_any_path(&|| config, &real, specifier, module_system);
+                    if let Some((path, true)) = &found
+                        && let Some(nearer) = self.resolve_nearer_package(
+                            config,
+                            &real,
+                            specifier,
+                            path,
+                            module_system,
+                        )
+                    {
+                        return Some((Cow::Owned(nearer), false));
+                    }
                     let added: &[&[u8]] = match is_script {
                         true => &[b".json", b".node"],
-                        false => &[
-                            b".ts", b".tsx", b".d.ts", b".js", b".jsx", b".json", b".node",
-                        ],
+                        false => TYPESCRIPT_EXTENSIONS,
                     };
                     found.or_else(|| Some((Cow::Owned(other(added)?), false)))
                 });

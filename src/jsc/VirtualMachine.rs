@@ -5680,6 +5680,15 @@ impl VirtualMachine {
         trace: &crate::ZigStackTrace<'_>,
         allow_ansi_colors: bool,
     ) -> crate::CrateResult<()> {
+        fn is_node_modules_frame(file: &[u8]) -> bool {
+            let mut parts = file.split(|&b| b == b'/' || b == b'\\').peekable();
+            while let Some(part) = parts.next() {
+                if part == b"node_modules" && parts.peek().is_some() {
+                    return true;
+                }
+            }
+            false
+        }
         use crate::zig_stack_frame::LineColumn;
         let stack = trace.frames();
         if stack.is_empty() {
@@ -5720,7 +5729,35 @@ impl VirtualMachine {
                 has_frame_of_throw = true;
                 pretty_write!("<r>    <d>thrown from:<r>\n")?;
             }
-            if has_name && !frame.position.is_invalid() {
+            let dim_frame = allow_ansi_colors && is_node_modules_frame(file);
+            if dim_frame {
+                if has_name && !frame.position.is_invalid() {
+                    write!(
+                        writer,
+                        bun_core::pretty_fmt!("<r>      <d>at {} ({})<r>\n", true),
+                        frame.name_formatter(false),
+                        frame.source_url_formatter(dir, LineColumn::Include, false)
+                    )?;
+                } else if !frame.position.is_invalid() {
+                    write!(
+                        writer,
+                        bun_core::pretty_fmt!("<r>      <d>at {}<r>\n", true),
+                        frame.source_url_formatter(dir, LineColumn::Include, false)
+                    )?;
+                } else if has_name {
+                    write!(
+                        writer,
+                        bun_core::pretty_fmt!("<r>      <d>at {}<r>\n", true),
+                        frame.name_formatter(false)
+                    )?;
+                } else {
+                    write!(
+                        writer,
+                        bun_core::pretty_fmt!("<r>      <d>at {}<r>\n", true),
+                        frame.source_url_formatter(dir, LineColumn::Include, false)
+                    )?;
+                }
+            } else if has_name && !frame.position.is_invalid() {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d> (<r>{}<d>)<r>\n",
                     frame.name_formatter(allow_ansi_colors),

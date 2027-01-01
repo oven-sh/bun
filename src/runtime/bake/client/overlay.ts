@@ -684,9 +684,14 @@ function renderBundlerMessage(msg: BundlerMessage) {
   );
 }
 
+function isNodeModulesFrame(file: string | undefined): boolean {
+  return !!file && /(?:^|[\\/])node_modules[\\/]/.test(file);
+}
+
 function renderTraceFrame(frame: Frame, className: string) {
   const hasFn = !!frame.fn;
-  return elem("div", { class: className }, [
+  const frameClass = isNodeModulesFrame(frame.file) ? `${className} node-modules` : className;
+  return elem("div", { class: frameClass }, [
     elemText("span", { class: "muted" }, "at "),
     ...(hasFn
       ? [

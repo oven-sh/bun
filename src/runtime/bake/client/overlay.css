@@ -354,6 +354,13 @@ nav code {
 .function-name {
   color: var(--fg);
 }
+.trace-frame.node-modules {
+  color: var(--fg-faint);
+  opacity: 0.6;
+}
+.trace-frame.node-modules .function-name {
+  color: var(--fg-faint);
+}
 
 /* Code: the line of the error, with its span underlined. */
 .code {

@@ -2,7 +2,7 @@
 
 use super::engine::{Engine, Vm, Work};
 use super::rules::{About, Configured, FileSettings, Plugin, Rule, Schema};
-use super::types::{NodeKind, Types};
+use super::types::{self, NodeKind, Types};
 use super::wire::{self, ask, call, result};
 use super::{ast, calls, directives, layouts, reports, schema, scopes, tokens};
 use crate::ast::File;
@@ -144,17 +144,42 @@ struct State {
     files_with_refusals: FxHashSet<Box<[u8]>>,
     /// The kinds of node that rules have wanted the type of. It's sorted.
     kinds_with_types: Vec<NodeKind>,
+    /// What rules have wanted of [`types::wanted`], which every file has from then on.
+    wanted_of_types: u32,
 }
 
 impl State {
-    fn want_types_of(&mut self, kinds: &[NodeKind]) {
-        for kind in kinds {
+    fn want(&mut self, wants: &Wants) {
+        for kind in &wants.kinds {
             if let Err(at) = self.kinds_with_types.binary_search(kind) {
                 self.kinds_with_types.insert(at, *kind);
             }
         }
+        self.wanted_of_types |= wants.of_types;
     }
 }
+
+/// What rules wanted in one run on a file that the file's [`Types`] didn't have.
+#[derive(Default)]
+struct Wants {
+    /// [`ask::WANTED_TYPE`]
+    kinds: Vec<NodeKind>,
+    /// [`ask::WANTED_OF_TYPES`]
+    of_types: u32,
+}
+
+impl Wants {
+    fn is_empty(&self) -> bool {
+        self.kinds.is_empty() && self.of_types == 0
+    }
+}
+
+/// The most times that [`Host::run_on_block`] runs the rules on a file. A run in which a rule wants something doesn't
+/// count, and there are five such runs at most: two for a new kind of node, after which the file has all kinds, one for
+/// each of [`types::wanted::STRUCTURE`] and [`types::wanted::RETURNS`], which every later run has, and one for
+/// [`types::wanted::ALL_KINDS`]. Only what a run itself hands out can want something, and only what that run lacks:
+/// `worker/main.js` refuses to read from what a rule has kept from an earlier run.
+const MOST_RUNS: usize = 6;
 
 /// A rule that [has asked for types](Host::has_asked_for_types).
 struct AskedForTypes {
@@ -271,7 +296,7 @@ struct RunOptions<'h> {
     physical_path_len: Option<usize>,
     types: Option<&'h Types>,
     /// What [`ask::WANTED_TYPE`] says is added to it.
-    kinds_without_types: &'h Guarded<Vec<NodeKind>>,
+    wants: &'h Guarded<Wants>,
 }
 
 const PLUGIN_PROTOCOL_ERROR: &[u8] =
@@ -524,11 +549,12 @@ impl<'e> Host<'e> {
         }
     }
 
-    /// The answer to [`ask::TYPES`]: how many of `enabled` have asked for types, how much there is, these rules'
-    /// positions, and what they can learn about the types in `file`. `None` if none of them has asked.
+    /// The answer to [`ask::TYPES`]: how many of `enabled` have asked for types, how much there is, what of
+    /// [`types::wanted`] there is, these rules' positions, and what they can learn about the types in `file`. `None` if
+    /// none of them has asked.
     ///
     /// How much there is: 0 if `file` has no types, 1 for the kinds of node that rules have wanted the type of so far, 2
-    /// for `all_kinds`.
+    /// for `all_kinds`, or once a rule has wanted [`types::wanted::ALL_KINDS`].
     ///
     /// Without types, the rules still get `parserServices` that look as if there were types. That shows, without a type
     /// check, whether a rule reads something that isn't known.
@@ -548,9 +574,9 @@ impl<'e> Host<'e> {
             (true, AllKinds::No) => 1,
             (true, AllKinds::Yes) => 2,
         };
-        let mut words = vec![0, extent];
+        let mut words = vec![0, extent, 0];
         words.extend(asked.map(|it| it.0));
-        words[0] = words.len() as u32 - 2;
+        words[0] = words.len() as u32 - 3;
         if words[0] == 0 {
             return None;
         }
@@ -559,8 +585,16 @@ impl<'e> Host<'e> {
             ..Types::default()
         };
         if extent != 0 {
-            let kinds = (extent == 1).then(|| self.state.lock().kinds_with_types.clone());
-            types.add_nodes(file, kinds.as_deref());
+            let (kinds, wanted) = {
+                let state = self.state.lock();
+                let has_all_kinds =
+                    extent == 2 || state.wanted_of_types & types::wanted::ALL_KINDS != 0;
+                let kinds = (!has_all_kinds).then(|| state.kinds_with_types.clone());
+                (kinds, state.wanted_of_types & types::wanted::ALL)
+            };
+            types.words[1] = if kinds.is_some() { 1 } else { 2 };
+            types.words[2] = wanted;
+            types.add_nodes(file, kinds.as_deref(), wanted);
         }
         Some(types)
     }
@@ -812,7 +846,7 @@ impl<'e> Host<'e> {
         physical_path_len: Option<usize>,
         parse_again: Option<&ParseAgain>,
     ) -> Result<Vec<Report>, Failure> {
-        let kinds_without_types = Guarded::new(Vec::new());
+        let wants = Guarded::new(Wants::default());
         let run = |all_kinds: AllKinds| {
             let types = self.types_for(file, enabled, all_kinds);
             let run_options = RunOptions {
@@ -821,7 +855,7 @@ impl<'e> Host<'e> {
                 wants_fixes,
                 physical_path_len,
                 types: types.as_ref(),
-                kinds_without_types: &kinds_without_types,
+                wants: &wants,
             };
             let size = file.text().len();
             let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
@@ -837,15 +871,23 @@ impl<'e> Host<'e> {
             outcome
         };
         let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
-        // A rule that wants the type of a new kind of node gets a stand-in, and what the rules did doesn't count: they
-        // run again. With all kinds there are no new ones.
-        for all_kinds in [AllKinds::No, AllKinds::No, AllKinds::Yes] {
+        // A rule that wants what the file's types don't have gets a stand-in, and what the rules did doesn't count:
+        // they run again, with what they wanted. So only a run in which no rule wanted anything counts.
+        let mut all_kinds = AllKinds::No;
+        let mut wanted_kinds = 0;
+        for _ in 0..MOST_RUNS {
             outcome = run(all_kinds);
-            let new = std::mem::take(&mut *kinds_without_types.lock());
+            let new = std::mem::take(&mut *wants.lock());
             if new.is_empty() {
                 break;
             }
-            self.state.lock().want_types_of(&new);
+            outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
+            self.state.lock().want(&new);
+            wanted_kinds += usize::from(!new.kinds.is_empty());
+            // With all kinds there are no new ones.
+            if wanted_kinds == 2 {
+                all_kinds = AllKinds::Yes;
+            }
         }
         let (reports, used) = outcome?;
         scopes::mark_used(file, used.into_iter());
@@ -865,7 +907,7 @@ impl<'e> Host<'e> {
             wants_fixes,
             physical_path_len,
             types,
-            kinds_without_types,
+            wants,
         } = *run_options;
         let text = file.text();
         let offsets = Utf16OffsetTable::without_bom(text);
@@ -936,6 +978,14 @@ impl<'e> Host<'e> {
             ask::CONFIG_COMMENTS => directives::write(file, &offsets, out),
             ask::TYPES => wire::words(out, types.map_or(&[][..], |it| &it.words)),
             ask::TYPE_NAMES => out.extend_from_slice(types.map_or(&[][..], |it| &it.names)),
+            ask::TYPE_TABLE => wire::words(out, types.map_or(&[][..], |it| &it.table)),
+            ask::TYPE_VALUES => out.extend_from_slice(types.map_or(&[][..], |it| &it.values)),
+            ask::WANTED_OF_TYPES => {
+                let wanted = std::str::from_utf8(details).ok();
+                let wanted = wanted.and_then(|it| it.parse::<u32>().ok());
+                let all = types::wanted::ALL | types::wanted::ALL_KINDS;
+                wants.lock().of_types |= wanted.unwrap_or(0) & all;
+            }
             ask::WANTED_TYPE => {
                 let mut kind: NodeKind = [0; 2];
                 let mut at = 0;
@@ -949,7 +999,7 @@ impl<'e> Host<'e> {
                         }
                     }
                 }
-                kinds_without_types.lock().push(kind);
+                wants.lock().kinds.push(kind);
             }
             ask::TOKENS => tokens::write(file, &offsets, out),
             ask::COMMENTS => tokens::write_comments(file, &offsets, out),

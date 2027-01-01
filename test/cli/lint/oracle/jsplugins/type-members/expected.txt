@@ -1,0 +1,735 @@
+members.ts 1:1-75:1 Program: in: intrinsicName; intrinsicName: error
+members.ts 1:1-1:49 TSDeclareFunction: symbol: it it it it; calls: void
+members.ts 1:18-1:20 Identifier in TSDeclareFunction.id: symbol: it it it it; calls: void
+members.ts 1:21-1:41 RestElement: symbol: Array Array Array Array; isArrayType: true
+members.ts 1:24-1:30 Identifier in RestElement.argument: symbol: Array Array Array Array; isArrayType: true
+members.ts 1:30-1:41 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 1:32-1:41 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+members.ts 1:32-1:39 TSUnknownKeyword: in: intrinsicName; intrinsicName: unknown
+members.ts 1:42-1:48 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 1:44-1:48 TSVoidKeyword: in: intrinsicName; intrinsicName: void
+members.ts 2:1-2:51 TSDeclareFunction: symbol: same same same same; calls: void
+members.ts 2:18-2:22 Identifier in TSDeclareFunction.id: symbol: same same same same; calls: void
+members.ts 2:23-2:43 RestElement: symbol: Array Array Array Array; isArrayType: true
+members.ts 2:26-2:32 Identifier in RestElement.argument: symbol: Array Array Array Array; isArrayType: true
+members.ts 2:32-2:43 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 2:34-2:43 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+members.ts 2:34-2:41 TSUnknownKeyword: in: intrinsicName; intrinsicName: unknown
+members.ts 2:44-2:50 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 2:46-2:50 TSVoidKeyword: in: intrinsicName; intrinsicName: void
+members.ts 3:1-3:30 TSTypeAliasDeclaration: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 3:6-3:11 Identifier in TSTypeAliasDeclaration.id: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 3:14-3:29 TSUnionType: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 3:14-3:20 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 3:23-3:29 TSNumberKeyword: in: intrinsicName; intrinsicName: number
+members.ts 4:1-4:36 TSTypeAliasDeclaration: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 4:6-4:13 Identifier in TSTypeAliasDeclaration.id: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 4:16-4:35 TSUnionType: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 4:16-4:24 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 4:18-4:22 TSPropertySignature: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 4:18-4:19 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 4:19-4:22 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 4:21-4:22 TSLiteralType: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 4:21-4:22 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 4:27-4:35 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 4:29-4:33 TSPropertySignature: is: Literal|NumberLiteral; in: value; value: 2
+members.ts 4:29-4:30 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; in: value; value: 2
+members.ts 4:30-4:33 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 4:32-4:33 TSLiteralType: is: Literal|NumberLiteral; in: value; value: 2
+members.ts 4:32-4:33 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 5:1-5:33 TSTypeAliasDeclaration: is: Intersection|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 5:6-5:10 Identifier in TSTypeAliasDeclaration.id: is: Intersection|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 5:13-5:32 TSIntersectionType: is: Intersection|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 5:13-5:21 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 5:15-5:19 TSPropertySignature: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 5:15-5:16 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 5:16-5:19 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 5:18-5:19 TSLiteralType: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 5:18-5:19 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 5:24-5:32 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 5:26-5:30 TSPropertySignature: is: Literal|NumberLiteral; in: value; value: 2
+members.ts 5:26-5:27 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; in: value; value: 2
+members.ts 5:27-5:30 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 5:29-5:30 TSLiteralType: is: Literal|NumberLiteral; in: value; value: 2
+members.ts 5:29-5:30 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 6:1-6:27 TSTypeAliasDeclaration: is: Union|UnionOrIntersection; in: types; types: [Array, T/TypeParameter]; aliasSymbol: Generic Generic Generic Generic
+members.ts 6:6-6:13 Identifier in TSTypeAliasDeclaration.id: is: Union|UnionOrIntersection; in: types; types: [Array, T/TypeParameter]; aliasSymbol: Generic Generic Generic Generic
+members.ts 6:13-6:16 TSTypeParameterDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 6:14-6:15 TSTypeParameter: is: TypeParameter; symbol: T T T T
+members.ts 6:14-6:15 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+members.ts 6:19-6:26 TSUnionType: is: Union|UnionOrIntersection; in: types; types: [Array, T/TypeParameter]; aliasSymbol: Generic Generic Generic Generic
+members.ts 6:19-6:20 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 6:19-6:20 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 6:23-6:26 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+members.ts 6:23-6:24 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 6:23-6:24 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 7:1-7:25 TSInterfaceDeclaration: symbol: Shape Shape Shape Shape
+members.ts 7:11-7:16 Identifier in TSInterfaceDeclaration.id: symbol: Shape Shape Shape Shape
+members.ts 7:17-7:25 TSInterfaceBody: symbol: Shape Shape Shape Shape
+members.ts 7:19-7:23 TSPropertySignature: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 7:19-7:20 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 7:20-7:23 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 7:22-7:23 TSLiteralType: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 7:22-7:23 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 8:1-8:27 TSInterfaceDeclaration: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 8:11-8:18 Identifier in TSInterfaceDeclaration.id: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 8:19-8:27 TSInterfaceBody: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 8:21-8:25 TSPropertySignature: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 8:21-8:22 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 8:22-8:25 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 8:24-8:25 TSLiteralType: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 8:24-8:25 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 9:1-9:84 ClassDeclaration: symbol: Store Store Store Store
+members.ts 9:7-9:12 Identifier in ClassDeclaration.id: symbol: Store Store Store Store
+members.ts 9:12-9:15 TSTypeParameterDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 9:13-9:14 TSTypeParameter: is: TypeParameter; symbol: T T T T
+members.ts 9:13-9:14 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+members.ts 9:16-9:84 ClassBody: symbol: Store Store Store Store
+members.ts 9:18-9:27 PropertyDefinition: is: TypeParameter; symbol: T T T T
+members.ts 9:18-9:22 Identifier in PropertyDefinition.key: is: TypeParameter; symbol: T T T T
+members.ts 9:23-9:26 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 9:25-9:26 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 9:25-9:26 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 9:28-9:82 MethodDefinition: symbol: create create create create; calls: Store
+members.ts 9:35-9:41 Identifier in MethodDefinition.key: symbol: create create create create; calls: Store
+members.ts 9:41-9:82 FunctionExpression: symbol: create create create create; calls: Store
+members.ts 9:43-9:58 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 9:45-9:58 TSTypeReference: symbol: Store Store Store Store
+members.ts 9:45-9:50 Identifier in TSTypeReference.typeName: symbol: Store Store Store Store
+members.ts 9:50-9:58 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 9:51-9:57 TSNumberKeyword: in: intrinsicName; intrinsicName: number
+members.ts 9:59-9:82 BlockStatement: in: intrinsicName; intrinsicName: error
+members.ts 9:61-9:80 ReturnStatement: in: intrinsicName; intrinsicName: error
+members.ts 9:68-9:79 NewExpression: symbol: Store Store Store Store
+members.ts 9:72-9:77 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 10:1-10:17 ClassDeclaration: symbol: __Store __Store ___Store ___Store
+members.ts 10:7-10:14 Identifier in ClassDeclaration.id: symbol: __Store __Store ___Store ___Store
+members.ts 10:15-10:17 ClassBody: symbol: __Store __Store ___Store ___Store
+members.ts 11:1-11:68 ClassDeclaration: symbol: Private Private Private Private
+members.ts 11:7-11:14 Identifier in ClassDeclaration.id: symbol: Private Private Private Private
+members.ts 11:15-11:68 ClassBody: symbol: Private Private Private Private
+members.ts 11:17-11:29 MethodDefinition: symbol: #secret #secret __#1@#secret __#1@#secret; calls: void
+members.ts 11:17-11:24 PrivateIdentifier in MethodDefinition.key: symbol: #secret #secret __#1@#secret __#1@#secret; calls: void
+members.ts 11:24-11:29 FunctionExpression: symbol: #secret #secret __#1@#secret __#1@#secret; calls: void
+members.ts 11:27-11:29 BlockStatement: in: intrinsicName; intrinsicName: error
+members.ts 11:30-11:66 MethodDefinition: symbol: method method method method; calls: void
+members.ts 11:30-11:36 Identifier in MethodDefinition.key: symbol: method method method method; calls: void
+members.ts 11:36-11:66 FunctionExpression: symbol: method method method method; calls: void
+members.ts 11:39-11:66 BlockStatement: in: intrinsicName; intrinsicName: error
+members.ts 11:41-11:64 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 11:41-11:63 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 11:41-11:43 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 11:44-11:56 MemberExpression: symbol: #secret #secret __#1@#secret __#1@#secret; calls: void
+members.ts 11:44-11:48 ThisExpression: is: TypeParameter; symbol: Private Private Private Private
+members.ts 11:49-11:56 PrivateIdentifier in MemberExpression.property: in: intrinsicName; intrinsicName: error
+members.ts 11:58-11:62 ThisExpression: is: TypeParameter; symbol: Private Private Private Private
+members.ts 12:1-12:32 TSEnumDeclaration: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 12:6-12:11 Identifier in TSEnumDeclaration.id: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 12:12-12:32 TSEnumBody: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 12:14-12:17 TSEnumMember: is: Literal|NumberLiteral; in: value; value: 0; symbol: Red Red Red Red
+members.ts 12:14-12:17 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; in: value; value: 0; symbol: Red Red Red Red
+members.ts 12:19-12:30 TSEnumMember: is: Literal|StringLiteral; in: value; value: "g"; symbol: Green Green Green Green
+members.ts 12:19-12:24 Identifier in TSEnumMember.id: is: Literal|StringLiteral; in: value; value: "g"; symbol: Green Green Green Green
+members.ts 12:27-12:30 Literal in TSEnumMember.initializer: is: Literal|StringLiteral; in: value; value: "g"
+members.ts 13:1-13:18 TSEnumDeclaration: is: Literal|NumberLiteral; in: value; value: 0; symbol: Only Only Only Only
+members.ts 13:6-13:9 Identifier in TSEnumDeclaration.id: is: Literal|NumberLiteral; in: value; value: 0; symbol: Only Only Only Only
+members.ts 13:10-13:18 TSEnumBody: is: Literal|NumberLiteral; in: value; value: 0; symbol: Only Only Only Only
+members.ts 13:12-13:16 TSEnumMember: is: Literal|NumberLiteral; in: value; value: 0; symbol: Only Only Only Only
+members.ts 13:12-13:16 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; in: value; value: 0; symbol: Only Only Only Only
+members.ts 14:1-14:28 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 14:15-14:27 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 14:15-14:27 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 14:20-14:27 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 14:22-14:27 TSTypeReference: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 14:22-14:27 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 15:1-15:29 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 15:15-15:28 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 15:15-15:28 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 15:21-15:28 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 15:23-15:28 TSTypeReference: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 15:23-15:28 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 16:1-16:36 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 16:15-16:35 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 16:15-16:35 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 16:26-16:35 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 16:28-16:35 TSTypeReference: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 16:28-16:35 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 17:1-17:26 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 17:15-17:25 VariableDeclarator: is: Intersection|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 17:15-17:25 Identifier in VariableDeclarator.id: is: Intersection|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 17:19-17:25 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 17:21-17:25 TSTypeReference: is: Intersection|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 17:21-17:25 Identifier in TSTypeReference.typeName: is: Intersection|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 18:1-18:41 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 18:15-18:40 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 18:15-18:40 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 18:22-18:40 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 18:24-18:40 TSTypeReference: is: Union|UnionOrIntersection; in: types; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 18:24-18:31 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; in: types; types: [Array, T/TypeParameter]; aliasSymbol: Generic Generic Generic Generic
+members.ts 18:31-18:40 TSTypeParameterInstantiation: is: Union|UnionOrIntersection; in: types; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 18:32-18:39 TSBooleanKeyword: is: Union|UnionOrIntersection; in: types intrinsicName; types: [false, true]; intrinsicName: boolean
+members.ts 19:1-19:28 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 19:15-19:27 VariableDeclarator: symbol: Shape Shape Shape Shape
+members.ts 19:15-19:27 Identifier in VariableDeclarator.id: symbol: Shape Shape Shape Shape
+members.ts 19:20-19:27 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 19:22-19:27 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 19:22-19:27 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 20:1-20:29 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 20:15-20:28 VariableDeclarator: symbol: Shape Shape Shape Shape
+members.ts 20:15-20:28 Identifier in VariableDeclarator.id: symbol: Shape Shape Shape Shape
+members.ts 20:21-20:28 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 20:23-20:28 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 20:23-20:28 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 21:1-21:32 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 21:15-21:31 VariableDeclarator: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 21:15-21:31 Identifier in VariableDeclarator.id: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 21:22-21:31 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 21:24-21:31 TSTypeReference: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 21:24-21:31 Identifier in TSTypeReference.typeName: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 22:1-22:28 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 22:15-22:27 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 22:15-22:27 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 22:20-22:27 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 22:22-22:27 TSTypeReference: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 22:22-22:27 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 23:1-23:40 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 23:15-23:39 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: [Shape, undefined]
+members.ts 23:15-23:39 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: [Shape, undefined]
+members.ts 23:20-23:39 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 23:22-23:39 TSUnionType: is: Union|UnionOrIntersection; in: types; types: [Shape, undefined]
+members.ts 23:22-23:27 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 23:22-23:27 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 23:30-23:39 TSUndefinedKeyword: in: intrinsicName; intrinsicName: undefined
+members.ts 24:1-24:30 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 24:15-24:29 VariableDeclarator: symbol: Array Array Array Array; isArrayType: true
+members.ts 24:15-24:29 Identifier in VariableDeclarator.id: symbol: Array Array Array Array; isArrayType: true
+members.ts 24:19-24:29 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 24:21-24:29 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+members.ts 24:21-24:27 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 25:1-25:47 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 25:15-25:46 VariableDeclarator: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 25:15-25:46 Identifier in VariableDeclarator.id: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 25:27-25:46 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 25:29-25:46 TSTypeOperator: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 25:38-25:46 TSArrayType: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 25:38-25:44 TSNumberKeyword: in: intrinsicName; intrinsicName: number
+members.ts 26:1-26:49 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 26:15-26:48 VariableDeclarator: symbol: Array Array Array Array; isArrayType: true
+members.ts 26:15-26:48 Identifier in VariableDeclarator.id: symbol: Array Array Array Array; isArrayType: true
+members.ts 26:26-26:48 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 26:28-26:48 TSTypeReference: symbol: Array Array Array Array; isArrayType: true
+members.ts 26:28-26:33 Identifier in TSTypeReference.typeName: symbol: Array Array Array Array; isArrayType: true
+members.ts 26:33-26:48 TSTypeParameterInstantiation: symbol: Array Array Array Array; isArrayType: true
+members.ts 26:34-26:47 TSTypeReference: symbol: Array Array Array Array; isArrayType: true
+members.ts 26:34-26:39 Identifier in TSTypeReference.typeName: symbol: Array Array Array Array; isArrayType: true
+members.ts 26:39-26:47 TSTypeParameterInstantiation: symbol: Array Array Array Array; isArrayType: true
+members.ts 26:40-26:46 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 27:1-27:38 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 27:15-27:37 VariableDeclarator: isTupleType: true
+members.ts 27:15-27:37 Identifier in VariableDeclarator.id: isTupleType: true
+members.ts 27:19-27:37 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 27:21-27:37 TSTupleType: isTupleType: true
+members.ts 27:22-27:28 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 27:30-27:36 TSNumberKeyword: in: intrinsicName; intrinsicName: number
+members.ts 28:1-28:62 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 28:15-28:61 VariableDeclarator: isTupleType: true
+members.ts 28:15-28:61 Identifier in VariableDeclarator.id: isTupleType: true
+members.ts 28:27-28:61 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 28:29-28:61 TSTypeOperator: isTupleType: true
+members.ts 28:38-28:61 TSTupleType: isTupleType: true
+members.ts 28:39-28:48 TSNamedTupleMember: in: intrinsicName; intrinsicName: string
+members.ts 28:39-28:40 Identifier in TSNamedTupleMember.label: in: intrinsicName; intrinsicName: error
+members.ts 28:42-28:48 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 28:50-28:60 TSNamedTupleMember: is: Union|UnionOrIntersection; in: types; types: [number, undefined]
+members.ts 28:50-28:51 Identifier in TSNamedTupleMember.label: in: intrinsicName; intrinsicName: error
+members.ts 28:54-28:60 TSNumberKeyword: in: intrinsicName; intrinsicName: number
+members.ts 29:1-29:42 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 29:15-29:41 VariableDeclarator: symbol: Iterable Iterable Iterable Iterable
+members.ts 29:15-29:41 Identifier in VariableDeclarator.id: symbol: Iterable Iterable Iterable Iterable
+members.ts 29:23-29:41 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 29:25-29:41 TSTypeReference: symbol: Iterable Iterable Iterable Iterable
+members.ts 29:25-29:33 Identifier in TSTypeReference.typeName: symbol: Iterable Iterable Iterable Iterable
+members.ts 29:33-29:41 TSTypeParameterInstantiation: symbol: Iterable Iterable Iterable Iterable
+members.ts 29:34-29:40 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 30:1-30:40 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 30:15-30:39 VariableDeclarator: symbol: Map Map Map Map
+members.ts 30:15-30:39 Identifier in VariableDeclarator.id: symbol: Map Map Map Map
+members.ts 30:18-30:39 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 30:20-30:39 TSTypeReference: symbol: Map Map Map Map
+members.ts 30:20-30:23 Identifier in TSTypeReference.typeName: symbol: Map Map Map Map
+members.ts 30:23-30:39 TSTypeParameterInstantiation: symbol: Map Map Map Map
+members.ts 30:24-30:30 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 30:32-30:38 TSNumberKeyword: in: intrinsicName; intrinsicName: number
+members.ts 31:1-31:40 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 31:15-31:39 VariableDeclarator: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 31:15-31:39 Identifier in VariableDeclarator.id: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 31:18-31:39 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 31:20-31:39 TSTypeReference: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 31:20-31:31 Identifier in TSTypeReference.typeName: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 31:31-31:39 TSTypeParameterInstantiation: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 31:32-31:38 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 32:1-32:51 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 32:15-32:50 VariableDeclarator: symbol: Promise Promise Promise Promise
+members.ts 32:15-32:50 Identifier in VariableDeclarator.id: symbol: Promise Promise Promise Promise
+members.ts 32:22-32:50 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 32:24-32:50 TSTypeReference: symbol: Promise Promise Promise Promise
+members.ts 32:24-32:31 Identifier in TSTypeReference.typeName: symbol: Promise Promise Promise Promise
+members.ts 32:31-32:50 TSTypeParameterInstantiation: symbol: Promise Promise Promise Promise
+members.ts 32:32-32:49 TSUnionType: is: Union|UnionOrIntersection; in: types; types: [Shape, undefined]
+members.ts 32:32-32:37 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 32:32-32:37 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 32:40-32:49 TSUndefinedKeyword: in: intrinsicName; intrinsicName: undefined
+members.ts 33:1-33:38 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 33:15-33:37 VariableDeclarator: in: types; types: [string]
+members.ts 33:15-33:37 Identifier in VariableDeclarator.id: in: types; types: [string]
+members.ts 33:23-33:37 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 33:25-33:37 TSTemplateLiteralType: in: types; types: [string]
+members.ts 33:25-33:29 TemplateElement: in: intrinsicName; intrinsicName: error
+members.ts 33:29-33:35 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 33:35-33:37 TemplateElement: in: intrinsicName; intrinsicName: error
+members.ts 34:1-34:32 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 34:15-34:31 VariableDeclarator: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 34:15-34:31 Identifier in VariableDeclarator.id: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 34:18-34:31 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 34:20-34:31 TSTypeOperator: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 34:26-34:31 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 34:26-34:31 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 35:1-35:31 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 35:15-35:30 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: [-20n/Literal, 10n/Literal]
+members.ts 35:15-35:30 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: [-20n/Literal, 10n/Literal]
+members.ts 35:18-35:30 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 35:20-35:30 TSUnionType: is: Union|UnionOrIntersection; in: types; types: [-20n/Literal, 10n/Literal]
+members.ts 35:20-35:23 TSLiteralType: is: Literal; in: value; value: 10n
+members.ts 35:20-35:23 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 35:26-35:30 TSLiteralType: is: Literal; in: value; value: -20n
+members.ts 35:26-35:30 UnaryExpression: is: Literal; in: value; value: -20n
+members.ts 35:27-35:30 Literal in UnaryExpression.argument: is: Literal; in: value; value: 20n
+members.ts 36:1-36:27 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 36:15-36:26 VariableDeclarator: is: Literal|NumberLiteral; in: value; value: null
+members.ts 36:15-36:26 Identifier in VariableDeclarator.id: is: Literal|NumberLiteral; in: value; value: null
+members.ts 36:19-36:26 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 36:21-36:26 TSLiteralType: is: Literal|NumberLiteral; in: value; value: null
+members.ts 36:21-36:26 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 37:1-37:55 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 37:15-37:54 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: ["\ud83d"/Literal/StringLiteral, "a\u0000b"/Literal/StringLiteral, "quote\"d"/Literal/StringLiteral]
+members.ts 37:15-37:54 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: ["\ud83d"/Literal/StringLiteral, "a\u0000b"/Literal/StringLiteral, "quote\"d"/Literal/StringLiteral]
+members.ts 37:19-37:54 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 37:21-37:54 TSUnionType: is: Union|UnionOrIntersection; in: types; types: ["\ud83d"/Literal/StringLiteral, "a\u0000b"/Literal/StringLiteral, "quote\"d"/Literal/StringLiteral]
+members.ts 37:21-37:31 TSLiteralType: is: Literal|StringLiteral; in: value; value: "a\u0000b"
+members.ts 37:21-37:31 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 37:34-37:42 TSLiteralType: is: Literal|StringLiteral; in: value; value: "\ud83d"
+members.ts 37:34-37:42 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 37:45-37:54 TSLiteralType: is: Literal|StringLiteral; in: value; value: "quote\"d"
+members.ts 37:45-37:54 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 38:1-38:40 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 38:15-38:39 VariableDeclarator: is: Union|UnionOrIntersection; in: types; types: [-1.5/Literal/NumberLiteral, 0/Literal/NumberLiteral, 1e+21/Literal/NumberLiteral]
+members.ts 38:15-38:39 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types; types: [-1.5/Literal/NumberLiteral, 0/Literal/NumberLiteral, 1e+21/Literal/NumberLiteral]
+members.ts 38:22-38:39 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 38:24-38:39 TSUnionType: is: Union|UnionOrIntersection; in: types; types: [-1.5/Literal/NumberLiteral, 0/Literal/NumberLiteral, 1e+21/Literal/NumberLiteral]
+members.ts 38:24-38:25 TSLiteralType: is: Literal|NumberLiteral; in: value; value: 0
+members.ts 38:24-38:25 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 38:28-38:32 TSLiteralType: is: Literal|NumberLiteral; in: value; value: -1.5
+members.ts 38:28-38:32 UnaryExpression: is: Literal|NumberLiteral; in: value; value: -1.5
+members.ts 38:29-38:32 Literal in UnaryExpression.argument: is: Literal|NumberLiteral; in: value; value: 1.5
+members.ts 38:35-38:39 TSLiteralType: is: Literal|NumberLiteral; in: value; value: 1e+21
+members.ts 38:35-38:39 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: error
+members.ts 39:1-39:29 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 39:15-39:28 VariableDeclarator: is: Union|UnionOrIntersection; in: types intrinsicName; types: [false, true]; intrinsicName: boolean
+members.ts 39:15-39:28 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; in: types intrinsicName; types: [false, true]; intrinsicName: boolean
+members.ts 39:19-39:28 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 39:21-39:28 TSBooleanKeyword: is: Union|UnionOrIntersection; in: types intrinsicName; types: [false, true]; intrinsicName: boolean
+members.ts 40:1-40:27 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 40:15-40:26 VariableDeclarator: in: intrinsicName; intrinsicName: true
+members.ts 40:15-40:26 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: true
+members.ts 40:20-40:26 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 40:22-40:26 TSLiteralType: in: intrinsicName; intrinsicName: true
+members.ts 40:22-40:26 Literal in TSLiteralType.literal: in: intrinsicName; intrinsicName: true
+members.ts 41:1-41:29 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 41:15-41:28 VariableDeclarator: in: intrinsicName; intrinsicName: null
+members.ts 41:15-41:28 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: null
+members.ts 41:22-41:28 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 41:24-41:28 TSNullKeyword: in: intrinsicName; intrinsicName: null
+members.ts 42:1-42:33 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 42:15-42:32 VariableDeclarator: in: intrinsicName; intrinsicName: undefined
+members.ts 42:15-42:32 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: undefined
+members.ts 42:21-42:32 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 42:23-42:32 TSUndefinedKeyword: in: intrinsicName; intrinsicName: undefined
+members.ts 43:1-43:29 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 43:15-43:28 VariableDeclarator: in: intrinsicName; intrinsicName: any
+members.ts 43:15-43:28 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: any
+members.ts 43:23-43:28 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 43:25-43:28 TSAnyKeyword: in: intrinsicName; intrinsicName: any
+members.ts 44:1-44:33 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 44:15-44:32 VariableDeclarator: in: intrinsicName; intrinsicName: unknown
+members.ts 44:15-44:32 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: unknown
+members.ts 44:23-44:32 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 44:25-44:32 TSUnknownKeyword: in: intrinsicName; intrinsicName: unknown
+members.ts 45:1-45:33 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 45:15-45:32 VariableDeclarator: in: intrinsicName; intrinsicName: never
+members.ts 45:15-45:32 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: never
+members.ts 45:25-45:32 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 45:27-45:32 TSNeverKeyword: in: intrinsicName; intrinsicName: never
+members.ts 46:1-46:27 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 46:15-46:26 VariableDeclarator: in: intrinsicName; intrinsicName: void
+members.ts 46:15-46:26 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: void
+members.ts 46:20-46:26 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 46:22-46:26 TSVoidKeyword: in: intrinsicName; intrinsicName: void
+members.ts 47:1-47:27 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 47:15-47:26 VariableDeclarator: in: intrinsicName; intrinsicName: symbol
+members.ts 47:15-47:26 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: symbol
+members.ts 47:18-47:26 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 47:20-47:26 TSSymbolKeyword: in: intrinsicName; intrinsicName: symbol
+members.ts 48:1-48:37 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 48:15-48:36 VariableDeclarator: symbol: unique unique unique unique
+members.ts 48:15-48:36 Identifier in VariableDeclarator.id: symbol: unique unique unique unique
+members.ts 48:21-48:36 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 48:23-48:36 TSTypeOperator: symbol: unique unique unique unique
+members.ts 48:30-48:36 TSSymbolKeyword: in: intrinsicName; intrinsicName: symbol
+members.ts 49:1-49:27 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 49:15-49:26 VariableDeclarator: in: intrinsicName; intrinsicName: object
+members.ts 49:15-49:26 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: object
+members.ts 49:18-49:26 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 49:20-49:26 TSObjectKeyword: in: intrinsicName; intrinsicName: object
+members.ts 50:1-50:35 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 50:15-50:34 VariableDeclarator: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 50:15-50:34 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 50:25-50:34 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 50:27-50:34 TSTypeReference: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 50:27-50:34 Identifier in TSTypeReference.typeName: in: intrinsicName; intrinsicName: unresolved
+members.ts 51:1-51:37 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 51:15-51:36 VariableDeclarator: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2
+members.ts 51:15-51:36 Identifier in VariableDeclarator.id: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2
+members.ts 51:26-51:36 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 51:28-51:36 TSTypeReference: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2
+members.ts 51:28-51:36 Identifier in TSTypeReference.typeName: in: intrinsicName; intrinsicName: unresolved
+members.ts 52:1-52:44 TSDeclareFunction: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 52:18-52:22 Identifier in TSDeclareFunction.id: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 52:24-52:43 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 52:26-52:43 TSUnionType: is: Union|UnionOrIntersection; in: types; types: [Shape, undefined]
+members.ts 52:26-52:31 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 52:26-52:31 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 52:34-52:43 TSUndefinedKeyword: in: intrinsicName; intrinsicName: undefined
+members.ts 53:1-53:44 TSDeclareFunction: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 53:18-53:22 Identifier in TSDeclareFunction.id: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 53:23-53:35 Identifier in TSDeclareFunction.params: in: intrinsicName; intrinsicName: string
+members.ts 53:27-53:35 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 53:29-53:35 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 53:36-53:43 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 53:38-53:43 TSTypeReference: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 53:38-53:43 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 54:1-54:46 TSDeclareFunction: symbol: make make make make; calls: __type
+members.ts 54:18-54:22 Identifier in TSDeclareFunction.id: symbol: make make make make; calls: __type
+members.ts 54:24-54:45 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 54:26-54:45 TSFunctionType: symbol: __type __type __type __type; calls: Store
+members.ts 54:29-54:45 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 54:32-54:45 TSTypeReference: symbol: Store Store Store Store
+members.ts 54:32-54:37 Identifier in TSTypeReference.typeName: symbol: Store Store Store Store
+members.ts 54:37-54:45 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 54:38-54:44 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 55:1-55:38 TSDeclareFunction: symbol: returnsVoid returnsVoid returnsVoid returnsVoid; calls: void
+members.ts 55:18-55:29 Identifier in TSDeclareFunction.id: symbol: returnsVoid returnsVoid returnsVoid returnsVoid; calls: void
+members.ts 55:31-55:37 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 55:33-55:37 TSVoidKeyword: in: intrinsicName; intrinsicName: void
+members.ts 56:1-56:46 TSDeclareFunction: symbol: returnsSelf returnsSelf returnsSelf returnsSelf; calls: T/TypeParameter
+members.ts 56:18-56:29 Identifier in TSDeclareFunction.id: symbol: returnsSelf returnsSelf returnsSelf returnsSelf; calls: T/TypeParameter
+members.ts 56:29-56:32 TSTypeParameterDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 56:30-56:31 TSTypeParameter: is: TypeParameter; symbol: T T T T
+members.ts 56:30-56:31 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+members.ts 56:33-56:41 Identifier in TSDeclareFunction.params: is: TypeParameter; symbol: T T T T
+members.ts 56:38-56:41 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 56:40-56:41 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 56:40-56:41 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 56:42-56:45 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 56:44-56:45 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 56:44-56:45 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 57:1-57:32 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 57:15-57:31 VariableDeclarator: symbol: __type __type __type __type
+members.ts 57:15-57:31 Identifier in VariableDeclarator.id: symbol: __type __type __type __type
+members.ts 57:27-57:31 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 57:29-57:31 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 58:1-58:42 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 58:7-58:41 VariableDeclarator: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+members.ts 58:7-58:19 Identifier in VariableDeclarator.id: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+members.ts 58:22-58:41 TSInstantiationExpression: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+members.ts 58:22-58:33 Identifier in TSInstantiationExpression.expression: symbol: returnsSelf returnsSelf returnsSelf returnsSelf; calls: T/TypeParameter
+members.ts 58:33-58:41 TSTypeParameterInstantiation: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+members.ts 58:34-58:40 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 59:1-59:89 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 59:15-59:88 VariableDeclarator: symbol: __type __type __type __type; calls: Color/Union/UnionOrIntersection; constructs: Store, ___Store
+members.ts 59:15-59:88 Identifier in VariableDeclarator.id: symbol: __type __type __type __type; calls: Color/Union/UnionOrIntersection; constructs: Store, ___Store
+members.ts 59:24-59:88 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 59:26-59:88 TSTypeLiteral: symbol: __type __type __type __type; calls: Color/Union/UnionOrIntersection; constructs: Store, ___Store
+members.ts 59:28-59:50 TSConstructSignatureDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 59:34-59:49 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 59:36-59:49 TSTypeReference: symbol: Store Store Store Store
+members.ts 59:36-59:41 Identifier in TSTypeReference.typeName: symbol: Store Store Store Store
+members.ts 59:41-59:49 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 59:42-59:48 TSNumberKeyword: in: intrinsicName; intrinsicName: number
+members.ts 59:51-59:76 TSConstructSignatureDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 59:56-59:65 Identifier in TSConstructSignatureDeclaration.params: in: intrinsicName; intrinsicName: string
+members.ts 59:57-59:65 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 59:59-59:65 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 59:66-59:75 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 59:68-59:75 TSTypeReference: symbol: __Store __Store ___Store ___Store
+members.ts 59:68-59:75 Identifier in TSTypeReference.typeName: symbol: __Store __Store ___Store ___Store
+members.ts 59:77-59:86 TSCallSignatureDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 59:79-59:86 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 59:81-59:86 TSTypeReference: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 59:81-59:86 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 60:1-60:42 VariableDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 60:15-60:41 VariableDeclarator: symbol: __type __type __type __type; calls: Promise
+members.ts 60:15-60:41 Identifier in VariableDeclarator.id: symbol: __type __type __type __type; calls: Promise
+members.ts 60:20-60:41 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 60:22-60:41 TSFunctionType: symbol: __type __type __type __type; calls: Promise
+members.ts 60:25-60:41 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 60:28-60:41 TSTypeReference: symbol: Promise Promise Promise Promise
+members.ts 60:28-60:35 Identifier in TSTypeReference.typeName: symbol: Promise Promise Promise Promise
+members.ts 60:35-60:41 TSTypeParameterInstantiation: symbol: Promise Promise Promise Promise
+members.ts 60:36-60:40 TSVoidKeyword: in: intrinsicName; intrinsicName: void
+members.ts 61:1-61:83 FunctionDeclaration: symbol: typed typed typed typed; calls: void
+members.ts 61:10-61:15 Identifier in FunctionDeclaration.id: symbol: typed typed typed typed; calls: void
+members.ts 61:15-61:51 TSTypeParameterDeclaration: in: intrinsicName; intrinsicName: error
+members.ts 61:16-61:31 TSTypeParameter: is: TypeParameter; symbol: T T T T
+members.ts 61:16-61:17 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+members.ts 61:26-61:31 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 61:26-61:31 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 61:33-61:50 TSTypeParameter: is: TypeParameter; symbol: K K K K
+members.ts 61:33-61:34 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: K K K K
+members.ts 61:43-61:50 TSTypeOperator: is: IndexType
+members.ts 61:49-61:50 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 61:49-61:50 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 61:52-61:56 Identifier in FunctionDeclaration.params: is: TypeParameter; symbol: T T T T
+members.ts 61:53-61:56 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 61:55-61:56 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 61:55-61:56 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 61:58-61:62 Identifier in FunctionDeclaration.params: is: TypeParameter; symbol: K K K K
+members.ts 61:59-61:62 TSTypeAnnotation: in: intrinsicName; intrinsicName: error
+members.ts 61:61-61:62 TSTypeReference: is: TypeParameter; symbol: K K K K
+members.ts 61:61-61:62 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: K K K K
+members.ts 61:64-61:83 BlockStatement: in: intrinsicName; intrinsicName: error
+members.ts 61:66-61:81 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 61:66-61:80 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 61:66-61:68 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 61:69-61:70 Identifier in CallExpression.arguments: is: TypeParameter; symbol: T T T T
+members.ts 61:72-61:73 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [number, string, symbol]
+members.ts 61:75-61:79 MemberExpression: 
+members.ts 61:75-61:76 Identifier in MemberExpression.object: is: TypeParameter; symbol: T T T T
+members.ts 61:77-61:78 Identifier in MemberExpression.property: is: TypeParameter; symbol: K K K K
+members.ts 62:1-62:69 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 62:1-62:68 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 62:1-62:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 62:4-62:9 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 62:11-62:22 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 62:24-62:28 Identifier in CallExpression.arguments: is: Intersection|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 62:30-62:37 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 62:39-62:44 Identifier in CallExpression.arguments: symbol: Shape Shape Shape Shape
+members.ts 62:46-62:53 Identifier in CallExpression.arguments: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 62:55-62:60 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 62:62-62:67 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [Shape, undefined]
+members.ts 63:1-63:101 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 63:1-63:100 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 63:1-63:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 63:4-63:8 Identifier in CallExpression.arguments: symbol: Array Array Array Array; isArrayType: true
+members.ts 63:10-63:22 Identifier in CallExpression.arguments: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 63:24-63:35 Identifier in CallExpression.arguments: symbol: Array Array Array Array; isArrayType: true
+members.ts 63:37-63:41 Identifier in CallExpression.arguments: isTupleType: true
+members.ts 63:43-63:55 Identifier in CallExpression.arguments: isTupleType: true
+members.ts 63:57-63:65 Identifier in CallExpression.arguments: symbol: Iterable Iterable Iterable Iterable
+members.ts 63:67-63:70 Identifier in CallExpression.arguments: symbol: Map Map Map Map
+members.ts 63:72-63:75 Identifier in CallExpression.arguments: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 63:77-63:84 Identifier in CallExpression.arguments: symbol: Promise Promise Promise Promise
+members.ts 63:86-63:94 Identifier in CallExpression.arguments: in: types; types: [string]
+members.ts 63:96-63:99 Identifier in CallExpression.arguments: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 64:1-64:117 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 64:1-64:116 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 64:1-64:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 64:4-64:7 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [-20n/Literal, 10n/Literal]
+members.ts 64:9-64:13 Identifier in CallExpression.arguments: is: Literal|NumberLiteral; in: value; value: null
+members.ts 64:15-64:19 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: ["\ud83d"/Literal/StringLiteral, "a\u0000b"/Literal/StringLiteral, "quote\"d"/Literal/StringLiteral]
+members.ts 64:21-64:28 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [-1.5/Literal/NumberLiteral, 0/Literal/NumberLiteral, 1e+21/Literal/NumberLiteral]
+members.ts 64:30-64:34 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types intrinsicName; types: [false, true]; intrinsicName: boolean
+members.ts 64:36-64:41 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: true
+members.ts 64:43-64:50 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: null
+members.ts 64:52-64:58 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: undefined
+members.ts 64:60-64:68 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: any
+members.ts 64:70-64:78 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: unknown
+members.ts 64:80-64:90 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: never
+members.ts 64:92-64:97 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: void
+members.ts 64:99-64:102 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: symbol
+members.ts 64:104-64:110 Identifier in CallExpression.arguments: symbol: unique unique unique unique
+members.ts 64:112-64:115 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: object
+members.ts 65:1-65:71 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 65:1-65:70 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 65:1-65:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 65:4-65:8 Identifier in CallExpression.arguments: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 65:10-65:14 Identifier in CallExpression.arguments: symbol: make make make make; calls: __type
+members.ts 65:16-65:27 Identifier in CallExpression.arguments: symbol: returnsVoid returnsVoid returnsVoid returnsVoid; calls: void
+members.ts 65:29-65:40 Identifier in CallExpression.arguments: symbol: returnsSelf returnsSelf returnsSelf returnsSelf; calls: T/TypeParameter
+members.ts 65:42-65:51 Identifier in CallExpression.arguments: symbol: __type __type __type __type; calls: Color/Union/UnionOrIntersection; constructs: Store, ___Store
+members.ts 65:53-65:58 Identifier in CallExpression.arguments: symbol: __type __type __type __type; calls: Promise
+members.ts 65:60-65:65 Identifier in CallExpression.arguments: symbol: typed typed typed typed; calls: void
+members.ts 65:67-65:69 Identifier in CallExpression.arguments: symbol: it it it it; calls: void
+members.ts 66:1-66:118 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 66:1-66:117 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 66:1-66:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 66:4-66:9 Identifier in CallExpression.arguments: symbol: Store Store Store Store; constructs: Store
+members.ts 66:11-66:30 NewExpression: symbol: Store Store Store Store
+members.ts 66:15-66:20 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 66:20-66:28 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 66:21-66:27 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 66:32-66:46 CallExpression: symbol: Store Store Store Store
+members.ts 66:32-66:44 MemberExpression: symbol: create create create create; calls: Store
+members.ts 66:32-66:37 Identifier in MemberExpression.object: symbol: Store Store Store Store; constructs: Store
+members.ts 66:38-66:44 Identifier in MemberExpression.property: symbol: create create create create; calls: Store
+members.ts 66:48-66:55 Identifier in CallExpression.arguments: symbol: __Store __Store ___Store ___Store; constructs: ___Store
+members.ts 66:57-66:70 NewExpression: symbol: __Store __Store ___Store ___Store
+members.ts 66:61-66:68 Identifier in NewExpression.callee: symbol: __Store __Store ___Store ___Store; constructs: ___Store
+members.ts 66:72-66:77 Identifier in CallExpression.arguments: symbol: Color Color Color Color
+members.ts 66:79-66:88 MemberExpression: is: Literal|NumberLiteral; in: value; value: 0; symbol: Red Red Red Red
+members.ts 66:79-66:84 Identifier in MemberExpression.object: symbol: Color Color Color Color
+members.ts 66:85-66:88 Identifier in MemberExpression.property: is: Literal|NumberLiteral; in: value; value: 0; symbol: Red Red Red Red
+members.ts 66:90-66:101 MemberExpression: is: Literal|StringLiteral; in: value; value: "g"; symbol: Green Green Green Green
+members.ts 66:90-66:95 Identifier in MemberExpression.object: symbol: Color Color Color Color
+members.ts 66:96-66:101 Identifier in MemberExpression.property: is: Literal|StringLiteral; in: value; value: "g"; symbol: Green Green Green Green
+members.ts 66:103-66:106 Identifier in CallExpression.arguments: symbol: One One One One
+members.ts 66:108-66:116 MemberExpression: is: Literal|NumberLiteral; in: value; value: 0; symbol: Only Only Only Only
+members.ts 66:108-66:111 Identifier in MemberExpression.object: symbol: One One One One
+members.ts 66:112-66:116 Identifier in MemberExpression.property: is: Literal|NumberLiteral; in: value; value: 0; symbol: Only Only Only Only
+members.ts 67:1-67:112 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 67:1-67:111 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 67:1-67:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 67:4-67:12 ObjectExpression: not the checker's; symbol: __object __object __object __object
+members.ts 67:6-67:10 Property: in: intrinsicName; intrinsicName: number
+members.ts 67:6-67:7 Identifier in Property.key: in: intrinsicName; intrinsicName: number
+members.ts 67:9-67:10 Literal in Property.value: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 67:14-67:21 ArrowFunctionExpression: symbol: __function __function __function __function; calls: number
+members.ts 67:20-67:21 Literal in ArrowFunctionExpression.body: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 67:23-67:31 ClassExpression: symbol: __class __class __class __class; constructs: __class
+members.ts 67:29-67:31 ClassBody: symbol: __class __class __class __class; constructs: __class
+members.ts 67:33-67:52 FunctionExpression: symbol: named named named named; calls: void
+members.ts 67:42-67:47 Identifier in FunctionExpression.id: symbol: named named named named; calls: void
+members.ts 67:50-67:52 BlockStatement: in: intrinsicName; intrinsicName: error
+members.ts 67:54-67:62 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+members.ts 67:55-67:56 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 67:58-67:61 Literal in ArrayExpression.elements: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 67:64-67:81 TSAsExpression: isTupleType: true
+members.ts 67:64-67:72 ArrayExpression: isTupleType: true
+members.ts 67:65-67:66 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 67:68-67:71 Literal in ArrayExpression.elements: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 67:76-67:81 TSTypeReference: isTupleType: true
+members.ts 67:76-67:81 Identifier in TSTypeReference.typeName: in: intrinsicName; intrinsicName: unresolved
+members.ts 67:83-67:86 TemplateLiteral: is: Literal|StringLiteral; in: value; value: "t"
+members.ts 67:83-67:86 TemplateElement: is: Literal|StringLiteral; in: value; value: "t"
+members.ts 67:88-67:93 BinaryExpression: in: intrinsicName; intrinsicName: number
+members.ts 67:88-67:89 Literal in BinaryExpression.left: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 67:92-67:93 Literal in BinaryExpression.right: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 67:95-67:102 BinaryExpression: in: intrinsicName; intrinsicName: string
+members.ts 67:95-67:98 Literal in BinaryExpression.left: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 67:101-67:102 Literal in BinaryExpression.right: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 67:104-67:106 UnaryExpression: is: Literal|NumberLiteral; in: value; value: -1
+members.ts 67:105-67:106 Literal in UnaryExpression.argument: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 67:108-67:110 Literal in CallExpression.arguments: is: Literal; in: value; value: 1n
+members.ts 68:1-68:52 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 68:1-68:51 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 68:1-68:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 68:4-68:11 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: error
+members.ts 68:13-68:23 MemberExpression: in: intrinsicName; intrinsicName: error
+members.ts 68:13-68:18 Identifier in MemberExpression.object: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 68:19-68:23 Identifier in MemberExpression.property: in: intrinsicName; intrinsicName: error
+members.ts 68:25-68:38 NewExpression: in: intrinsicName; intrinsicName: error
+members.ts 68:29-68:36 Identifier in NewExpression.callee: in: intrinsicName; intrinsicName: error
+members.ts 68:40-68:50 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 69:1-69:70 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 69:1-69:69 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 69:1-69:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 69:4-69:16 Identifier in CallExpression.arguments: symbol: __type __type __type __type
+members.ts 69:18-69:30 Identifier in CallExpression.arguments: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+members.ts 69:32-69:51 MemberExpression: symbol: __@iterator@10 __@iterator@10 __@iterator@10 __@iterator@10; calls: ArrayIterator
+members.ts 69:32-69:34 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+members.ts 69:35-69:50 MemberExpression: symbol: iterator iterator iterator iterator
+members.ts 69:35-69:41 Identifier in MemberExpression.object: symbol: SymbolConstructor SymbolConstructor SymbolConstructor SymbolConstructor; calls: symbol
+members.ts 69:42-69:50 Identifier in MemberExpression.property: symbol: iterator iterator iterator iterator
+members.ts 69:53-69:68 MemberExpression: symbol: iterator iterator iterator iterator
+members.ts 69:53-69:59 Identifier in MemberExpression.object: symbol: SymbolConstructor SymbolConstructor SymbolConstructor SymbolConstructor; calls: symbol
+members.ts 69:60-69:68 Identifier in MemberExpression.property: symbol: iterator iterator iterator iterator
+members.ts 70:1-70:72 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 70:1-70:71 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 70:1-70:5 same: types 0,0,2,3,3,5,5,7,7,9,10; symbols -,-,-,-,-,-,-,7,7,-,-; aliases 0,0,2,-,-,-,-,-,-,-,-; constituents 0,1,0,1,4,5,6,6,8,8,10,10,12,10,14; signatures ; returned 0,0,2,3,3,5,5,7,7,9,10
+members.ts 70:1-70:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 70:6-70:11 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 70:13-70:19 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 70:21-70:32 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 70:34-70:35 Literal in CallExpression.arguments: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 70:37-70:38 Literal in CallExpression.arguments: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 70:40-70:43 Literal in CallExpression.arguments: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 70:45-70:48 Literal in CallExpression.arguments: is: Literal|StringLiteral; in: value; value: "a"
+members.ts 70:50-70:55 Identifier in CallExpression.arguments: symbol: Shape Shape Shape Shape
+members.ts 70:57-70:63 Identifier in CallExpression.arguments: symbol: Shape Shape Shape Shape
+members.ts 70:65-70:70 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types; types: [Shape, undefined]
+members.ts 71:1-71:111 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 71:1-71:110 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 71:1-71:5 same: types 0,1,2,3,3,5,5,7; symbols 0,0,2,3,3,3,3,-; aliases -,-,-,-,-,-,-,-; constituents 0,1,2,3,3,5,5,7; signatures ; returned 0,1,2,3,3,5,5,7
+members.ts 71:1-71:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 71:6-71:10 Identifier in CallExpression.arguments: symbol: Array Array Array Array; isArrayType: true
+members.ts 71:12-71:16 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+members.ts 71:13-71:15 Literal in ArrayExpression.elements: is: Literal|StringLiteral; in: value; value: ""
+members.ts 71:18-71:30 Identifier in CallExpression.arguments: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 71:32-71:51 NewExpression: symbol: Store Store Store Store
+members.ts 71:36-71:41 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 71:41-71:49 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 71:42-71:48 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 71:53-71:72 NewExpression: symbol: Store Store Store Store
+members.ts 71:57-71:62 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 71:62-71:70 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 71:63-71:69 TSStringKeyword: in: intrinsicName; intrinsicName: string
+members.ts 71:74-71:93 NewExpression: symbol: Store Store Store Store
+members.ts 71:78-71:83 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 71:83-71:91 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 71:84-71:90 TSNumberKeyword: in: intrinsicName; intrinsicName: number
+members.ts 71:95-71:109 CallExpression: symbol: Store Store Store Store
+members.ts 71:95-71:107 MemberExpression: symbol: create create create create; calls: Store
+members.ts 71:95-71:100 Identifier in MemberExpression.object: symbol: Store Store Store Store; constructs: Store
+members.ts 71:101-71:107 Identifier in MemberExpression.property: symbol: create create create create; calls: Store
+members.ts 72:1-72:57 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 72:1-72:56 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 72:1-72:5 same: types 0,0,2,3,4,5,6,7; symbols 0,0,2,3,4,5,6,-; aliases -,-,-,-,-,-,-,-; constituents 0,0,2,3,4,5,6,7; signatures 0,1,0,1,4,5,6,7,8; returned 0,0,2,3,4,5,6,7,8,9,8,9,3,13,14,15,15
+members.ts 72:1-72:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 72:6-72:10 Identifier in CallExpression.arguments: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 72:12-72:16 Identifier in CallExpression.arguments: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 72:18-72:22 Identifier in CallExpression.arguments: symbol: make make make make; calls: __type
+members.ts 72:24-72:30 CallExpression: symbol: __type __type __type __type; calls: Store
+members.ts 72:24-72:28 Identifier in CallExpression.callee: symbol: make make make make; calls: __type
+members.ts 72:32-72:37 Identifier in CallExpression.arguments: symbol: __type __type __type __type; calls: Promise
+members.ts 72:39-72:46 ArrowFunctionExpression: symbol: __function __function __function __function; calls: number
+members.ts 72:45-72:46 Literal in ArrowFunctionExpression.body: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 72:48-72:55 ArrowFunctionExpression: symbol: __function __function __function __function; calls: number
+members.ts 72:54-72:55 Literal in ArrowFunctionExpression.body: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 73:1-73:79 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 73:1-73:78 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 73:1-73:5 same: types 0,1,2,2,4,5,5,7,7,9; symbols 0,1,-,-,-,-,-,-,-,-; aliases -,-,-,-,-,-,-,-,-,-; constituents 0,1,2,2,4,2,6,6,8,8,10; signatures ; returned 0,1,2,2,4,5,5,7,7,9
+members.ts 73:1-73:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 73:6-73:14 ObjectExpression: symbol: __object __object __object __object
+members.ts 73:8-73:12 Property: in: intrinsicName; intrinsicName: number
+members.ts 73:8-73:9 Identifier in Property.key: in: intrinsicName; intrinsicName: number
+members.ts 73:11-73:12 Literal in Property.value: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 73:16-73:24 ObjectExpression: not the checker's; symbol: __object __object __object __object
+members.ts 73:18-73:22 Property: in: intrinsicName; intrinsicName: number
+members.ts 73:18-73:19 Identifier in Property.key: in: intrinsicName; intrinsicName: number
+members.ts 73:21-73:22 Literal in Property.value: is: Literal|NumberLiteral; in: value; value: 1
+members.ts 73:26-73:30 Literal in CallExpression.arguments: in: intrinsicName; intrinsicName: true
+members.ts 73:32-73:37 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: true
+members.ts 73:39-73:43 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; in: types intrinsicName; types: [false, true]; intrinsicName: boolean
+members.ts 73:45-73:54 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: undefined
+members.ts 73:56-73:62 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: undefined
+members.ts 73:64-73:68 Literal in CallExpression.arguments: in: intrinsicName; intrinsicName: null
+members.ts 73:70-73:77 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: null
+members.ts 74:1-74:52 ExpressionStatement: in: intrinsicName; intrinsicName: error
+members.ts 74:1-74:51 CallExpression: in: intrinsicName; intrinsicName: void
+members.ts 74:1-74:5 same: types 0,0,2,3,0; symbols -,-,-,-,-; aliases -,-,2,3,-; constituents 0,0,2,3,0; signatures ; returned 0,0,2,3,0
+members.ts 74:1-74:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 74:6-74:13 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: error
+members.ts 74:15-74:25 MemberExpression: in: intrinsicName; intrinsicName: error
+members.ts 74:15-74:20 Identifier in MemberExpression.object: is: Union|UnionOrIntersection; in: types; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 74:21-74:25 Identifier in MemberExpression.property: in: intrinsicName; intrinsicName: error
+members.ts 74:27-74:37 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 74:39-74:50 Identifier in CallExpression.arguments: in: intrinsicName; intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2

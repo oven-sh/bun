@@ -564,7 +564,10 @@ pub(crate) fn run_tasks(
 
                         if let Some(temp_dir) = manager.manifest_cache_temporary_directory() {
                             npm::package_manifest::Serializer::save_async(
-                                &manifest, *registry, temp_dir,
+                                &manifest,
+                                *registry,
+                                temp_dir,
+                                npm::package_manifest::Changed::Expiry,
                             );
                         }
 

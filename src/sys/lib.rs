@@ -4024,6 +4024,19 @@ pub fn statfs(path: &ZStr) -> Maybe<StatFS> {
     }
 }
 
+/// `f_type` of `statfs`, from Linux's `include/uapi/linux/magic.h` and OpenZFS. `libc` lacks some of them.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod fs_magic {
+    pub(super) const EXT: u32 = 0xEF53;
+    pub(super) const XFS: u32 = 0x5846_5342;
+    pub(super) const BTRFS: u32 = 0x9123_683E;
+    pub(super) const ZFS: u32 = 0x2FC1_2FC1;
+    pub(super) const F2FS: u32 = 0xF2F5_2010;
+    pub(super) const BCACHEFS: u32 = 0xCA45_1A4E;
+    pub(super) const TMPFS: u32 = 0x0102_1994;
+    pub(super) const OVERLAYFS: u32 = 0x794C_7630;
+}
+
 /// Whether the file system at `path` takes its times from the clock of this machine and tells each second apart.
 /// FAT and network drives don't. Nothing is assumed of others, such as FUSE.
 #[cfg(unix)]
@@ -4033,14 +4046,7 @@ pub fn has_exact_times(path: &ZStr) -> bool {
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        const EXT: u32 = 0xEF53;
-        const XFS: u32 = 0x5846_5342;
-        const BTRFS: u32 = 0x9123_683E;
-        const ZFS: u32 = 0x2FC1_2FC1;
-        const F2FS: u32 = 0xF2F5_2010;
-        const BCACHEFS: u32 = 0xCA45_1A4E;
-        const TMPFS: u32 = 0x0102_1994;
-        const OVERLAYFS: u32 = 0x794C_7630;
+        use fs_magic::{BCACHEFS, BTRFS, EXT, F2FS, OVERLAYFS, TMPFS, XFS, ZFS};
         matches!(
             stat.f_type as u32,
             EXT | XFS | BTRFS | ZFS | F2FS | BCACHEFS | TMPFS | OVERLAYFS
@@ -4054,6 +4060,31 @@ pub fn has_exact_times(path: &ZStr) -> bool {
             name.to_bytes(),
             b"apfs" | b"hfs" | b"ufs" | b"zfs" | b"tmpfs"
         )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum FileSystemType {
+    Ext,
+    Xfs,
+    Tmpfs,
+    Other,
+}
+
+impl FileSystemType {
+    #[cfg(target_os = "linux")]
+    pub fn of(path: &ZStr) -> FileSystemType {
+        match statfs(path).map(|fs| fs.f_type as u32) {
+            Ok(fs_magic::EXT) => FileSystemType::Ext,
+            Ok(fs_magic::XFS) => FileSystemType::Xfs,
+            Ok(fs_magic::TMPFS) => FileSystemType::Tmpfs,
+            _ => FileSystemType::Other,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn of(_: &ZStr) -> FileSystemType {
+        FileSystemType::Other
     }
 }
 

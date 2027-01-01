@@ -127,6 +127,21 @@ fn the_code_keeps_its_own_names(left: u8) -> [&'static str; 4] {
     [""; 4]
 }
 
+struct Frame {
+    r#type: u8,
+    r#return: bool,
+}
+
+#[mordant::requires(frame.r#type < 10 && frame.r#return)]
+fn raw_keywords_are_names(frame: &Frame) {}
+
+#[mordant::requires(cfg > 0)]
+#[mordant::ensures(cfg > 0)]
+fn cfg_is_a_name(cfg: u8, (cfg_attr, _): (u8, u8)) {}
+
+#[mordant::trusted("the name is no attribute here either")]
+fn cfg_is_a_name_when_trusted(cfg: u8) {}
+
 struct Seq;
 
 #[mordant::ensures(int(*short) <= 255)]

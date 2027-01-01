@@ -332,19 +332,20 @@ fn find_forbidden(clause: TokenStream) -> Option<Refusal> {
     tokens.iter().enumerate().find_map(|(at, token)| {
         let ident = unraw(token);
         let is_lifetime = is_punct(tokens.get(at.wrapping_sub(1)), '\'');
+        let starts_item = ITEMS.split(' ').any(|it| is_ident(Some(token), &[it]));
         let is_called = group(tokens.get(at + 1), Delimiter::Parenthesis).is_some()
             || is_member(&tokens, at + 3);
         let is_macro = matches!(&tokens[at..], [TokenTree::Ident(_), punct, TokenTree::Group(_), ..]
             if is_punct(Some(punct), '!'));
         let why = if let TokenTree::Group(it) = token {
             return find_forbidden(it.stream());
-        } else if ident == "#" || !is_lifetime && ITEMS.split(' ').any(|it| it == ident) {
+        } else if ident == "#" || !is_lifetime && starts_item {
             Reason::ItemInClause
         } else if is_macro
             && (is_member(&tokens, at) || !is_ident(Some(token), &ALLOWED_BEFORE_BANG))
         {
             Reason::MacroInClause
-        } else if ident == "return" {
+        } else if is_ident(Some(token), &["return"]) {
             Reason::ReturnInClause
         } else if is_called && ["old", "iterations"].contains(&&*ident) {
             Reason::MisplacedOld
@@ -553,6 +554,19 @@ fn uses(tokens: &[TokenTree], name: &str) -> bool {
     })
 }
 
+fn has_cfg_attribute(tokens: &[TokenTree]) -> bool {
+    tokens.iter().enumerate().any(|(at, token)| {
+        let TokenTree::Group(it) = token else {
+            return false;
+        };
+        let inner: Tokens = it.stream().into_iter().collect();
+        match is_punct(tokens.get(at.wrapping_sub(1)), '#') {
+            true => uses(&inner, "cfg") || uses(&inner, "cfg_attr"),
+            false => has_cfg_attribute(&inner),
+        }
+    })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum When {
     Entry,
@@ -675,7 +689,7 @@ const OLD_VALUE: &str =
 
 impl Parameter {
     fn of(tokens: &[TokenTree]) -> Result<Parameter, Refusal> {
-        if uses(tokens, "cfg") || uses(tokens, "cfg_attr") {
+        if has_cfg_attribute(tokens) {
             return Err(Refusal(tokens[0].span(), Reason::CfgOnParameter));
         }
         let tokens = without_attributes(tokens);

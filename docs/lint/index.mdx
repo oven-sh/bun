@@ -281,7 +281,7 @@ In GitHub Actions, `bun lint` annotates the pull request diff automatically.
 
 ```yaml .github/workflows/lint.yml icon="file-code"
 steps:
-  - uses: actions/checkout@v4
+  - uses: actions/checkout@v7
   - uses: oven-sh/setup-bun@v2
   - run: bun lint --max-warnings 0 # fail on warnings too
 ```

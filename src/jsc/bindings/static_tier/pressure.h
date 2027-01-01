@@ -329,7 +329,7 @@ static f64 sys_lull(void) {
   InHeap in_heap;
   NO_ROOT f64 wait;
   if (watch_paging(); (UNLIKELY(is_over_ration) || is_feigned(8, true)) && !has_finished) relieve_for_clients(), is_over_ration = false;
-  wait = collect_by_clock();
+  wait = until_split(collect_by_clock());
   wait = std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
   return until_end_of_refills(until_end_of_spell(until_ebb(wait)));
 }

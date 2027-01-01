@@ -71,6 +71,7 @@ struct Twins {
       if (has_gap(data + head, size) && !make_blank(data + head, size)) die("out of memory");
       return str_view(cell, (P)memcpy(data, theirs, bytes), text.length());
     }
+    note_splinters((u64)data + head, (u64)data + head + size);
     memcpy(data, theirs, head), memcpy(data + head + size, theirs + head + size, bytes - head - size);
     // A step that fails has made a copy.
     for (u64 n = head, count; (count = std::min(STEP, head + size - n)); n += count) memcpy(data + n, theirs + n, count), replace(theirs + n, data + n, 0, count);

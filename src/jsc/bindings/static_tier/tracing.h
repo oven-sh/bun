@@ -1716,7 +1716,7 @@ RARE void sweep_spent_bytes(Marker& m) {
     // Within malloc, this thread may have the lock of the jobs.
     if (is_in_malloc || some_native_may_have({ (u8*)it.start, it.size })) return true;
     u64 from = ((u64)it.start + page - 1) & -page, to = ((u64)it.start + it.size) & -page;
-    if (from < to) madvise(open_bales((P)from, to - from), to - from, MADV_DONTNEED);
+    if (from < to) release_pages(open_bales((P)from, to - from), to - from);
     return it.is_given_back = true, spares;
   };
   for (u32 n = 1 + !m.is_young(); n--;)
@@ -1901,6 +1901,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   purge_surplus(i64_max(used_before - pages_in_use(), 0));
   if (outside) outside->purge_surplus();
   if (UNLIKELY(has_dikes)) end_dike(dirty_before);
+  if (!(reason & TIGHTLY)) split_if_due(start);
   if (UNLIKELY(lean.is_on)) vacate_surplus();
   review_reads_if_due();
   if (STRESSING && !is_in_malloc && collections % 8 == 0) provoke_bales();

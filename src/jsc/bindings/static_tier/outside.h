@@ -123,7 +123,7 @@ struct Outside {
       auto [first, last] = clean.add(start, end);
       u64 from = std::max((first + page - 1) & -page, start & -page), to = std::min(last & -page, (end + page - 1) & -page);
       // The system refuses if a library has locked a buffer that was there.
-      from < to && !madvise(base + from, to - from, MADV_DONTNEED) ? (wipe(start, from), wipe(to, end)) : wipe(start, end);
+      from < to && !release_pages(base + from, to - from) ? (wipe(start, from), wipe(to, end)) : wipe(start, end);
       errno = error;
     }
   }

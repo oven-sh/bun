@@ -74,7 +74,7 @@ static void release_common(P owner) {
 RARE void purge_common_room(void) {
   if (!the_bridge || !BRIDGE.common_pages) return;
   auto discard = [page = (u64)getpagesize()](P start, P end) {
-    if (u64 from = ((u64)start + page - 1) & -page, to = (u64)end & -page; from < to) SetForScope(errno, errno), madvise((P)from, to - from, MADV_DONTNEED);
+    if (u64 from = ((u64)start + page - 1) & -page, to = (u64)end & -page; from < to) SetForScope(errno, errno), release_pages((P)from, to - from);
   };
   for (P s : BRIDGE.shared.values())
     if (TAG(s) == STRING_TAG && EXTRA(s) & BUFFER && is_common(s))

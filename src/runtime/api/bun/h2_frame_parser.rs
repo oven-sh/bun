@@ -4019,8 +4019,11 @@ impl H2FrameParser {
     }
 
     pub(crate) fn release_hold(&self, _: &mut JsScope<'_>, even_after_error: bool) -> bool {
-        let errors = self.handlers.vm.unhandled_error_counter.get();
-        let may_release = even_after_error || errors <= self.initial_error_count;
+        let vm = self.handlers.vm;
+        // With --hot and --watch, an uncaught error stops the timers but not the process.
+        let may_release = even_after_error
+            || vm.is_watcher_enabled()
+            || vm.unhandled_error_counter.get() <= self.initial_error_count;
         if may_release && self.held.replace(false) {
             self.flush();
         }

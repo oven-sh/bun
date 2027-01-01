@@ -5631,7 +5631,7 @@ class ClientHttp2Session extends Http2Session {
 
   #endHold(socket, evenAfterError: boolean) {
     if (isTransportDestroyed(socket) || process._exiting) return;
-    // An uncaught error usually ends the process first. `bun test`, --hot and a top-level await keep running.
+    // An uncaught error usually ends the process first. `bun test` and a top-level await keep running.
     if (this.#parser?.releaseHold(evenAfterError) === false) setTimeout(() => this.#endHold(socket, true), 1000);
   }
 

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 dda70c8d4ebbe0c7b8e4ec99d82c8ced23a0c8ab14517d41df3d4d2e6c5af99c.
+// Written against that file with the SHA-256 7bd247d15edee6ad7c0e8d19480e677a55c6589e027dcbd595c3505f6db25eb5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5755,7 +5755,7 @@ class ClientHttp2Session extends Http2Session {
 
   #endHold(socket, evenAfterError: boolean) {
     if (isTransportDestroyed(socket) || process._exiting) return;
-    // An uncaught error usually ends the process first. `bun test`, --hot and a top-level await keep running.
+    // An uncaught error usually ends the process first. `bun test` and a top-level await keep running.
     if (this.#parser?.releaseHold(evenAfterError) === false) setTimeout(() => this.#endHold(socket, true), 1000);
   }
 

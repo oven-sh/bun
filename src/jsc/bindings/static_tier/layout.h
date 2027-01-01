@@ -559,6 +559,7 @@ struct LargeTables {
   ByPage card_ages;
   char view_epochs[4 * sizeof(ByPage)], dangling_visits[2 << 18], live_rows[5 << 16];
   char shunned_pages[(PAGE_LIMIT / 8 + SEGMENT) & -SEGMENT];
+  char splinters[3 << 16];
   char signal_stack[8 << 16];
 };
 constexpr u64 LARGE_TABLES = IMAGE - SEGMENT - sizeof(LargeTables);

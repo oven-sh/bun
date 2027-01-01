@@ -288,6 +288,7 @@ static u8 join_delays[PAGE_LIMIT / PER_HUGE_PAGE + 1];
 static std::bitset<LOWER_PAGES> blank_pages;
 KEPT_VARIABLES
 
+#include "splinters.h"
 RARE void purge(u64 count = dirty_pages) {
   u64 step = i64_max(getpagesize() / PAGE, 1), first = i64_max(first_own_page, FIRST_PAGE), left = dirty_pages - std::min<u64>(count, dirty_pages);
   // The highest would be used last.
@@ -300,7 +301,7 @@ RARE void purge(u64 count = dirty_pages) {
       if (u64 huge = edge & -HUGE_PAGE; program.trims && huge != edge && std::exchange(last_split, huge) != huge)
         if (int error = errno; madvise((P)huge, HUGE_PAGE, MADV_NOHUGEPAGE)) errno = error;
     // A clean page passes for zeroed, but the system refuses if a library has locked a buffer that was there.
-    if (int error = errno; madvise(PAGE_START(start), (n - start) * PAGE, MADV_DONTNEED)) memset(page_state + start, DIRTY, n - start), errno = error;
+    if (int error = errno; release_pages(PAGE_START(start), (n - start) * PAGE)) memset(page_state + start, DIRTY, n - start), errno = error;
     if (HAS_PARTS) std::fill(join_delays + start / PER_HUGE_PAGE, join_delays + (n - 1) / PER_HUGE_PAGE + 1, 16);
   }
   // Those that share a page of the system with one in use stay dirty, but do not count.
@@ -385,7 +386,7 @@ static void join_small_pages(void) {
   if (start <= std::max(paid_at, 250.0)) return;
   // The kernel may also make this thread wait.
   auto before = MonotonicTime::now();
-  if (allows_huge_pages()) madvise(PAGE_START(first), HUGE_PAGE, MADV_HUGEPAGE), madvise(PAGE_START(first), HUGE_PAGE, COLLAPSE);
+  if (allows_huge_pages() && (madvise(PAGE_START(first), HUGE_PAGE, MADV_HUGEPAGE), !madvise(PAGE_START(first), HUGE_PAGE, COLLAPSE))) forget_splinters(first * PAGE);
   join_delays[first / PER_HUGE_PAGE] = 0, paid_at = start + 25 * (MonotonicTime::now() - before).milliseconds();
 }
 // A heap that fills with large cells which mostly stay, as when a file is loaded, is likely to fill the next huge page too.
@@ -418,7 +419,7 @@ RARE UNSANITIZED B has_blank_buffers(void) {
 // Of free pages. The others stay, since cells that do use all of theirs may be coming back for them.
 RARE void purge_range(u64 from, u64 to) {
   u64 step = i64_max(getpagesize() / PAGE, 1), first = roundUpToMultipleOf(step, from), count = (to & -step) - first;
-  if (int error = errno; madvise(PAGE_START(first), count * PAGE, MADV_DONTNEED)) return (void)(errno = error);
+  if (int error = errno; release_pages(PAGE_START(first), count * PAGE)) return (void)(errno = error);
   dirty_pages -= i64_min(dirty_pages, std::count(page_state + first, page_state + first + count, DIRTY)), memset(page_state + first, CLEAN, count);
 }
 // Of free pages, by samples. Clearing them would then cost more than the few faults of the next buffer.

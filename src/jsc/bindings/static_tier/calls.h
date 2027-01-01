@@ -39,7 +39,7 @@ static V part_join_bytes(V list) {
 static V part_discard_bytes(V bytes, V start, V end) {
   if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end) || (u64)BYTES_OF(bytes) < std::max<u64>(HEAP, first_own_page * PAGE)) return 0;
   u64 page = getpagesize(), from = ((u64)BYTES_OF(bytes) + clamped(start, LEN(bytes), 0) + page - 1) & -page, to = ((u64)BYTES_OF(bytes) + clamped(end, LEN(bytes), 0)) & -page;
-  return from < to && madvise((P)from, to - from, MADV_DONTNEED), 0;
+  return from < to && release_pages((P)from, to - from), 0;
 }
 // The arguments of the natives that may call back and have not returned.
 static struct Lending { Natives::Arguments given; Lending* outer; }* lending;

@@ -106,6 +106,12 @@ RARE B lacks_memory_for_copy(i64 size) {
 }
 // Before its cell is allocated, which may find the limit or collect.
 RARE B may_lack_memory_for_copy(i64 size) { return !known_level.reserve || lacks_memory_for_copy(size); }
+// At a limit, the kernel splits huge pages with holes by itself. That frees more than splinters.h does, since their pages of zeros go too.
+static B leaves_splits_to_kernel(void) {
+  if (!known_level.reserve || known_level.left > 4l << 30) return false;
+  i64 own = Natives::Memory::ownBytes();
+  return known_level.left + known_level.own - own < std::clamp<i64>(own, 64 << 20, 1 << 30);
+}
 // For what can stop halfway. Other threads and the kernel get the other half.
 RARE i64 memory_to_spare(void) {
   if (STRESSING && stress.seed) return stress.below(4) ? PLENTY : stress.below(8 * PAGE);
@@ -328,7 +334,7 @@ static f64 sys_lull(void) {
   InHeap in_heap;
   NO_ROOT f64 wait;
   if (watch_paging(); (UNLIKELY(is_over_ration) || is_feigned(8, true)) && !has_finished) relieve_for_clients(), is_over_ration = false;
-  wait = collect_by_clock();
+  wait = until_split(collect_by_clock());
   wait = std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
   return until_end_of_refills(until_end_of_spell(wait));
 }

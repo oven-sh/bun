@@ -102,7 +102,7 @@ static void sys_rest(void) {
   // Moving takes memory of its own.
   purge(), collect_between_jobs(FULLY | TIGHTLY), purge(), purge_spans();
   if (outside) outside->purge();
-  advise(page_top << PAGE_BITS, i64_min((page_top << PAGE_BITS) + (2 << 20), mapped_end()), MADV_DONTNEED);
+  release_segments(page_top << PAGE_BITS, i64_min((page_top << PAGE_BITS) + (2 << 20), mapped_end()));
   // Of these, only a part is in use between two turns.
   advise((u64)(state.re_stack.items + state.re_stack.length), (u64)(state.re_stack.items + state.re_stack.capacity), MADV_DONTNEED);
   advise((u64)text + 2 * text_top, (u64)text + 2 * text_capacity, MADV_DONTNEED);
@@ -112,4 +112,14 @@ static void sys_rest(void) {
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
   pages_since_rest = 0;
   pages_at_rest = std::exchange(has_more_to_compress, false) ? 0 : pages_in_use(), rest_cost = thread_time() - rested_at, rested_at += rest_cost;
+  splits_for_rest = !!split_due;
+}
+// For an event loop that is about to wait for so many milliseconds. Returns how many it may. See splinters.h.
+static f64 until_split(f64 wait) {
+  if (LIKELY(!split_due) || has_finished) return wait;
+  turns_since_split++;
+  // The answer to a key may still be to come.
+  auto now = MonotonicTime::now();
+  if (now >= (split_due = std::max(split_due, typed_at + 100_ms))) split_huge_pages(Splinters::LEAST);
+  return split_due ? std::min(wait, (split_due - now).milliseconds() + 1) : wait;
 }

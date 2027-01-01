@@ -69,6 +69,10 @@ static u64 end_of_common_cells;
 static void advise(u64 from, u64 to, int advice) {
   if (from = (from + SEGMENT - 1) & -SEGMENT; from < (to &= -SEGMENT)) madvise((P)from, to - from, advice);
 }
+// The same, for "release_pages".
+static void release_segments(u64 from, u64 to) {
+  if (from = (from + SEGMENT - 1) & -SEGMENT; from < (to &= -SEGMENT)) release_pages((P)from, to - from);
+}
 static void start_from_build(void);
 static void start_parts(void) {
   parts = *(Parts*)R_P(program.parts);

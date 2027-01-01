@@ -67,7 +67,7 @@ RARE void purge_spans(u64 pages) {
     for (u64 at = first * PAGE, from; (from = (at + step - 1) & -step) < end; at += size) {
       while (at < end && !has_bit(live_bits, at)) at += size;
       if (from + step > at) continue;
-      madvise((P)from, (at & -step) - from, MADV_DONTNEED);
+      release_pages((P)from, (at & -step) - from);
       for (u64 n = from / PAGE; small_pages.to && n < std::min(at / PAGE, LOWER_PAGES); n++) blank_pages[n] = true;
     }
   }

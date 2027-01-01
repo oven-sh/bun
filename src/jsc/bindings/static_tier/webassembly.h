@@ -733,6 +733,7 @@ static B wasm_open_window(P record, P window, u32 pages) {
   claim_pages(start, start, start + count, true), state.pages[start].is_bytes = true;
   for (u64 n = start; n < std::min(start + count, LOWER_PAGES); n++) blank_pages[n] = true;
   world->windows.append(start * PAGE), world->window_bytes.used += size;
+  note_splinters(start * PAGE, start * PAGE + size);
   if (!alias(thing_of<Memory>(record).base, PAGE_START(start), size)) return end_alias(PAGE_START(start), size), false;
   return set_bytes(window, 0, PAGE_START(start), OWNS_BYTES), true;
 }

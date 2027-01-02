@@ -93,7 +93,7 @@ INLINE void take_result_bytes(u64 n, P to, u64 all, B is_file = false) {
   auto x = native_result_bytes(n);
   if (!x) return;
   if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n]))
-    UNLIKELY(is_file && x->size() > 3 * HUGE_PAGE) ? hand_over_file(BYTES_OF(to), (P)x->data(), x->size(), all) : hand_over(BYTES_OF(to), (P)x->data(), x->size(), all);
+    UNLIKELY(is_file && x->size() > 3 * HUGE_PAGE) && !Natives::Files::mayBeFiltered() ? hand_over_file(BYTES_OF(to), (P)x->data(), x->size(), all) : hand_over(BYTES_OF(to), (P)x->data(), x->size(), all);
   else std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to));
   native_state().results[n] = Natives::Buffer();
 }

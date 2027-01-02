@@ -193,10 +193,42 @@ describe.skipIf(!hasTier || isASAN)("a large Bun.file in a server without the sy
       // The bytes of the smaller one do not start at a page.
       for (const size of [15e6, SIZE + 1]) {
         await write(size);
-        const output = await run(["./main", "bytes"], { LD_PRELOAD: "./watcher.so" });
+        const output = await run(["./main", "bytes"], { LD_PRELOAD: "./watcher.so", BUN_STATIC_TRUST_SECCOMP: "1" });
         expect(output.replace(/^\++/, "")).toBe(await run([bunExe(), "main.mjs", "bytes"]));
         expect(output.indexOf("{")).toBeGreaterThanOrEqual(size >> 22);
       }
+    },
+    120_000,
+  );
+
+  test.skipIf(targetsASAN || !Bun.which("cc"))(
+    "bytes do not ask for their pages under a seccomp filter",
+    async () => {
+      // The allocator makes smaller requests of its own.
+      const filter = `#include <linux/filter.h>
+      #include <linux/seccomp.h>
+      #include <stddef.h>
+      #include <sys/prctl.h>
+      #include <sys/syscall.h>
+      #include <unistd.h>
+      #define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
+      __attribute__((constructor)) static void begin(void) {
+        enum { POPULATE_WRITE = 23 };
+        struct sock_filter code[] = {
+          LOAD(nr), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_madvise, 0, 5),
+          LOAD(args[2]), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, POPULATE_WRITE, 0, 3),
+          LOAD(args[1]), BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 2 << 20, 0, 1),
+          BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+          BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog program = { sizeof code / sizeof *code, code };
+        if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(9);
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) _exit(9);
+      }`;
+      await Promise.all([write(SIZE), Bun.write(join(String(directory), "filter.c"), filter)]);
+      await run(["cc", "-shared", "-fPIC", "filter.c", "-o", "filter.so"]);
+      const output = await run(["./main", "bytes"], { LD_PRELOAD: "./filter.so", BUN_STATIC_TRUST_SECCOMP: "" });
+      expect(output).toBe(await run([bunExe(), "main.mjs", "bytes"]));
     },
     120_000,
   );

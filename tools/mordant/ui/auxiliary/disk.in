@@ -1,0 +1,56 @@
+mod disk {
+    #[derive(Debug, PartialEq)]
+    pub enum Fault {
+        Missing,
+        Denied,
+        Broken,
+    }
+
+    fn ask(name: &str) -> Result<u8, Fault> {
+        match name.len() {
+            0 => Err(Fault::Missing),
+            1 => Err(Fault::Denied),
+            2 => Err(Fault::Broken),
+            n => Ok(n as u8),
+        }
+    }
+
+    pub struct File(pub u8);
+
+    pub fn open(name: &str) -> Result<File, Fault> {
+        ask(name).map(File)
+    }
+
+    pub fn read(name: &str) -> Result<Vec<u8>, Fault> {
+        ask(name).map(|it| vec![it])
+    }
+
+    pub fn read_link(name: &str) -> Result<Vec<u8>, Fault> {
+        read(name)
+    }
+
+    pub fn lock(name: &str) -> Result<File, Fault> {
+        open(name)
+    }
+
+    pub struct Listing(pub u8);
+
+    impl Listing {
+        pub fn advance(&mut self) -> Result<Option<u8>, Fault> {
+            self.0 = ask("the folder")?.wrapping_add(self.0);
+            Ok(self.0.checked_sub(9))
+        }
+    }
+
+    impl Iterator for Listing {
+        type Item = Result<u8, Fault>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.advance().transpose()
+        }
+    }
+}
+
+fn warn(text: &str) {
+    eprintln!("{text}");
+}

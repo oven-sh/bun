@@ -1,7 +1,7 @@
 use core::ops::Range;
 
 use bun_core::fmt::ItoaBuf;
-use bun_core::{SharedString, WTFString, WTFStringImplStruct};
+use bun_core::{EncodedSlice, SharedString, WTFString, WTFStringImplStruct};
 
 use super::format::{
     self, Allocation, MAX_DEPTH, NON_INDEX_PROPERTIES, TERMINATOR, Tagged, Text, Writer, tag,
@@ -43,6 +43,7 @@ pub(super) enum Dialect {
 #[derive(Default)]
 pub(super) struct Scratch {
     allocation: Allocation,
+    allocation_for_key: Allocation,
     strings: Strings,
     graph: Graph,
     lists: Lists,
@@ -372,14 +373,14 @@ impl Pool {
         index
     }
 
-    /// `narrow` can give the encoding to write it in.
+    /// `narrow` gives its code units if it is UTF-16 that is to be written as Latin-1.
     #[inline(never)]
-    fn other_text<const AS: usize>(
+    fn other_text<'t, const AS: usize>(
         &mut self,
         writer: &mut Writer,
         text: Text<'_>,
         engine_hash: impl FnOnce() -> u32,
-        narrow: impl FnOnce() -> Option<WTFString>,
+        narrow: impl FnOnce() -> Option<&'t [u16]>,
     ) -> u32 {
         let units: &[[u8; 2]] = text.bytes.as_chunks().0;
         let hash = if text.encoding == TextEncoding::Utf16
@@ -394,8 +395,13 @@ impl Pool {
         if let Some(index) = self.find::<AS>(writer, hash, |it, writer| it.is(writer, text)) {
             return index;
         }
-        let narrow = narrow();
-        let text = narrow.as_deref().map_or(text, Text::of);
+        writer.has_failed |= !format::is_inline(format::text_header(text));
+        if let Some(units) = narrow() {
+            let (index, header) =
+                self.add::<AS>(writer, units.len() as u32 | format::IS_8BIT, hash);
+            writer.narrowed_with_header::<AS>(header, units);
+            return index;
+        }
         let (index, header) = self.add::<AS>(writer, format::text_header(text), hash);
         writer.with_header::<AS>(header, text.bytes);
         index
@@ -405,7 +411,6 @@ impl Pool {
     fn string<const AS: usize>(
         &mut self,
         writer: &mut Writer,
-        heap: &JsHeap<'_>,
         string: &WTFStringImplStruct,
         dialect: Dialect,
     ) -> u32 {
@@ -417,17 +422,17 @@ impl Pool {
                 text.bytes.len(),
             );
         }
-        // The encoding in the bytes has always been that of the atom.
-        let narrow = || match dialect {
-            Dialect::Wire if text.encoding == TextEncoding::Utf16 => heap.latin1_atom_for(string),
-            _ => None,
+        let narrow = || {
+            let may_narrow = dialect == Dialect::Wire && text.encoding == TextEncoding::Utf16;
+            let units = may_narrow.then(|| string.utf16_slice())?;
+            EncodedSlice::utf16(units).is_latin1().then_some(units)
         };
         self.other_text::<AS>(writer, text, || string.hash(), narrow)
     }
 
     #[inline(never)]
-    fn value(&mut self, writer: &mut Writer, heap: &JsHeap<'_>, it: &WTFStringImplStruct) -> u32 {
-        self.string::<AS_VALUE>(writer, heap, it, Dialect::Wire)
+    fn value(&mut self, writer: &mut Writer, it: &WTFStringImplStruct) -> u32 {
+        self.string::<AS_VALUE>(writer, it, Dialect::Wire)
     }
 }
 
@@ -537,6 +542,7 @@ impl<'a> World<'_, 'a> {
 
 struct Output<'s, 'a> {
     writer: Writer,
+    allocation_for_key: &'s mut Allocation,
     dialect: Dialect,
     strings: &'s mut Strings,
     /// What keeps the addresses in `strings.recent` from being reused.
@@ -593,6 +599,7 @@ pub(super) fn serialize<'a>(
         let mut serializer = Serializer {
             out: Output {
                 writer,
+                allocation_for_key: &mut scratch.allocation_for_key,
                 dialect,
                 strings: &mut scratch.strings,
                 recent: rooted.recent,
@@ -938,7 +945,7 @@ impl<'a> Output<'_, 'a> {
             (Dialect::Wire, Ok(index)) => pool.refer_to::<AS_VALUE>(writer, index),
             (Dialect::Wire, Err(index)) => {
                 self.recent.push(string);
-                *index = pool.value(writer, heap, &characters);
+                *index = pool.value(writer, &characters);
             }
         }
         Ok(())
@@ -964,9 +971,9 @@ impl<'a> Output<'_, 'a> {
 
     fn untagged_string(&mut self, heap: &JsHeap<'a>, string: &WTFStringImplStruct) {
         if string.byte_length() < LONG_STRING {
-            (self.strings.pool).string::<AS_NAME>(&mut self.writer, heap, string, self.dialect);
+            (self.strings.pool).string::<AS_NAME>(&mut self.writer, string, self.dialect);
         } else if self.dialect == Dialect::Wire {
-            self.long_pooled_string(heap, string);
+            self.long_pooled_string(string);
         } else {
             self.writer.u32(format::ATTACHED_STRING);
             let place = self.attach_string(heap, string);
@@ -1021,14 +1028,14 @@ impl<'a> Output<'_, 'a> {
     }
 
     /// Its characters are only read the first time.
-    fn long_pooled_string(&mut self, heap: &JsHeap<'a>, string: &WTFStringImplStruct) -> u32 {
+    fn long_pooled_string(&mut self, string: &WTFStringImplStruct) -> u32 {
         let (strings, writer) = (&mut *self.strings, &mut self.writer);
         if let Some(number) = strings.long.find_or_push(address_of(string) | 1) {
             let index = strings.long_places[number as usize];
             strings.pool.refer_to::<AS_NAME>(writer, index);
             return index;
         }
-        let index = (strings.pool).string::<AS_NAME>(writer, heap, string, self.dialect);
+        let index = (strings.pool).string::<AS_NAME>(writer, string, self.dialect);
         strings.long_places.push(index);
         strings.retained.push(string.into());
         index
@@ -1055,21 +1062,21 @@ impl<'a> Output<'_, 'a> {
     }
 
     #[inline]
-    fn name(&mut self, heap: &JsHeap<'a>, names: &mut Names, index: u32) {
+    fn name(&mut self, names: &mut Names, index: u32) {
         match names.entries[index as usize].note {
-            u32::MAX => self.new_name(heap, names, index),
+            u32::MAX => self.new_name(names, index),
             pooled => (self.strings.pool).refer_to::<AS_NAME>(&mut self.writer, pooled),
         }
     }
 
     #[inline(never)]
-    fn new_name(&mut self, heap: &JsHeap<'a>, names: &mut Names, index: u32) {
+    fn new_name(&mut self, names: &mut Names, index: u32) {
         let name = &names.entries[index as usize];
         let (pool, writer) = (&mut self.strings.pool, &mut self.writer);
         names.entries[index as usize].note = if let Some((packed, length)) = name.short_latin1() {
             pool.short_latin1::<AS_NAME>(writer, packed, length)
         } else if let Some(long) = names.long(name) {
-            self.long_pooled_string(heap, long)
+            self.long_pooled_string(long)
         } else {
             pool.other_text::<AS_NAME>(writer, names.text(name), || name.hash, || None)
         };
@@ -1086,6 +1093,25 @@ impl<'a> Output<'_, 'a> {
     fn attach(&mut self, tag: u8, attachment: Attachment) {
         self.writer.tagged_u32(tag, self.attachments.len() as u32);
         self.attachments.push(attachment);
+    }
+
+    /// A message has a secret apart from its bytes, or all of those would have to be zeroed.
+    fn key(&mut self, kind: KeyType, write: impl FnOnce(&mut Writer)) {
+        let is_secret = kind != KeyType::Public;
+        if !is_secret || self.dialect == Dialect::Wire {
+            self.writer.holds_secret |= is_secret;
+            return write(&mut self.writer);
+        }
+        let mut record = Writer::new(self.allocation_for_key);
+        record.holds_secret = true;
+        write(&mut record);
+        self.writer.has_failed |= record.has_failed || !self.writer.can_take(record.len() as u64);
+        if !self.writer.has_failed {
+            self.writer.count_attached(record.len());
+            let key = Box::new(record.take().into());
+            self.attach(tag::ATTACHMENT, Attachment::Key(key));
+        }
+        record.finish(self.allocation_for_key);
     }
 
     fn empty_object(&mut self) {
@@ -1394,7 +1420,7 @@ impl<'a> Serializer<'_, 'a> {
                     break 'after_cell;
                 }
                 if !IS_SHAPED {
-                    self.out.name(heap, list, names.start);
+                    self.out.name(list, names.start);
                 }
                 names.start += 1;
                 match value {
@@ -1561,7 +1587,7 @@ impl<'a> Serializer<'_, 'a> {
                 value => value,
             };
             if !left.is_shaped {
-                (self.out).name(self.world.heap(), &mut self.lists.names[list], index);
+                self.out.name(&mut self.lists.names[list], index);
             }
             if let Err(stop) = self.value(value) {
                 return self.interrupt(stop, number, Members::Properties(left));
@@ -2055,9 +2081,10 @@ impl<'a> Serializer<'_, 'a> {
                 }
                 if self.record(object) {
                     let stored = key.key().to_stored().ok_or(Failure::DataClone)?;
-                    self.out.writer.holds_secret = true;
-                    self.out.writer.u8(tag::CRYPTO_KEY);
-                    crypto_key::write(&mut self.out.writer, attributes, &stored);
+                    self.out.key(key.key().kind(), |writer| {
+                        writer.u8(tag::CRYPTO_KEY);
+                        crypto_key::write(writer, attributes, &stored);
+                    });
                 }
             }
             Class::WasmModule(module) => {
@@ -2094,15 +2121,15 @@ impl<'a> Serializer<'_, 'a> {
                 if self.record(object) {
                     let (kind, exported) =
                         (key.key_type(), key.export().ok_or(Failure::DataClone)?);
-                    let writer = &mut self.out.writer;
-                    writer.holds_secret = true;
-                    writer.tagged_u8(tag::KEY_OBJECT, kind as u8);
-                    if kind == KeyType::Secret {
-                        writer.counted(exported.bytes());
-                    } else {
-                        writer.u64(exported.bytes().len() as u64);
-                        writer.slice(exported.bytes());
-                    }
+                    self.out.key(kind, |writer| {
+                        writer.tagged_u8(tag::KEY_OBJECT, kind as u8);
+                        if kind == KeyType::Secret {
+                            writer.counted(exported.bytes());
+                        } else {
+                            writer.u64(exported.bytes().len() as u64);
+                            writer.slice(exported.bytes());
+                        }
+                    });
                 }
             }
             Class::Other => return self.native_or_plain_object(object),

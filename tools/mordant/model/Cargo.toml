@@ -1,0 +1,10 @@
+[package]
+name = "mordant_model"
+version = "0.1.0"
+description = "Models of std code that uses raw pointers"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mordant)'] }

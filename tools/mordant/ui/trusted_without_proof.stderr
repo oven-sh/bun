@@ -1,0 +1,37 @@
+warning: this function's attributes are assumed, not proved
+  --> $DIR/trusted_without_proof.rs:6:1
+   |
+LL | #[mordant::trusted("the system gives no more than it is asked for")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: remove `trusted` if the body can be proved, or move the unsupported part into a smaller function
+   = note: `#[warn(trusted_without_proof)]` on by default
+
+warning: this function's attributes are assumed, not proved
+  --> $DIR/trusted_without_proof.rs:19:9
+   |
+LL | macro_rules! trusted {
+LL |     ($name:ident) => {
+LL |         #[mordant::trusted("returns")]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+LL | trusted!(each_expansion);
+   | ------------------------ in this macro invocation
+   |
+   = help: remove `trusted` if the body can be proved, or move the unsupported part into a smaller function
+
+warning: this function's attributes are assumed, not proved
+  --> $DIR/trusted_without_proof.rs:19:9
+   |
+LL | macro_rules! trusted {
+LL |     ($name:ident) => {
+LL |         #[mordant::trusted("returns")]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+LL | trusted!(is_flagged);
+   | -------------------- in this macro invocation
+   |
+   = help: remove `trusted` if the body can be proved, or move the unsupported part into a smaller function
+
+warning: 3 warnings emitted
+

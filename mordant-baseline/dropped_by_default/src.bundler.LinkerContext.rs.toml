@@ -1,0 +1,2 @@
+[bun_bundler]
+"dropped_by_default:src/bundler/LinkerContext.rs" = 1

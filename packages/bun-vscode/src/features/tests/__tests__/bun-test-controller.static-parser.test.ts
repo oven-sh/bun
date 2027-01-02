@@ -626,6 +626,46 @@ describe("BunTestController (static file parser)", () => {
       expect(result[0].children[1].name).toBe("shallow test");
     });
 
+    test("should parse describe blocks named by a function or class", () => {
+      const content = `
+        describe(myFunction, () => {
+          test("returns true", () => {});
+          describe.skip(MyClass, () => {
+            test("constructs", () => {});
+          });
+        });
+        test("top level", () => {});
+      `;
+
+      const result = parseTestBlocks(content);
+
+      expect(result).toMatchObject([
+        {
+          name: "myFunction",
+          type: "describe",
+          line: 1,
+          children: [
+            { name: "returns true", type: "test", line: 2 },
+            { name: "MyClass", type: "describe", line: 3, children: [{ name: "constructs", type: "test", line: 4 }] },
+          ],
+        },
+        { name: "top level", type: "test", line: 7, children: [] },
+      ]);
+    });
+
+    test("should not treat other calls with an identifier argument as tests", () => {
+      const content = `
+        test("real test", () => {
+          /a/.test(value, other);
+          schema.describe(description);
+        });
+      `;
+
+      const result = parseTestBlocks(content);
+
+      expect(result).toMatchObject([{ name: "real test", children: [] }]);
+    });
+
     test("should handle it() as alias for test()", () => {
       const content = `
         it("should work with it", () => {});

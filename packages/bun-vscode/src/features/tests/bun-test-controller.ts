@@ -340,7 +340,7 @@ export class BunTestController implements vscode.Disposable {
       });
 
     const testRegex =
-      /\b(describe|test|it)(?:\.(?:skip|todo|failing|only|concurrent|serial))*(?:\.(?:if|todoIf|skipIf|failingIf|concurrentIf|serialIf)\s*\([^)]*\))?(?:\.each\s*\([^)]*\))?\s*\(\s*(['"`])((?:\\\2|.)*?)\2\s*(?:,|\))/g;
+      /\b(describe|test|it)(?:\.(?:skip|todo|failing|only|concurrent|serial))*(?:\.(?:if|todoIf|skipIf|failingIf|concurrentIf|serialIf)\s*\([^)]*\))?(?:\.each\s*\([^)]*\))?\s*\(\s*(?:(['"`])((?:\\\2|.)*?)\2\s*(?:,|\))|([\w$\u0080-\uFFFF]+)\s*,)/g;
 
     const stack: TestNode[] = [];
     const root: TestNode[] = [];
@@ -348,7 +348,14 @@ export class BunTestController implements vscode.Disposable {
 
     match = testRegex.exec(cleanContent);
     while (match !== null) {
-      const [full, type, , name] = match;
+      const [full, type, , literal, identifier] = match;
+      // describe() takes a function or class and uses its name. For test() and it(), an identifier
+      // is more likely another method, such as RegExp.prototype.test().
+      if (identifier && type !== "describe") {
+        match = testRegex.exec(cleanContent);
+        continue;
+      }
+      const name = identifier ?? literal;
       const _type = type === "it" ? "test" : type;
       const line = cleanContent.slice(0, match.index).split("\n").length - 1;
 

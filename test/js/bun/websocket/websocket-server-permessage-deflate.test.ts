@@ -7,7 +7,7 @@ import path from "node:path";
 import { constants, createInflateRaw, deflateRawSync, inflateRawSync } from "node:zlib";
 import { Engine } from "../../node/zlib/zlib-golden/engine";
 import { Bits, fixed, stored } from "../../node/zlib/zlib-golden/write";
-import { type Frame, RawClient, showFrame } from "../../web/websocket/raw-peer";
+import { type Frame, OP, RawClient, showFrame } from "../../web/websocket/raw-peer";
 
 type Compress = "shared" | "dedicated" | `${3 | 4 | 8 | 16 | 32 | 64 | 128 | 256}KB`;
 
@@ -555,6 +555,53 @@ describe.concurrent("Bun.serve perMessageDeflate", () => {
     const invalid = 'close 1007 "Received invalid compressed data"';
     expect(answers).toEqual(['text "20000"', invalid, invalid, 'text "20000"']);
   });
+
+  test.each(["shared", "dedicated"] as const)(
+    "compresses outgoing messages while an incoming compressed message is in flight (%s)",
+    async mode => {
+      const incoming = pseudoRandomText(600);
+      const outgoing = pseudoRandomText(700);
+      const received = Promise.withResolvers<string>();
+      await using server = serve({
+        port: 0,
+        fetch: (req, server) => void server.upgrade(req),
+        websocket: {
+          perMessageDeflate: { compress: mode, decompress: mode },
+          pong(ws) {
+            ws.send(outgoing, true);
+          },
+          message(_ws, message) {
+            received.resolve(String(message));
+          },
+          close(_ws, code, reason) {
+            received.resolve(`closed: ${code} ${reason}`);
+          },
+        },
+      });
+      using client = await RawClient.upgrade(server.port!, {
+        headers: { "Sec-WebSocket-Extensions": "permessage-deflate" },
+      });
+      expect(client.header("sec-websocket-extensions")).toStartWith("permessage-deflate");
+
+      const compressed = deflateRawSync(incoming, { finishFlush: constants.Z_SYNC_FLUSH }).subarray(0, -4);
+      const split = compressed.length >> 1;
+      client.write(
+        Buffer.concat([
+          client.frame(OP.text, compressed.subarray(0, split), { fin: false, rsv1: true }),
+          client.frame(OP.pong),
+        ]),
+      );
+
+      const reply = await client.nextFrame();
+      expect(reply).toBeDefined();
+      expect(reply!.opcode).toBe(OP.text);
+      expect(reply!.rsv).toBe(4);
+      expect(inflateWithoutContext(reply!.payload).toString()).toBe(outgoing);
+
+      client.send(OP.continuation, compressed.subarray(split));
+      expect(await received.promise).toBe(incoming);
+    },
+  );
 
   test.skipIf(isASAN)("the servers of a thread share one compressor", async () => {
     const script = `

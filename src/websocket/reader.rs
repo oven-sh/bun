@@ -143,9 +143,9 @@ impl Reader {
         }
     }
 
-    /// Not while a compressed message arrives.
+    /// Whether permessage-deflate was negotiated.
     pub fn allows_compression(&self) -> bool {
-        self.compression == Compression::Enabled
+        self.compression != Compression::Disabled
     }
 
     /// Takes what `input` has of one frame, and unmasks it in place.

@@ -37,6 +37,7 @@ use crate::package_manager_real::{
 use crate::package_manager_task as Task;
 use crate::package_manifest_map::Freshness;
 use crate::patch_install::{Callback as PatchTaskCallback, EnqueueAfterState};
+use crate::repository::github_commit_recorded;
 use crate::resolution::{
     Kind as ResolutionKind, NpmVersionInfo as ResolutionNpmValue, Tag as ResolutionTag,
     TaggedValue as ResolutionTagged,
@@ -955,7 +956,59 @@ fn locked_repository(
     ) {
         return None;
     }
+    if let ResolutionKind::Github(_) = res.kind() {
+        // Over all names, since this is the lookup for a dependency whose name isn't known yet. A
+        // GitHub row only counts once its resolution records a commit.
+        let buf = this.lockfile.buffers.string_bytes.as_slice();
+        let loaded = this.lockfile.loaded_package_count;
+        return this
+            .lockfile
+            .packages
+            .items_resolution()
+            .iter_enumerated()
+            .find_map(|(id, locked)| {
+                reusable_github_resolution(locked, res, buf, id < loaded).then_some(id)
+            });
+    }
     this.locked_tarball(res)
+}
+
+/// Whether `locked` is the same GitHub resolution as `res` and records a commit. A row that still
+/// carries the branch or tag it asked for has nothing to reuse, so it never stands in for the
+/// package a ref resolves to. `from_lockfile` is `id < loaded_package_count`: a lockfile row must
+/// also carry the commit in `committish`, the same rule the differ uses (`github_commit_recorded`).
+fn reusable_github_resolution(
+    locked: &Resolution,
+    res: &Resolution,
+    buf: &[u8],
+    from_lockfile: bool,
+) -> bool {
+    locked.eql(res, buf, buf)
+        && matches!(
+            locked.kind(),
+            ResolutionKind::Github(found)
+                if github_commit_recorded(found, buf, from_lockfile).is_some()
+        )
+}
+
+/// The package this dependency's own name already resolves to, as `find_package_id` scopes it. The
+/// name comes first so that two aliases of one repository and commit keep their own package rows.
+fn locked_github_package(
+    this: &PackageManager,
+    name_hash: PackageNameHash,
+    res: &Resolution,
+) -> Option<PackageID> {
+    let buf = this.lockfile.buffers.string_bytes.as_slice();
+    let resolutions = this.lockfile.packages.items_resolution();
+    let loaded = this.lockfile.loaded_package_count;
+    (this
+        .lockfile
+        .package_index
+        .get(&name_hash)?
+        .as_slice()
+        .iter())
+    .copied()
+    .find(|&id| reusable_github_resolution(&resolutions[id], res, buf, id < loaded))
 }
 
 /// Only a package.json read from the project may name a tarball in the project.
@@ -2401,11 +2454,12 @@ fn bind_row_without_manifest(
             }
 
             // First: see if we already loaded the package in-memory
-            if let Some(pkg_id) = this
-                .lockfile
-                .get_package_id(name_hash, None, &res)
-                .or_else(|| locked_repository(this, dependency, &res))
-            {
+            let already_have = match res.kind() {
+                ResolutionKind::Github(_) => locked_github_package(this, name_hash, &res),
+                _ => this.lockfile.get_package_id(name_hash, None, &res),
+            }
+            .or_else(|| locked_repository(this, dependency, &res));
+            if let Some(pkg_id) = already_have {
                 success_fn(this, id, pkg_id);
                 return Ok(());
             }

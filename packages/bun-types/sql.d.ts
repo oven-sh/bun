@@ -178,6 +178,8 @@ declare module "bun" {
        * violation. Not set on errors that Bun raises itself.
        */
       public readonly errno?: string | undefined;
+      /** The server's SQLSTATE, also available as {@link errno}. Absent on errors raised by Bun. */
+      public readonly sqlState?: string | undefined;
       public readonly detail?: string | undefined;
       public readonly hint?: string | undefined;
       public readonly severity?: string | undefined;

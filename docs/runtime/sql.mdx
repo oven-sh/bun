@@ -1678,7 +1678,7 @@ try {
 }
 ```
 
-An error that the PostgreSQL or MySQL server reports has the `code` `ERR_*_SERVER_ERROR`, or `ERR_*_SYNTAX_ERROR` for a syntax error. The server's own code is in `errno`.
+An error that the PostgreSQL or MySQL server reports has the `code` `ERR_*_SERVER_ERROR`, or `ERR_*_SYNTAX_ERROR` for a syntax error. Both drivers expose the server's SQLSTATE in `sqlState`. PostgreSQL also returns it in `errno`. MySQL uses `errno` for its numeric error code.
 
 Some errors are not `SQLError`s. A certificate that fails verification is a plain `Error` with a code such as `DEPTH_ZERO_SELF_SIGNED_CERT`. An invalid argument is a `TypeError`, and a misused helper or fragment is a `SyntaxError`.
 

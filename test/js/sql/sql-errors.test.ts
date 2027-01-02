@@ -217,11 +217,12 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
     expect(summary(error, SQL.PostgresError)).toEqual({
       prototype: true,
       isError: true,
-      keys: ["name", "code", "errno", "severity", "file", "line", "routine"],
+      keys: ["name", "code", "errno", "sqlState", "severity", "file", "line", "routine"],
       name: "PostgresError",
       code: "ERR_POSTGRES_SERVER_ERROR",
       message: 'database "no_such_database_for_sql_errors" does not exist',
     });
+    expect(error.sqlState).toBe("3D000");
     expect([error.errno, error.severity]).toEqual(["3D000", "FATAL"]);
   });
 
@@ -233,6 +234,7 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
 
     const madeByTheClient = await rejectionOf(sql.unsafe("SELECT 1", tooManyParameters()));
     const unique = await rejectionOf(sql`INSERT INTO sql_errors VALUES (1, 'b')`);
+    expect(unique.sqlState).toBe("23505");
     const notNull = await rejectionOf(sql`INSERT INTO sql_errors VALUES (2, ${null})`);
     const noMessage = await rejectionOf(sql.unsafe(`DO $$ BEGIN RAISE EXCEPTION USING MESSAGE = ''; END $$`));
     for (const error of [madeByTheClient, unique, notNull, noMessage]) {
@@ -242,7 +244,7 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
     }
 
     // `line` and `column` are PostgreSQL's fields, never a position in a JavaScript source.
-    const common = ["name", "code", "errno", "detail", "severity", "schema", "table"];
+    const common = ["name", "code", "errno", "sqlState", "detail", "severity", "schema", "table"];
     expect([madeByTheClient, unique, notNull].map(error => Object.keys(error))).toEqual([
       ["name", "code", "hint"],
       [...common, "constraint", "file", "line", "routine"],

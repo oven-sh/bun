@@ -17,8 +17,12 @@ pub(crate) fn create_postgres_error(
         b"code",
         bun_string_jsc::create_utf8_for_js(global, options.code)?,
     );
-    let optional_fields: [(&'static [u8], Option<&[u8]>); 16] = [
-        (b"errno", options.errno),
+    if let Some(errno) = options.errno {
+        let sql_state = bun_string_jsc::create_utf8_for_js(global, errno)?;
+        error.put(global, b"errno", sql_state);
+        error.put(global, b"sqlState", sql_state);
+    }
+    let optional_fields: [(&'static [u8], Option<&[u8]>); 15] = [
         (b"detail", options.detail),
         (b"hint", options.hint),
         (b"severity", options.severity),

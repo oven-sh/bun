@@ -26,6 +26,153 @@
     0px 1px 0px var(--bg-color);
   margin: 0 -1px 0
     $a-variable-with-a-long-name-that-fills-the-line-up-to-the-last-column-x;
+  margin: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) +2px
+    0;
+  margin: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) +a
+    0;
+  margin: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) +$b
+    0;
+  margin: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) +f(1)
+    0;
+  margin: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) -$b
+    0;
+  margin: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc
+    ddddddd $a +$b 0;
+  margin: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc
+    ddddddd $a -$b +$c;
+  margin: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc
+    ddddddd 0 -$a * 2;
+  margin: linear-gradient(
+      90deg,
+      var(--darker-color) 4px,
+      var(--lighter-color) 4px
+    )
+    0 -2px + $b;
+  margin: 0
+    -1 *
+      linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px);
+  margin: a +2px;
+  margin: $a +$b;
+  @include m(a +c);
+}
+@import url(a) b + c;
+@function f() {
+  @return a +c;
+}
+.c {
+  margin: h(+c) (+c) [+c] h(+$b) f(+$b, c) (k: +b);
+  margin: a +(1) b;
+  margin: $a +($b + 1) 0;
+  margin: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) *
+      2
+    0;
+  margin: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) *
+      $b
+    0;
+  @include m(
+    linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) *
+        2
+      0
+  );
+  $v: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) -$b
+    0;
+  $v: linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) +2px
+    0;
+  @include m(
+    linear-gradient(
+          90deg,
+          var(--darker-color) 4px,
+          var(--lighter-color) 4px
+        ) -$b
+      0
+  );
+  @include m(
+    linear-gradient(
+          90deg,
+          var(--darker-color) 4px,
+          var(--lighter-color) 4px
+        ) +2px
+      0
+  );
+  margin: f(
+    linear-gradient(
+          90deg,
+          var(--darker-color) 4px,
+          var(--lighter-color) 4px
+        ) -$b
+      0
+  );
+  margin: f(
+    linear-gradient(
+          90deg,
+          var(--darker-color) 4px,
+          var(--lighter-color) 4px
+        ) +2px
+      0
+  );
+  margin: min(
+    linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) -$b
+      0
+  );
+  @add-mixin m a + c;
+  @add-mixin m(a + c);
+  @include n(a +c);
+}
+@define-mixin m($a + $b) {
+  a {
+    margin: a +c;
+  }
+}
+@function h() {
+  @return a +(1);
+}
+@function i() {
+  @return linear-gradient(
+        90deg,
+        var(--darker-color) 4px,
+        var(--lighter-color) 4px
+      ) -$b
+    0;
 }
 
 -------------------
@@ -52,6 +199,52 @@
     -1px 0px 0px var(--bg-color),
     0px 1px 0px var(--bg-color);
   margin: 0 -1px 0 $a-variable-with-a-long-name-that-fills-the-line-up-to-the-last-column-x;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +2px 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +a 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +$b 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +f(1) 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -$b 0;
+  margin: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc ddddddd $a +$b 0;
+  margin: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc ddddddd $a -$b +$c;
+  margin: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc ddddddd 0 -$a * 2;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) 0 -2px + $b;
+  margin: 0 -1 * linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px);
+  margin: a +2px;
+  margin: $a +$b;
+  @include m(a +c);
+}
+@import url(a) b + c;
+@function f() {
+  @return a +c;
+}
+.c {
+  margin: h(+c) (+c) [+c] h(+$b) f(+$b, c) (k: +b);
+  margin: a +(1) b;
+  margin: $a +($b + 1) 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) * 2 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) * $b 0;
+  @include m(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) * 2 0);
+  $v: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -$b 0;
+  $v: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +2px 0;
+  @include m(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -$b 0);
+  @include m(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +2px 0);
+  margin: f(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -$b 0);
+  margin: f(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +2px 0);
+  margin: min(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -$b 0);
+  @add-mixin m a + c;
+  @add-mixin m(a + c);
+  @include n(a +c);
+}
+@define-mixin m($a + $b) {
+  a {
+    margin: a +c;
+  }
+}
+@function h() {
+  @return a +(1);
+}
+@function i() {
+  @return linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -$b 0;
 }
 
 ===================== End =====================

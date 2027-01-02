@@ -6,4 +6,40 @@ a {
   mask-position-x: 50px, 25%, +3em;
   transition: opacity 1s, color 2s;
   margin: 1px -2px;
+  background:
+    linear-gradient(red 4px, transparent 4px) 0 -2px,
+    linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px)
+      -2px 0;
+  background: linear-gradient(red 4px, transparent 4px) 0 -2px, linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) 0 -2px;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -2px 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -.5em 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -a 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -f(1) 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +2px 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) +.5em 0;
+  margin: -1px -2px -3px -4px -5px -6px -7px -8px -9px -10px -11px -12px -13px -14px -15px -16px -17px;
+  margin: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc ddddddd 0 -2PX -2E3 -1e-7px;
+  margin: a +2px;
+  margin: f(a -2px b, c -d e);
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -@b 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -(1) 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -$b 0;
+  margin: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc ddddddd @a * -@b 0;
+  .m(aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc ddddddd @a -2px);
+  @v: aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc ddddddd @a -2px;
 }
+b {
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -_a 0;
+  margin: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -@@b 0;
+  margin: f(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -@b 0);
+  margin: f(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -@{b} 0);
+  margin: max(linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -@b 0);
+  margin: (@a -@b) (@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb);
+  margin: ddddddddddddddddddd eeeeeeeeeeeeeeeeeeeeeeeee fffffffffffffffff @a * -@bbbbbbbbb 0;
+  margin: f( -2px, +2px );
+  @v: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy @a -@b;
+  @v: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy @a -(1);
+  @v: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy @a -$b;
+  @v: linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px) -2px 0;
+}
+@v: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy @a -@b;

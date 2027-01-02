@@ -1126,6 +1126,19 @@ struct InitialRequestPayloadResult {
 }
 
 // ── request/response writers ────────────────────────────────────────────
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ProxyHostHeader {
+    Include,
+    Skip,
+}
+
+fn write_header(writer: &mut Vec<u8>, header: Header<'_>) {
+    writer.extend_from_slice(header.name());
+    writer.extend_from_slice(b": ");
+    writer.extend_from_slice(header.value());
+    writer.extend_from_slice(b"\r\n");
+}
+
 /// Emit `Proxy-Authorization` (auto-generated from URL credentials, unless the
 /// user supplied one via `proxy_headers`) followed by all custom
 /// `proxy_headers`. Shared by `write_connect_request` and `write_proxy_request` —
@@ -1135,25 +1148,22 @@ fn write_proxy_auth_and_headers(
     writer: &mut Vec<u8>,
     proxy_authorization: Option<&[u8]>,
     proxy_headers: Option<&Headers>,
+    host: ProxyHostHeader,
 ) {
     // Only write auto-generated proxy_authorization if user didn't provide one
     if let Some(auth) = proxy_authorization {
         if !proxy_headers.is_some_and(|hdrs| hdrs.get(b"proxy-authorization").is_some()) {
-            writer.extend_from_slice(b"Proxy-Authorization: ");
-            writer.extend_from_slice(auth);
-            writer.extend_from_slice(b"\r\n");
+            write_header(writer, Header::new(b"Proxy-Authorization", auth));
         }
     }
 
     // Write custom proxy headers
     if let Some(hdrs) = proxy_headers {
-        let names = hdrs.entries.items_name();
-        let values = hdrs.entries.items_value();
-        for (idx, name_ptr) in names.iter().enumerate() {
-            writer.extend_from_slice(hdrs.as_str(*name_ptr));
-            writer.extend_from_slice(b": ");
-            writer.extend_from_slice(hdrs.as_str(values[idx]));
-            writer.extend_from_slice(b"\r\n");
+        for header in hdrs.iter() {
+            if host == ProxyHostHeader::Skip && header.name().eq_ignore_ascii_case(b"host") {
+                continue;
+            }
+            write_header(writer, header);
         }
     }
 }
@@ -1185,15 +1195,20 @@ pub fn write_connect_request(
     proxy_authorization: Option<&[u8]>,
     proxy_headers: Option<&Headers>,
 ) {
-    let user_provided = |name: &[u8]| proxy_headers.is_some_and(|hdrs| hdrs.get(name).is_some());
-
     writer.extend_from_slice(b"CONNECT ");
     writer.extend_from_slice(hostname);
     writer.extend_from_slice(b":");
     writer.extend_from_slice(port);
     writer.extend_from_slice(b" HTTP/1.1\r\n");
 
-    if !user_provided(b"host") {
+    let custom_host = proxy_headers.and_then(|hdrs| {
+        hdrs.iter()
+            .filter(|header| header.name().eq_ignore_ascii_case(b"host"))
+            .last()
+    });
+    if let Some(host) = custom_host {
+        write_header(writer, host);
+    } else {
         writer.extend_from_slice(b"Host: ");
         writer.extend_from_slice(hostname);
         writer.extend_from_slice(b":");
@@ -1201,11 +1216,16 @@ pub fn write_connect_request(
         writer.extend_from_slice(b"\r\n");
     }
 
-    if !user_provided(b"proxy-connection") {
+    if !proxy_headers.is_some_and(|hdrs| hdrs.get(b"proxy-connection").is_some()) {
         writer.extend_from_slice(b"Proxy-Connection: Keep-Alive\r\n");
     }
 
-    write_proxy_auth_and_headers(writer, proxy_authorization, proxy_headers);
+    write_proxy_auth_and_headers(
+        writer,
+        proxy_authorization,
+        proxy_headers,
+        ProxyHostHeader::Skip,
+    );
 
     writer.extend_from_slice(b"\r\n");
 }
@@ -1226,19 +1246,27 @@ fn write_proxy_request(writer: &mut Vec<u8>, request: &Request<'_>, client: &HTT
         writer.extend_from_slice(url.port);
     }
     writer.extend_from_slice(request.path);
-    writer.extend_from_slice(b" HTTP/1.1\r\nProxy-Connection: Keep-Alive\r\n");
+    writer.extend_from_slice(b" HTTP/1.1\r\n");
+
+    let remaining = if let Some((&first, rest)) = request.headers.split_first() {
+        debug_assert!(first.name().eq_ignore_ascii_case(b"host"));
+        write_header(writer, first);
+        rest
+    } else {
+        &[]
+    };
+
+    writer.extend_from_slice(b"Proxy-Connection: Keep-Alive\r\n");
 
     write_proxy_auth_and_headers(
         writer,
         client.proxy_authorization.as_deref(),
         client.proxy_headers.as_ref(),
+        ProxyHostHeader::Include,
     );
 
-    for header in request.headers {
-        writer.extend_from_slice(header.name());
-        writer.extend_from_slice(b": ");
-        writer.extend_from_slice(header.value());
-        writer.extend_from_slice(b"\r\n");
+    for &header in remaining {
+        write_header(writer, header);
     }
 
     writer.extend_from_slice(b"\r\n");
@@ -1250,11 +1278,8 @@ fn write_request(writer: &mut Vec<u8>, request: &Request<'_>) {
     writer.extend_from_slice(request.path);
     writer.extend_from_slice(b" HTTP/1.1\r\n");
 
-    for header in request.headers {
-        writer.extend_from_slice(header.name());
-        writer.extend_from_slice(b": ");
-        writer.extend_from_slice(header.value());
-        writer.extend_from_slice(b"\r\n");
+    for &header in request.headers {
+        write_header(writer, header);
     }
 
     writer.extend_from_slice(b"\r\n");
@@ -2304,6 +2329,7 @@ impl<'a> HTTPClient<'a> {
         const MAX_DEFAULT_HEADERS: usize = 6;
         let fits_inline = header_names.len() + MAX_DEFAULT_HEADERS <= INLINE_REQUEST_HEADERS;
         let (inline, overflow) = (&mut buffer.inline, &mut buffer.overflow);
+        debug_assert!(inline.is_empty() && overflow.is_empty());
         let mut append = |header: Header<'r>| {
             if fits_inline {
                 inline.append_assume_capacity(header);
@@ -2312,9 +2338,12 @@ impl<'a> HTTPClient<'a> {
             }
         };
 
+        // RFC 9110 §7.2: reserve slot 0 so Host is always emitted first.
+        append(Header::new(HOST_HEADER_NAME, b""));
+
         let mut override_accept_encoding = false;
         let mut override_accept_header = false;
-        let mut override_host_header = false;
+        let mut host_header: Option<Header<'r>> = None;
         let mut override_connection_header = false;
         let mut override_user_agent = false;
         let mut original_content_length: Option<&[u8]> = None;
@@ -2322,8 +2351,6 @@ impl<'a> HTTPClient<'a> {
         for (i, head) in header_names.iter().enumerate() {
             let name = header_str(*head);
 
-            // Skip host and connection header
-            // we manage those
             match KNOWN_HEADERS.get_ascii_case_insensitive(name) {
                 Some(KnownHeader::ContentLength) => {
                     original_content_length = Some(header_str(header_values[i]));
@@ -2343,7 +2370,8 @@ impl<'a> HTTPClient<'a> {
                     }
                 }
                 Some(KnownHeader::Host) => {
-                    override_host_header = true;
+                    host_header = Some(Header::new(name, header_str(header_values[i])));
+                    continue;
                 }
                 Some(KnownHeader::Accept) => {
                     override_accept_header = true;
@@ -2374,10 +2402,6 @@ impl<'a> HTTPClient<'a> {
 
         if !override_accept_header {
             append(ACCEPT_HEADER);
-        }
-
-        if !override_host_header {
-            append(Header::new(HOST_HEADER_NAME, self.url.get().host));
         }
 
         if !override_accept_encoding && !self.flags.disable_decompression {
@@ -2417,10 +2441,18 @@ impl<'a> HTTPClient<'a> {
             append(Header::new(CONTENT_LENGTH_HEADER_NAME, content_length));
         }
 
+        let headers = if fits_inline {
+            inline.slice()
+        } else {
+            overflow.as_mut_slice()
+        };
+        headers[0] =
+            host_header.unwrap_or_else(|| Header::new(HOST_HEADER_NAME, self.url.get().host));
+
         let request = Request {
             method: Self::method_name(self.method, header_buf),
             path: self.url.get().pathname,
-            headers: if fits_inline { inline } else { overflow },
+            headers,
         };
         Self::trace_head(&mut self.tracing, &request, self.flags.protocol);
         (request, self)

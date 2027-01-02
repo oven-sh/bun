@@ -29,6 +29,7 @@ import type { AddressInfo } from "net";
 import net from "net";
 import { join } from "path";
 import { Readable } from "stream";
+import nodeTls from "tls";
 import { gzipSync } from "zlib";
 import { deadPort } from "../../bun/http/proxy-stress-helpers";
 
@@ -4665,5 +4666,248 @@ describe("a string body in pieces", () => {
       "",
     ]);
     expect(exitCode).toBe(0);
+  });
+});
+
+describe("Host header order (RFC 9110 section 7.2)", () => {
+  function readRequestHeaders(
+    socket: net.Socket,
+    onHeaders: (requestLine: string, headers: string[], trailing: Buffer) => void,
+  ) {
+    let buf = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      socket.off("data", onData);
+      const lines = buf.subarray(0, end).toString("latin1").split("\r\n");
+      onHeaders(lines[0], lines.slice(1), buf.subarray(end + 4));
+    };
+    socket.on("data", onData);
+  }
+
+  async function startRawServer(options: { tls?: boolean; response?: string } = {}): Promise<{
+    port: number;
+    captured: Array<{ requestLine: string; headers: string[] }>;
+    close: () => Promise<void>;
+  }> {
+    const captured: Array<{ requestLine: string; headers: string[] }> = [];
+    const sockets = new Set<net.Socket>();
+    const response = options.response ?? "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const onConnection = (socket: net.Socket) => {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => sockets.delete(socket));
+      readRequestHeaders(socket, (requestLine, headers) => {
+        captured.push({ requestLine, headers });
+        socket.end(response);
+      });
+    };
+    const server = options.tls
+      ? nodeTls.createServer({ ...tls, ALPNProtocols: ["http/1.1"] }, onConnection)
+      : net.createServer(onConnection);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    return {
+      port,
+      captured,
+      close: () =>
+        new Promise<void>(resolve => {
+          server.close(() => resolve());
+          for (const s of sockets) s.destroy();
+        }),
+    };
+  }
+
+  it("sends default Host header first when custom headers are present", async () => {
+    const server = await startRawServer();
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/`, {
+        headers: { "a-first": "0", "x-a": "1" },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("ok");
+
+      expect(server.captured).toHaveLength(1);
+      const { headers } = server.captured[0];
+      expect(headers[0]).toBe(`Host: 127.0.0.1:${server.port}`);
+      expect(headers.filter(line => /^host:/i.test(line))).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("sends custom Host header first without duplicating it", async () => {
+    const server = await startRawServer();
+    try {
+      for (const [name, value] of [
+        ["Host", "custom.example.com"],
+        ["host", "lower.example.com"],
+      ] as const) {
+        const res = await fetch(`http://127.0.0.1:${server.port}/`, {
+          headers: { "A-First": "0", [name]: value },
+        });
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe("ok");
+      }
+
+      expect(server.captured).toHaveLength(2);
+      expect(server.captured[0].headers[0]).toBe("Host: custom.example.com");
+      expect(server.captured[0].headers.filter(line => /^host:/i.test(line))).toHaveLength(1);
+      expect(server.captured[1].headers[0].toLowerCase()).toBe("host: lower.example.com");
+      expect(server.captured[1].headers.filter(line => /^host:/i.test(line))).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("sends empty custom Host header first without replacing it with URL host", async () => {
+    const server = await startRawServer();
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/`, {
+        headers: { "A-First": "0", Host: "" },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("ok");
+
+      expect(server.captured).toHaveLength(1);
+      const { headers } = server.captured[0];
+      expect(headers[0]).toBe("Host: ");
+      expect(headers.filter(line => /^host:/i.test(line))).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("sends Host header first over HTTPS (TLS HTTP/1.1)", async () => {
+    const server = await startRawServer({ tls: true });
+    try {
+      const res = await fetch(`https://127.0.0.1:${server.port}/`, {
+        headers: { "a-first": "0", "x-a": "1" },
+        tls: { ca: tls.cert },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("ok");
+
+      expect(server.captured).toHaveLength(1);
+      const { headers } = server.captured[0];
+      expect(headers[0]).toBe(`Host: 127.0.0.1:${server.port}`);
+      expect(headers.filter(line => /^host:/i.test(line))).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("sends target Host header first after cross-origin redirect", async () => {
+    const target = await startRawServer();
+    const redirector = await startRawServer({
+      response:
+        "HTTP/1.1 302 Found\r\n" +
+        `Location: http://127.0.0.1:${target.port}/redirected\r\n` +
+        "Content-Length: 0\r\nConnection: close\r\n\r\n",
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${redirector.port}/start`, {
+        headers: { "a-first": "0" },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("ok");
+
+      expect(redirector.captured).toHaveLength(1);
+      expect(redirector.captured[0].headers[0]).toBe(`Host: 127.0.0.1:${redirector.port}`);
+      expect(target.captured).toHaveLength(1);
+      expect(target.captured[0].headers[0]).toBe(`Host: 127.0.0.1:${target.port}`);
+      expect(target.captured[0].headers.filter(line => /^host:/i.test(line))).toHaveLength(1);
+    } finally {
+      await redirector.close();
+      await target.close();
+    }
+  });
+
+  it("sends Host first on HTTP proxy requests before Proxy-Connection and proxy headers", async () => {
+    const proxy = await startRawServer();
+    try {
+      const res = await fetch("http://example.invalid/proxied", {
+        headers: { "A-First": "0" },
+        proxy: {
+          url: `http://127.0.0.1:${proxy.port}`,
+          headers: { "X-Proxy": "1" },
+        },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("ok");
+
+      expect(proxy.captured).toHaveLength(1);
+      expect(proxy.captured[0].requestLine).toBe("GET http://example.invalid/proxied HTTP/1.1");
+      const { headers } = proxy.captured[0];
+      expect(headers[0]).toBe("Host: example.invalid");
+      expect(headers.filter(line => /^host:/i.test(line))).toHaveLength(1);
+      const proxyConnIdx = headers.findIndex(line => /^proxy-connection:/i.test(line));
+      const proxyHeaderIdx = headers.findIndex(line => /^x-proxy:/i.test(line));
+      expect(proxyConnIdx).toBeGreaterThan(0);
+      expect(proxyHeaderIdx).toBeGreaterThan(0);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it("sends custom Host first on HTTPS proxy CONNECT and default Host first inside tunnel", async () => {
+    const target = await startRawServer({ tls: true });
+    const connectCaptured: Array<{ requestLine: string; headers: string[] }> = [];
+    const proxySockets = new Set<net.Socket>();
+    const proxy = net.createServer(clientSocket => {
+      proxySockets.add(clientSocket);
+      clientSocket.on("error", () => {});
+      clientSocket.on("close", () => proxySockets.delete(clientSocket));
+      readRequestHeaders(clientSocket, (requestLine, headers, trailing) => {
+        connectCaptured.push({ requestLine, headers });
+        clientSocket.pause();
+        const upstream = net.connect(target.port, "127.0.0.1", () => {
+          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (trailing.length > 0) upstream.write(trailing);
+          clientSocket.pipe(upstream);
+          upstream.pipe(clientSocket);
+          clientSocket.resume();
+        });
+        proxySockets.add(upstream);
+        upstream.on("error", () => clientSocket.destroy());
+        upstream.on("close", () => proxySockets.delete(upstream));
+      });
+    });
+    await once(proxy.listen(0, "127.0.0.1"), "listening");
+    const proxyPort = (proxy.address() as AddressInfo).port;
+    try {
+      const res = await fetch(`https://127.0.0.1:${target.port}/tunneled`, {
+        headers: { "A-First": "0" },
+        proxy: {
+          url: `http://127.0.0.1:${proxyPort}`,
+          headers: {
+            "A-Proxy": "1",
+            "Host": "custom-proxy.example:443",
+          },
+        },
+        tls: { ca: tls.cert },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("ok");
+
+      expect(connectCaptured).toHaveLength(1);
+      const connectHeaders = connectCaptured[0].headers;
+      expect(connectHeaders[0]).toBe("Host: custom-proxy.example:443");
+      expect(connectHeaders.filter(line => /^host:/i.test(line))).toHaveLength(1);
+      const proxyConnIdx = connectHeaders.findIndex(line => /^proxy-connection:/i.test(line));
+      expect(proxyConnIdx).toBeGreaterThan(0);
+
+      expect(target.captured).toHaveLength(1);
+      const tunneledHeaders = target.captured[0].headers;
+      expect(tunneledHeaders[0]).toBe(`Host: 127.0.0.1:${target.port}`);
+      expect(tunneledHeaders.filter(line => /^host:/i.test(line))).toHaveLength(1);
+    } finally {
+      await new Promise<void>(resolve => {
+        proxy.close(() => resolve());
+        for (const s of proxySockets) s.destroy();
+      });
+      await target.close();
+    }
   });
 });

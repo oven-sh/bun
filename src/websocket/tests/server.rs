@@ -240,15 +240,54 @@ mod reader {
     }
 
     #[test]
-    fn allows_no_compression_while_a_compressed_message_arrives() {
-        assert!(!Reader::new(false).allows_compression());
+    fn allows_compression_while_a_compressed_message_arrives() {
+        let mut disabled = Reader::new(false);
+        assert!(!disabled.allows_compression());
+        let mut plain = frame(1, b"a");
+        let (mut input, mut room) = (&mut plain[..], ROOM);
+        let message = disabled.read_frame(&mut input, 10, &mut room).unwrap();
+        assert!(message.is_none());
+        assert!(!disabled.allows_compression());
+
         let mut reader = Reader::new(true);
-        let mut allowed = vec![reader.allows_compression()];
-        for mut frame in [frame(RSV1 | 1, b"a"), frame(FIN | 9, b""), frame(FIN, b"")] {
-            let _ = reader.read_frame(&mut &mut frame[..], 10, &mut { ROOM });
-            allowed.push(reader.allows_compression());
-        }
-        assert_eq!(allowed, [true, false, false, true]);
+        assert!(reader.allows_compression());
+
+        let mut partial = frame(FIN | RSV1 | 1, b"abcd");
+        let split = partial.len() - 2;
+        let (mut first_part, mut rest) = partial.split_at_mut(split);
+        let message = reader.read_frame(&mut first_part, 10, &mut room).unwrap();
+        assert!(message.is_none());
+        assert!(reader.allows_compression());
+        let message = reader.read_frame(&mut rest, 10, &mut room).unwrap();
+        let message = message.unwrap();
+        assert_eq!(message.opcode, Opcode::Text);
+        assert!(message.is_compressed);
+        assert_eq!(&*message.payload, b"abcd");
+        assert!(reader.allows_compression());
+
+        let mut first = frame(RSV1 | 1, b"ab");
+        let mut input = &mut first[..];
+        let message = reader.read_frame(&mut input, 10, &mut room).unwrap();
+        assert!(message.is_none());
+        assert!(reader.allows_compression());
+
+        let mut ping = frame(FIN | 9, b"p");
+        let mut input = &mut ping[..];
+        let control = reader.read_frame(&mut input, 10, &mut room).unwrap();
+        let control = control.unwrap();
+        assert_eq!(control.opcode, Opcode::Ping);
+        assert!(!control.is_compressed);
+        assert_eq!(&*control.payload, b"p");
+        assert!(reader.allows_compression());
+
+        let mut last = frame(FIN, b"cd");
+        let mut input = &mut last[..];
+        let message = reader.read_frame(&mut input, 10, &mut room).unwrap();
+        let message = message.unwrap();
+        assert_eq!(message.opcode, Opcode::Text);
+        assert!(message.is_compressed);
+        assert_eq!(&*message.payload, b"abcd");
+        assert!(reader.allows_compression());
     }
 
     #[test]

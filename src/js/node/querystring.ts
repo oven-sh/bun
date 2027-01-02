@@ -361,7 +361,8 @@ var require_src = __commonJS<QueryStringExports>((exports, module) => {
   // mismatch instead of restarting, so a multi-character separator that
   // overlaps a partial match (e.g. "ab" in "aab") is still found.
   function prefixTable(codes: number[]): number[] {
-    const prefix: number[] = new Array(codes.length).fill(0);
+    const prefix: number[] = new Array(codes.length);
+    prefix[0] = 0;
     for (let i = 1, len = 0; i < codes.length; ++i) {
       while (len > 0 && codes[i] !== codes[len]) len = prefix[len - 1];
       if (codes[i] === codes[len]) ++len;

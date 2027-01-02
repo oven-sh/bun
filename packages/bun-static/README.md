@@ -402,7 +402,7 @@ those keys, or `@function` for the arrays, closures and empty objects made in it
 
 These are from earlier versions, and have not been measured again.
 
-Memory is measured as RSS. With transparent huge pages, RSS leaves out the part of a huge page that has been given back but that the kernel has not yet split off, so a static executable may hold more physical memory than it shows, above all when idle. The counters of a cgroup include that part.
+Memory is measured as RSS. With transparent huge pages, RSS leaves out the part of a huge page that has been given back but that the kernel has not yet split off, so a static executable may hold more physical memory than it shows. The counters of a cgroup include that part. The runtime now has such pages split after a while, except near a memory limit.
 
 Against `bun compile` of the same build, on x64 without LTO, signatures or `--assume-env`. **Open programs are slower than AOT, and save memory only if the engine does not start.** When this was measured, a program of up to 1.5 MB that could not be closed was always open.
 
@@ -796,6 +796,7 @@ Known bugs:
   A file that an `import` statement names runs even if the branch is left out, so its values can stay, and the build warns if nothing else of the file is used. To keep a file out, load it with `require` or `import()` in a branch that tests `process.env.NODE_ENV` itself. As in AOT, this and `[define]` only work with the global `process`, not with an imported one.
   **There is no warning** of strings in the branch itself, in its own file, in a function or in a package, of data that gets there through another variable or module, or of an unread key of a script's object. Nor is there one of a script's values if it is CommonJS, if they are behind a `switch`, an early `return`, a member such as `config.isDev` or a constant that is computed from an imported one, if the build has converted them, as with `btoa`, or if the program has a file above 1 MB.
   **A branch that tests `process.platform`, `process.arch` or a constant that is not made of `NODE_ENV` may stay too, with its strings and its files, and without a warning.** With `"process.platform" = '"linux"'` under `[define]`, one that tests the platform directly is left out.
+- Huge pages with holes are split with `madvise(MADV_COLD)`, also under seccomp. A filter may refuse that advice, but must not kill for it, unless the program is built `--without trimming`.
 - The image is read from `/proc/self/exe`, or else from the path that was executed. So an executable that cannot read itself does not run, nor one that the `ld.so` of a glibc before 2.36 starts.
 - In a closed program, an `Object.assign` that throws may have copied indices and symbols in the order of their insertion.
 - A computed name may miss a package, or the `exports` and `imports` of the program's `package.json`, unless its file spells the name or a start like `"#locales/"`. That way, it finds no data that a statement imports. As in AOT, such a start does not bring in all of its directory, so use a relative path for that. A file may also be missed if the computed part starts with the slash, as in `require(__dirname + name)` or with `path.sep`, so spell the slash. A replaced `require.resolve`, and a mock of `bun:test`, may be passed over.

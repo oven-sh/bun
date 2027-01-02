@@ -373,7 +373,7 @@ const refused: Record<
   "a plugin that fails to load it": {
     files: { "job.js": job },
     options: `entrypoints: ["./main.js"], plugins: [{ name: "fails", setup(build) {
-      build.onLoad({ filter: /job/ }, () => { throw new Error("fails to load"); });
+      build.onLoad({ filter: /job\\.js$/ }, () => { throw new Error("fails to load"); });
     } }]`,
     says: `"job.js" is compiled only because a Worker may start from it, and it can't be compiled: fails to load`,
   },

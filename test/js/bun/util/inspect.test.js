@@ -1228,6 +1228,44 @@ describe("depth cap applies to Map/Set/Array and Error cause chains", () => {
     expect(Bun.inspect([[[si()]]], { depth: Infinity })).toContain('"leaf"');
   });
 
+  it("a Map, a Set and their iterators print on many lines and on one", () => {
+    const map = () =>
+      new Map([
+        ["a", 1],
+        [{ b: 2 }, [3]],
+      ]);
+    const set = () => new Set(["a", { b: 2 }, [3]]);
+    const printed = make => [Bun.inspect(make()), Bun.inspect(make(), { compact: true })];
+    expect({
+      map: printed(map),
+      set: printed(set),
+      "map.entries()": printed(() => map().entries()),
+      "map.keys()": printed(() => map().keys()),
+      "set.values()": printed(() => set().values()),
+      "in an object": printed(() => ({ map: map(), set: set(), keys: map().keys() })),
+      "set.values() in an object": Bun.inspect({ values: set().values() }),
+    }).toEqual({
+      map: ['Map(2) {\n  "a": 1,\n  {\n    b: 2,\n  }: [ 3 ],\n}', 'Map(2) { "a": 1, { b: 2 }: [ 3 ] }'],
+      set: ['Set(3) {\n  "a",\n  {\n    b: 2,\n  },\n  [ 3 ],\n}', 'Set(3) { "a", { b: 2 }, [ 3 ] }'],
+      "map.entries()": [
+        'MapIterator { \n  [ "a", 1 ],\n  [\n    {\n      b: 2,\n    }, [ 3 ]\n  ],\n}',
+        'MapIterator { [ "a", 1 ], [ { b: 2 }, [ 3 ] ] }',
+      ],
+      "map.keys()": ['MapIterator { \n  "a",\n  {\n    b: 2,\n  },\n}', 'MapIterator { "a", { b: 2 } }'],
+      "set.values()": [
+        'SetIterator { \n  "a",\n  {\n    b: 2,\n  },\n  [ 3 ],\n}',
+        // On one line a Set iterator closes with `]}` today and a Map iterator with `] }`. That space is not pinned.
+        expect.stringMatching(/^SetIterator \{ "a", \{ b: 2 \}, \[ 3 \] ?\}$/),
+      ],
+      "in an object": [
+        '{\n  map: Map(2) {\n    "a": 1,\n    {\n      b: 2,\n    }: [ 3 ],\n  },\n  set: Set(3) {\n    "a",\n    {\n      b: 2,\n    },\n    [ 3 ],\n  },\n  keys: MapIterator { \n    "a",\n    {\n      b: 2,\n    },\n  },\n}',
+        '{ map: Map(2) { "a": 1, { b: 2 }: [ 3 ] }, set: Set(3) { "a", { b: 2 }, [ 3 ] }, keys: MapIterator { "a", { b: 2 } } }',
+      ],
+      "set.values() in an object":
+        '{\n  values: SetIterator { \n    "a",\n    {\n      b: 2,\n    },\n    [ 3 ],\n  },\n}',
+    });
+  });
+
   it("an empty Array, Map, or Set past max_depth prints as empty", () => {
     const value = { a: [], b: new Map(), c: new Set(), d: [1], e: new Map([[1, 2]]), f: new Set([1]) };
     expect(Bun.inspect(value, { depth: 0 })).toBe(
@@ -1554,6 +1592,11 @@ describe("a value whose [nodejs.util.inspect.custom] cannot be read", () => {
     "the first property": value => ({ value, b: 2 }),
     "the second property": value => ({ a: 1, value }),
     "an element": value => [1, value],
+    "a Map key": value => new Map([[value, 1]]),
+    "a Map value": value => new Map([["a", value]]),
+    "a Set member": value => new Set([value]),
+    "a value of a Map iterator": value => new Map([[value, 1]]).keys(),
+    "a value of a Set iterator": value => new Set([value]).values(),
     "a property of the global of a node:vm context": value => vm.runInContext("this", vm.createContext({ value })),
     "a property of a DONT_CONTEXTIFY context": value =>
       Object.assign(vm.createContext(vm.constants.DONT_CONTEXTIFY), { value }),
@@ -1562,6 +1605,7 @@ describe("a value whose [nodejs.util.inspect.custom] cannot be read", () => {
   describe.each(Object.keys(values))("because it %s", kind => {
     it.each(Object.keys(holders))("Bun.inspect() throws the error: %s", holder => {
       expect(() => Bun.inspect(holders[holder](values[kind]()))).toThrow("cannot be read");
+      expect(() => Bun.inspect(holders[holder](values[kind]()), { compact: true })).toThrow("cannot be read");
       expect(Bun.inspect({ a: 1 })).toBe("{\n  a: 1,\n}");
     });
   });
@@ -1628,8 +1672,217 @@ describe("a value whose [nodejs.util.inspect.custom] cannot be read", () => {
           exitCode: 1,
         });
       });
+
+      it.concurrent("prints [threw while printing] in place of a Map or Set entry that throws", async () => {
+        const entry = `Object.create(new Proxy({}, { getPrototypeOf() { throw new Error("has no prototype"); } }))`;
+        const holders = {
+          "a Map key": `new Map([[${entry}, 1], ["b", 2]])`,
+          "a Map value": `new Map([["a", ${entry}], ["b", 2]])`,
+          "a Set member": `new Set([${entry}, 2])`,
+          "a value of a Map iterator": `new Map([[${entry}, 1], ["b", 2]]).keys()`,
+          "a value of a Set iterator": `new Set([${entry}, 2]).values()`,
+        };
+        const reports = await Promise.all(Object.values(holders).map(holder => reportOf(`{ a: 1, value: ${holder} }`)));
+        expect(Object.fromEntries(Object.keys(holders).map((holder, i) => [holder, reports[i]]))).toEqual({
+          "a Map key": {
+            stdout: "",
+            stderr: "error\n{\n  a: 1,\n  value: Map(2) {\n    [threw while printing]\n",
+            exitCode: 1,
+          },
+          "a Map value": {
+            stdout: "",
+            stderr: 'error\n{\n  a: 1,\n  value: Map(2) {\n    "a": [threw while printing]\n',
+            exitCode: 1,
+          },
+          "a Set member": {
+            stdout: "",
+            stderr: "error\n{\n  a: 1,\n  value: Set(2) {\n    [threw while printing]\n",
+            exitCode: 1,
+          },
+          "a value of a Map iterator": {
+            stdout: "",
+            stderr: "error\n{\n  a: 1,\n  value: MapIterator { \n    [threw while printing]\n",
+            exitCode: 1,
+          },
+          "a value of a Set iterator": {
+            stdout: "",
+            stderr: "error\n{\n  a: 1,\n  value: SetIterator { \n    [threw while printing]\n",
+            exitCode: 1,
+          },
+        });
+      });
     },
   );
+});
+
+describe("a Map or Set entry that fails while it prints", () => {
+  // The failing entry comes first. A printer that carries on reaches "b" or 2.
+  const holders = {
+    "a Map key": entry => `new Map([[${entry}, 1], ["b", 2]])`,
+    "a Map value": entry => `new Map([["a", ${entry}], ["b", 2]])`,
+    "a Set member": entry => `new Set([${entry}, 2])`,
+    "a value of a Map iterator": entry => `new Map([[${entry}, 1], ["b", 2]]).keys()`,
+    "a value of a Set iterator": entry => `new Set([${entry}, 2]).values()`,
+  };
+
+  // Prints each value with console.log, then the error that the call threw.
+  async function logEach(setup, values) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `${setup}
+        for (const make of [${values.map(value => `() => ${value}`).join(", ")}]) {
+          try {
+            console.log(make());
+            process.stdout.write("\\nreturned\\n");
+          } catch (error) {
+            process.stdout.write("[" + error.message + "]\\n");
+          }
+        }`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    return { stdout, exitCode };
+  }
+
+  // Two ways for an entry to fail. The printer of the second returns as if the entry had printed.
+  const entries = {
+    "throws": `{ [Symbol.for("nodejs.util.inspect.custom")]() { throw new Error("boom"); } }`,
+    "returns a String object that cannot be converted": `{
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return Object.assign(new String("x"), { toString() { throw new Error("boom"); } });
+      },
+    }`,
+  };
+
+  it.concurrent.each(Object.keys(entries))(
+    "console.log() stops at an entry whose [nodejs.util.inspect.custom] %s",
+    async kind => {
+      expect(
+        await logEach(
+          `const entry = ${entries[kind]};`,
+          Object.values(holders).map(holder => holder("entry")),
+        ),
+      ).toEqual({
+        stdout:
+          "Map(2) {\n  [boom]\n" +
+          'Map(2) {\n  "a": [boom]\n' +
+          "Set(2) {\n  [boom]\n" +
+          "MapIterator { \n  [boom]\n" +
+          "SetIterator { \n  [boom]\n",
+        exitCode: 0,
+      });
+    },
+  );
+
+  it.concurrent("console.log() stops at an Error entry whose own property throws", async () => {
+    const setup = `Error.stackTraceLimit = 0;
+      const entry = () => Object.assign(new Error("inner"), {
+        prop: Object.create(new Proxy({}, { getPrototypeOf() { throw new Error("has no prototype"); } })),
+      });`;
+    expect(
+      await logEach(
+        setup,
+        Object.values(holders).map(holder => holder("entry()")),
+      ),
+    ).toEqual({
+      stdout:
+        "Map(2) {\n  error: inner\n prop: [has no prototype]\n" +
+        'Map(2) {\n  "a": error: inner\n prop: [has no prototype]\n' +
+        "Set(2) {\n  error: inner\n prop: [has no prototype]\n" +
+        "MapIterator { \n  error: inner\n prop: [has no prototype]\n" +
+        "SetIterator { \n  error: inner\n prop: [has no prototype]\n",
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent.each(Object.keys(entries))(
+    "Bun.inspect() throws the error of an entry whose [nodejs.util.inspect.custom] %s before it reads an arguments object",
+    async kind => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const entry = ${entries[kind]};
+          const args = (function () { return arguments; })(1, 2);
+          for (const options of [{}, { compact: true }]) {
+            for (const make of [() => new Map([[entry, args]]), () => new Set([entry, args]), () => new Map([[entry, args]]).entries()]) {
+              try {
+                console.log(JSON.stringify(Bun.inspect(make(), options)));
+              } catch (error) {
+                console.log(error.message);
+              }
+            }
+          }`,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect({ stdout, exitCode }).toEqual({ stdout: "boom\n".repeat(6), exitCode: 0 });
+    },
+  );
+
+  it.concurrent("a worker that exits while an entry of its uncaught value prints reports no later entry", async () => {
+    using dir = tempDir("inspect-entry-exits-worker", {
+      "worker.js": `
+        const entry = { get $$typeof() { process.exit(0); } };
+        const holders = {
+          ${Object.entries(holders)
+            .map(([name, holder]) => `${JSON.stringify(name)}: () => ${holder("entry")},`)
+            .join("\n          ")}
+          "a Map in an object": () => ({ map: ${holders["a Map key"]("entry")} }),
+        };
+        throw holders[process.env.HOLDER]();
+      `,
+      "main.js": `
+        const results = await Promise.all(
+          JSON.parse(process.argv[2]).map(holder => {
+            const { promise, resolve } = Promise.withResolvers();
+            const worker = new Worker(new URL("./worker.js", import.meta.url).href, {
+              env: { ...process.env, HOLDER: holder },
+            });
+            const errors = [];
+            worker.addEventListener("error", event => {
+              event.preventDefault();
+              errors.push(String(event.message));
+            });
+            worker.addEventListener("close", event => resolve([holder, { errors, code: event.code }]));
+            return promise;
+          }),
+        );
+        console.log(JSON.stringify(Object.fromEntries(results)));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js", JSON.stringify([...Object.keys(holders), "a Map in an object"])],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    const { "a Map in an object": nested, ...uncaught } = JSON.parse(stdout);
+    // The entry exits the worker while the value is its uncaught exception. Nothing is left to report.
+    expect({ uncaught, exitCode }).toEqual({
+      uncaught: {
+        "a Map key": { errors: [], code: 0 },
+        "a Map value": { errors: [], code: 0 },
+        "a Set member": { errors: [], code: 0 },
+        "a value of a Map iterator": { errors: [], code: 0 },
+        "a value of a Set iterator": { errors: [], code: 0 },
+      },
+      exitCode: 0,
+    });
+    // The object around the Map is printed by other code, which may still report. The Map in it stops at the
+    // entry: no report has "b".
+    expect(nested.errors.filter(message => message.includes('"b"'))).toEqual([]);
+  });
 });
 
 it("expect.objectContaining(fn) prints the function when it has no properties to list", () => {

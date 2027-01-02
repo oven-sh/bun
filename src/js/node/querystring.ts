@@ -353,6 +353,22 @@ var require_src = __commonJS<QueryStringExports>((exports, module) => {
   }
   const defSepCodes = [38]; // &
   const defEqCodes = [61]; // =
+  const defSepPrefix = [0];
+  const defEqPrefix = [0];
+
+  // KMP prefix table: prefix[i] is the length of the longest proper prefix
+  // of codes[0..i] that is also a suffix of it. Used to fall back on a
+  // mismatch instead of restarting, so a multi-character separator that
+  // overlaps a partial match (e.g. "ab" in "aab") is still found.
+  function prefixTable(codes: number[]): number[] {
+    const prefix: number[] = new Array(codes.length).fill(0);
+    for (let i = 1, len = 0; i < codes.length; ++i) {
+      while (len > 0 && codes[i] !== codes[len]) len = prefix[len - 1];
+      if (codes[i] === codes[len]) ++len;
+      prefix[i] = len;
+    }
+    return prefix;
+  }
 
   function addKeyVal(
     obj: ParsedQuery,
@@ -397,6 +413,8 @@ var require_src = __commonJS<QueryStringExports>((exports, module) => {
 
     const sepCodes = !sep ? defSepCodes : charCodes(String(sep));
     const eqCodes = !eq ? defEqCodes : charCodes(String(eq));
+    const sepPrefix = !sep ? defSepPrefix : prefixTable(sepCodes);
+    const eqPrefix = !eq ? defEqPrefix : prefixTable(eqCodes);
     const sepLen = sepCodes.length;
     const eqLen = eqCodes.length;
 
@@ -462,6 +480,14 @@ var require_src = __commonJS<QueryStringExports>((exports, module) => {
           sepIdx = eqIdx = 0;
         }
       } else {
+        // Fall back to the longest separator prefix that is still a suffix
+        // of the partial match, then re-check the current character
+        // against it instead of discarding it.
+        while (sepIdx > 0 && code !== sepCodes[sepIdx]) sepIdx = sepPrefix[sepIdx - 1];
+        if (sepIdx > 0 || (sepLen > 1 && code === sepCodes[0])) {
+          ++sepIdx;
+          continue;
+        }
         sepIdx = 0;
         // Try matching key/value separator (e.g. '=') if we haven't already
         if (eqIdx < eqLen) {
@@ -475,6 +501,11 @@ var require_src = __commonJS<QueryStringExports>((exports, module) => {
             }
             continue;
           } else {
+            while (eqIdx > 0 && code !== eqCodes[eqIdx]) eqIdx = eqPrefix[eqIdx - 1];
+            if (eqIdx > 0 || (eqLen > 1 && code === eqCodes[0])) {
+              ++eqIdx;
+              continue;
+            }
             eqIdx = 0;
             if (!keyEncoded) {
               // Try to match an (valid) encoded byte once to minimize unnecessary

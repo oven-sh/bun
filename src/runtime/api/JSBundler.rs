@@ -118,6 +118,8 @@ pub(crate) mod js_bundler {
         pub(crate) jsx_preserve: bool,
         pub(crate) force_node_env: options::ForceNodeEnv,
         pub(crate) node_env: options::RequestedNodeEnv,
+        /// Internal, for packages/bun-static.
+        pub(crate) static_tier_mode: bool,
         pub(crate) code_splitting: bool,
         pub(crate) split_require: bool,
         pub(crate) minify: Minify,
@@ -202,6 +204,7 @@ pub(crate) mod js_bundler {
                 },
                 force_node_env: options::ForceNodeEnv::Unspecified,
                 node_env: options::RequestedNodeEnv::Unspecified,
+                static_tier_mode: false,
                 code_splitting: false,
                 split_require: true,
                 minify: Minify::default(),
@@ -1894,6 +1897,8 @@ pub(crate) mod js_bundler {
                 Some(false) => options::RequestedNodeEnv::Production,
                 None => options::RequestedNodeEnv::ProductionByDefault,
             };
+            this.static_tier_mode =
+                config.get_boolean_loose(global_this, "staticTierMode")? == Some(true);
 
             if let Some(compile) = this.compile.as_mut() {
                 // When compile + target=browser + all HTML entrypoints, produce standalone HTML.

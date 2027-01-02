@@ -136,6 +136,38 @@ public:
         return &fromSocket(s)->data;
     }
 
+    /* Calls the first filter with 0, which is no event of a connection. */
+    static void askFilter(us_socket_t *s) {
+        if (auto &filters = getSocketContextDataS(s)->filterHandlers; !filters.empty()) {
+            filters.front()(nullptr, 0);
+        }
+    }
+
+#ifdef LIBUS_USE_EPOLL
+    /* Bun.serve: takes a connection of a server on another loop of this thread, unless that owes it a response. See us_socket_move. */
+    void takeOver(us_socket_t *s) {
+        auto *response = (HttpResponse<SSL> *) s;
+        HttpResponseData<SSL> *responseData = response->getHttpResponseData();
+        if (!responseData->filteredAccept || !response->hasResponded()) {
+            return;
+        }
+        /* The cork buffer belongs to the loop. */
+        ((AsyncSocket<SSL> *) s)->uncork();
+        HttpContextData<SSL> *former = getSocketContextDataS(s);
+        if (!us_socket_move(s, &group)) {
+            return;
+        }
+        for (auto [context, sign] : {std::pair{former, -1}, std::pair{&data, 1}}) {
+            for (auto &f : context->filterHandlers) {
+                f(response, 2 * sign);
+                if (responseData->filteredOpen) {
+                    f(response, sign);
+                }
+            }
+        }
+    }
+#endif
+
 private:
     /* From accept until the TLS handshake has to be done. */
     static constexpr unsigned int HANDSHAKE_TIMEOUT_SECONDS = 10;

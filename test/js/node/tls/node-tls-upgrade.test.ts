@@ -787,3 +787,23 @@ test("sends a write made before the wrapped net.Socket connects once", async () 
     closeAll(peer, sockets);
   }
 });
+
+test.each([
+  ["a net.Socket", (socket: net.Socket): Duplex => socket, null],
+  ["a Duplex", (socket: net.Socket) => Duplex.from({ readable: socket, writable: socket }), () => {}],
+])("connects over a Proxy around %s that has an answer for every symbol", async (_, streamOf, fallback) => {
+  await using server = tls.createServer(certs, socket => socket.on("error", () => {}).end("hi"));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const raw = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+  try {
+    await once(raw, "connect");
+    const socket = new Proxy(streamOf(raw), {
+      get: (target, key, receiver) =>
+        typeof key === "symbol" && !(key in target) ? fallback : Reflect.get(target, key, receiver),
+    });
+    const client = tls.connect({ socket, ca: certs.cert, servername: "localhost" }).on("error", () => {});
+    expect(String(await once(client, "data"))).toBe("hi");
+  } finally {
+    raw.destroy();
+  }
+});

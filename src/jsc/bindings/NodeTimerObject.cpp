@@ -13,6 +13,9 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include "JavaScriptCore/JSCJSValue.h"
 #include "AsyncContextFrame.h"
+#include "BunStaticTierLikeness.h"
+
+extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue callback, JSC::EncodedJSValue, JSC::EncodedJSValue);
 
 namespace Bun {
 using namespace JSC;
@@ -59,7 +62,8 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
             args.append(argumentsValue);
         }
 
-        JSC::profiledCall(globalObject, ProfilingReason::API, callbackValue, callData, timerObject, args);
+        if (args.isEmpty() || !Bun__StaticTier__isRunning() || !Bun__StaticTier__runTimer(JSValue::encode(callbackValue), JSValue::encode(args.at(0)), JSValue::encode(ArgList(args).at(1)))) [[likely]]
+            JSC::profiledCall(globalObject, ProfilingReason::API, callbackValue, callData, timerObject, args);
     }
 
     bool hadException = false;

@@ -73,6 +73,7 @@
 #include "JavaScriptCore/JSModuleRecord.h"
 #include "JavaScriptCore/JSNativeStdFunction.h"
 #include "JavaScriptCore/JSONObject.h"
+#include "JavaScriptCore/JSRawJSONObject.h"
 #include "JavaScriptCore/JSObject.h"
 #include "JavaScriptCore/JSSet.h"
 #include "JavaScriptCore/Strong.h"
@@ -83,6 +84,7 @@
 #include "JavaScriptCore/MarkedSpaceInlines.h"
 #include "JavaScriptCore/SubspaceInlines.h"
 #include "JavaScriptCore/ProxyObject.h"
+#include "BunStaticTierLikeness.h"
 #include "JavaScriptCore/Microtask.h"
 #include "JavaScriptCore/MicrotaskQueue.h"
 #include "JavaScriptCore/ArrayConstructor.h"
@@ -1244,6 +1246,13 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     if (v1.isPrimitive() || v2.isPrimitive())
         return false;
 
+    if (Bun__StaticTier__isRunning()) [[unlikely]] {
+        v1 = Bun::likenessOf(globalObject, v1);
+        RETURN_IF_EXCEPTION(scope, false);
+        v2 = Bun::likenessOf(globalObject, v2);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+
     RELEASE_ASSERT(v1.isCell());
     RELEASE_ASSERT(v2.isCell());
 
@@ -1314,6 +1323,10 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                         && protoCheck1->structureID() == protoCheck2->structureID() && !protoCheck1->structure()->hasPolyProto();
                     if (!inheritedFromSharedChain) {
                         JSValue constructor2 = protoCheck2->get(globalObject, constructorName);
+                        RETURN_IF_EXCEPTION(scope, false);
+                        constructor1 = Bun::likenessOf(globalObject, constructor1);
+                        RETURN_IF_EXCEPTION(scope, false);
+                        constructor2 = Bun::likenessOf(globalObject, constructor2);
                         RETURN_IF_EXCEPTION(scope, false);
                         bool sameConstructor = JSC::JSValue::strictEqual(globalObject, constructor1, constructor2);
                         RETURN_IF_EXCEPTION(scope, false);
@@ -3101,7 +3114,8 @@ void JSC__JSValue__jsonStringify(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObje
     ASSERT_NO_PENDING_EXCEPTION(arg1);
     auto& vm = JSC::getVM(arg1);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue value = JSC::JSValue::decode(JSValue0);
+    JSC::JSValue value = Bun::likenessOf(arg1, JSC::JSValue::decode(JSValue0));
+    RETURN_IF_EXCEPTION(scope, );
     WTF::String str = JSC::JSONStringify(arg1, value, (unsigned)arg2);
     RETURN_IF_EXCEPTION(scope, );
     *arg3 = Bun::toStringRef(str).leak();
@@ -3116,9 +3130,12 @@ void JSC__JSValue__jsonStringifyFast(JSC::EncodedJSValue JSValue0, JSC::JSGlobal
     ASSERT_NO_PENDING_EXCEPTION(arg1);
     auto& vm = JSC::getVM(arg1);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue value = JSC::JSValue::decode(JSValue0);
+    JSC::JSValue value = Bun::likenessOf(arg1, JSC::JSValue::decode(JSValue0));
+    RETURN_IF_EXCEPTION(scope, );
+    // The static tier passes the text that it has written as raw JSON. That needs no copy.
+    auto* raw = Bun__StaticTier__isRunning() ? dynamicDowncast<JSC::JSRawJSONObject>(value) : nullptr;
     // Passing jsUndefined() for space triggers JSC's FastStringifier optimization
-    WTF::String str = JSC::JSONStringify(arg1, value, JSC::jsUndefined());
+    WTF::String str = raw ? JSC::JSValue(raw->rawJSON(vm)).toWTFString(arg1) : JSC::JSONStringify(arg1, value, JSC::jsUndefined());
     RETURN_IF_EXCEPTION(scope, );
     *arg3 = Bun::toStringRef(str).leak();
 }
@@ -3826,7 +3843,7 @@ CPP_DECL JSC::EncodedJSValue JSC__JSValue__findWasmMemory(JSC::EncodedJSValue v,
             found = memory;
     });
     space->forEachDirectory([](JSC::BlockDirectory& directory) { directory.resumeAllocating(); });
-    return JSC::JSValue::encode(found);
+    return found ? JSC::JSValue::encode(found) : Bun__StaticTier__lastingWasmBuffer(buf);
 #else
     UNUSED_PARAM(v);
     UNUSED_PARAM(out_offset);
@@ -4010,7 +4027,7 @@ JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* globalObject,
     auto* promise = JSC::loadAndEvaluateModule(globalObject, name, nullptr, nullptr);
     EXCEPTION_ASSERT(!!promise == !scope.exception());
     defaultGlobalObject(globalObject)->dropAsyncContextAtEventLoop();
-    return promise;
+    return Bun__StaticTier__continueEntry(globalObject, name, promise);
 }
 #pragma mark - JSC::JSPromise
 
@@ -6916,9 +6933,9 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (!value.isCell() || !JSC::isJSArray(value.asCell()))
+    auto* array = dynamicDowncast<JSC::JSArray>(value);
+    if (!array)
         return 1;
-    JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(value.asCell());
 
     JSC::MarkedArgumentBuffer values;
     values.ensureCapacity(array->length());

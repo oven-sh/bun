@@ -437,6 +437,17 @@ mod waker {
 pub mod closer {
     use bun_sys::File;
     use bun_threading::work_pool::WorkPool;
+    use core::cell::Cell;
+
+    thread_local! {
+        /// Set while the static tier collects in order to free descriptors.
+        static CLOSES_AT_ONCE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__StaticTier__closeAtOnce(is_on: bool) {
+        CLOSES_AT_ONCE.set(is_on);
+    }
 
     pub struct Closer;
 
@@ -445,6 +456,9 @@ pub mod closer {
             // A directory cannot be renamed while a file in it is open, so this does not wait for the pool.
             #[cfg(windows)]
             if bun_sys::windows::is_disk_file(file.fd()) {
+                return drop(file);
+            }
+            if CLOSES_AT_ONCE.get() {
                 return drop(file);
             }
             WorkPool::go(file, drop);

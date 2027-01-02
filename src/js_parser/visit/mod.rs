@@ -138,6 +138,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         open_parens_loc: bun_ast::Loc,
         form: Form,
     ) -> G::Fn {
+        let old_outer_mode_constants = self.outer_mode_constants;
+        if matches!(form, Form::Declaration) {
+            self.outer_mode_constants = self.mode_constants.count();
+        }
         debug_assert!(
             !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run this."
@@ -273,6 +277,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.fn_only_data_visit = old_fn_only_data;
         self.while_loading.functions_around -= entered;
 
+        self.outer_mode_constants = old_outer_mode_constants;
         func
     }
 
@@ -362,6 +367,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(mut val) = decl.value {
                 let prev_require_to_convert_count = self.imports_to_convert_from_require.len();
                 let prev_macro_call_count = self.macro_call_count;
+                let prev_mode_read_count = self.mode_read_count;
                 let orig_dead = self.is_control_flow_dead;
                 let orig_in_deleted = self.in_deleted_export;
                 let mut replacement = None;
@@ -627,6 +633,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
                         }
                     }
+                }
+
+                // A later case can run without it, and what a namespace exports can be assigned
+                if prev_mode_read_count != self.mode_read_count
+                    && was_const
+                    && !self.fn_or_arrow_data_visit.is_inside_switch
+                    && !(is_export && self.enclosing_namespace_arg_ref.is_some())
+                    && let (BData::BIdentifier(id), Some(value)) = (decl.binding.data, decl.value)
+                {
+                    self.put_mode_constant(id.r#ref, value);
                 }
 
                 let is_after = self.current_scope.is_after_const_local_prefix;

@@ -159,7 +159,7 @@ impl TextDecoder {
     /// `{stream: true}` chunks. `InvalidByteSequence` is only reported in
     /// fatal mode; otherwise malformed bytes become U+FFFD in the output.
     #[inline(never)]
-    fn decode_with_encoding_rs<const FLUSH: bool>(
+    pub(crate) fn decode_with_encoding_rs<const FLUSH: bool>(
         fatal: bool,
         decoder: &mut encoding_rs::Decoder,
         bytes: &[u8],

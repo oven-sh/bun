@@ -120,7 +120,7 @@ pub(crate) mod BunInfo {
         pub(crate) platform: Platform,
     }
 
-    fn os_tag_name(os: OperatingSystem) -> &'static [u8] {
+    pub(crate) fn os_tag_name(os: OperatingSystem) -> &'static [u8] {
         match os {
             OperatingSystem::Linux => b"linux",
             OperatingSystem::Macos => b"macos",
@@ -131,7 +131,7 @@ pub(crate) mod BunInfo {
         }
     }
 
-    fn arch_tag_name(arch: Architecture) -> &'static [u8] {
+    pub(crate) fn arch_tag_name(arch: Architecture) -> &'static [u8] {
         match arch {
             Architecture::X64 => b"x64",
             Architecture::Arm64 => b"arm",
@@ -413,8 +413,14 @@ impl AnyRoute {
                     let stat_cache = argument
                         .get_boolean_loose(global, b"statCache")?
                         .unwrap_or(true);
-                    let route =
-                        super::DirectoryRoute::create(global, &dir, url_prefix, stat_cache)?;
+                    let route = match super::DirectoryRoute::create(&dir, url_prefix, stat_cache) {
+                        Ok(route) => route,
+                        Err(err) => {
+                            return Err(
+                                global.throw_value(bun_sys_jsc::ErrorJsc::to_js(&err, global)?)
+                            );
+                        }
+                    };
                     return Ok(Some(AnyRoute::Directory(route)));
                 };
 
@@ -2056,11 +2062,7 @@ impl<const SSL: bool> NewServer<SSL> {
         debug_assert!(!on_request.is_empty());
         let global = self.global_this();
         let request = DispatchedRequest(request.wrap(global));
-        let response_value = match on_request.call(global, server_js, &[request.to_js(), server_js])
-        {
-            Ok(v) => v,
-            Err(err) => global.take_exception(err),
-        };
+        let response_value = request.call(on_request, global, server_js);
 
         self.handle_request(&request, ctx, req, response_value);
     }

@@ -1,0 +1,122 @@
+# What built-ins are likely to do, in the notation of models.ts. These add to models.txt, whose models have to be exact, and replace some.
+
+Array.prototype.
+  get:length()                     r = number
+  Symbol.iterator()                r = new iterator; r[] = this[]
+  flat()                           r = new array; r[] = this[].$flat
+Array.
+  fromAsync(_)                     r = new array; r[] = a.$each.$awaited
+String.prototype.
+  get:length()                     r = number
+  replace replaceAll(_, _)         b(undefined, string, string, string, string, string); r = string
+  match()                          r = null | new array; r[] = string; r.index = number; r.groups = unknown
+  matchAll()                       r = new iterator; r[] = new array; r[][] = string; r[].index = number; r[].groups = unknown
+  split()                          r = new array; r[] = string
+RegExp.prototype.
+  get:lastIndex()                  r = number
+  exec()                           r = null | new array; r[] = string; r.index = number; r.groups = unknown
+Function.prototype.
+  get:length()                     r = number
+  get:name toString()              r = string
+Map.prototype.
+  Symbol.iterator()                r = new iterator; r[] = this.$each
+Set.prototype.
+  Symbol.iterator()                r = new iterator; r[] = this[]
+%iterator.
+  Symbol.iterator Symbol.asyncIterator take drop()  r = this
+  map(_)                           a(undefined, this[], number); r = new iterator; r[] = k
+  filter(_)                        a(undefined, this[], number); r = this
+Error.prototype.
+  get:message get:name get:stack toString()  r = string
+Date.prototype.
+  setTime setFullYear setMonth setDate setHours setMinutes setSeconds setMilliseconds()  r = number
+  setUTCFullYear setUTCMonth setUTCDate setUTCHours setUTCMinutes setUTCSeconds setUTCMilliseconds()  r = number
+  toString toJSON toUTCString()    r = string
+BigInt.prototype.
+  toString()                       r = string
+Math.
+  get:PI get:E get:LN2 get:LN10 get:LOG2E get:LOG10E get:SQRT2()  r = number
+Number.
+  get:MAX_SAFE_INTEGER get:MIN_SAFE_INTEGER get:MAX_VALUE get:MIN_VALUE get:EPSILON()  r = number
+  get:POSITIVE_INFINITY get:NEGATIVE_INFINITY get:NaN()  r = number
+
+TypedArray.prototype.
+  get:length get:byteLength get:byteOffset at indexOf lastIndexOf()  r = number
+  subarray slice fill copyWithin reverse sort()  r = this
+  map filter(_)                    a(undefined, number, number, this); r = this
+  forEach(_)                       a(undefined, number, number, this); r = undefined
+  set()                            r = undefined
+  get:buffer()                     r = unknown
+Buffer.
+  from alloc allocUnsafe allocUnsafeSlow concat()  r = new typed
+Buffer.prototype.
+  get:length get:byteLength get:byteOffset indexOf lastIndexOf write copy compare()  r = number
+  readUInt8 readUInt16LE readUInt16BE readUInt32LE readUInt32BE readInt8 readInt16LE readInt16BE readInt32LE readInt32BE()  r = number
+  writeUInt8 writeUInt16LE writeUInt16BE writeUInt32LE writeUInt32BE writeInt8 writeInt16LE writeInt16BE writeInt32LE writeInt32BE()  r = number
+  readFloatLE readFloatBE readDoubleLE readDoubleBE writeFloatLE writeFloatBE writeDoubleLE writeDoubleBE()  r = number
+  subarray slice fill()            r = this
+  includes equals()                r = boolean
+  toString()                       r = string
+  get:buffer()                     r = unknown
+DataView.prototype.
+  getInt8 getUint8 getInt16 getUint16 getInt32 getUint32 getFloat32 getFloat64 get:byteLength()  r = number
+  setInt8 setUint8 setInt16 setUint16 setInt32 setUint32 setFloat32 setFloat64()  r = undefined
+
+Object.
+  setPrototypeOf(_, _)             a.$prototype = b; r = a
+  getPrototypeOf(_)                r = a.$prototype
+  keys getOwnPropertyNames(_)      r = new array; r[] = a.$names
+  entries(_)                       r = new array; r[] = new array; r[][0] = a.$names; r[][1] = a.*
+  getOwnPropertyDescriptor()       r = unknown
+Reflect.
+  ownKeys(_)                       r = new array; r[] = a.$names
+  setPrototypeOf(_, _)             a.$prototype = b; r = boolean
+
+# These return a promise of "r".
+Promise.prototype.
+  then(_, _)                       a(undefined, this[]); r = k
+  catch(_)                         a(undefined, unknown); r = this[] | k
+  finally(_)                       a(undefined); r = this[]
+Promise.
+  resolve(_)                       r = a
+  reject()
+  all(_)                           r = new array; r[] = a.$each.$awaited
+  race any(_)                      r = a.$each
+  allSettled(_)                    r = new array; r[] = new object; r[].status = string; r[].value = a.$each.$awaited
+
+new
+  WeakMap()                        r = new weakMap
+  WeakSet()                        r = new weakSet
+  Proxy(_)                         r = a | unknown
+  Object node:events()             r = new object
+  Array()                          r = new array
+  Uint8ClampedArray()              r = new typed
+
+global
+  get:NaN get:Infinity()           r = number
+  Object(_)                        r = a
+  Array()                          r = new array
+  RegExp()                         r = new regexp
+  structuredClone(_)               r = a
+  setTimeout setInterval(_, _, _, _)  a(undefined, c, d); r = unknown
+  setImmediate queueMicrotask(_, _, _, _)  a(undefined, b, c, d); r = unknown
+node:util.
+  inherits(_, _)                   a.prototype.$prototype = b.prototype; a.super_ = b
+process.
+  nextTick(_, _, _, _)             a(undefined, b, c, d); r = undefined
+
+# What the lowering calls.
+global
+  linkClass(_, _, _)               a.$prototype = c; a.prototype = b; b.constructor = a
+  setLiteralPrototype(_, _)        a.$prototype = b
+  namesOf firstNames(_)            r = new array; r[] = a.$names
+  takeRest tail(_)                 r = new array; r[] = a.$each
+  filled(_, _)                     r = new array; r[] = b
+  template()                       r = new array; r[] = string
+  countKeys()                      r = number
+  hasPrivateField isStillListed()  r = boolean
+  resolvePromise(_, _)             a[] = b.$awaited
+  iterateAsync(_)                  r = new iterator; r[] = a.$each.$awaited
+  delegateStep(_, _)               b(a); r = k
+METHODS.
+  yield(_, _)                      a[] = b; r = boolean

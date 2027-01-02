@@ -125,8 +125,8 @@ export function runOnEndCallbacks(
 
   function addMessages(result: $Node.BundlerPlugin.Messages | undefined) {
     if (!$isObject(result)) return;
-    const errors = $isJSArray(result.errors) ? result.errors : [];
-    const warnings = $isJSArray(result.warnings) ? result.warnings : [];
+    const errors = !$isProxyObject(result.errors) && $isArray(result.errors) ? result.errors : [];
+    const warnings = !$isProxyObject(result.warnings) && $isArray(result.warnings) ? result.warnings : [];
     for (const message of $bindgen("bundler_plugin.bind.ts", "toBuildMessages")({ errors, warnings }) as unknown[]) {
       $arrayPush(logs, message);
     }
@@ -298,8 +298,9 @@ export function runSetupFunction(
   const self = this;
   function collectMessages(result: $Node.BundlerPlugin.Messages, messages: Required<$Node.BundlerPlugin.Messages>) {
     const { errors, warnings } = result;
-    if ($isJSArray(errors)) for (const error of errors) $arrayPush(messages.errors, error);
-    if ($isJSArray(warnings)) for (const warning of warnings) $arrayPush(messages.warnings, warning);
+    if (!$isProxyObject(errors) && $isArray(errors)) for (const error of errors) $arrayPush(messages.errors, error);
+    if (!$isProxyObject(warnings) && $isArray(warnings))
+      for (const warning of warnings) $arrayPush(messages.warnings, warning);
   }
 
   function addStartMessages(result: $Node.BundlerPlugin.Messages | undefined) {
@@ -880,8 +881,8 @@ export function runOnLoadPlugins(
         }
 
         var { contents, loader = defaultLoader, resolveDir } = result as any;
-        const errors = $isJSArray(result.errors) ? result.errors : undefined;
-        const warnings = $isJSArray(result.warnings) ? result.warnings : undefined;
+        const errors = !$isProxyObject(result.errors) && $isArray(result.errors) ? result.errors : undefined;
+        const warnings = !$isProxyObject(result.warnings) && $isArray(result.warnings) ? result.warnings : undefined;
         if (errors || warnings) {
           $bindgen("bundler_plugin.bind.ts", "addMessages")(this, internalID, { errors, warnings });
           if (errors?.length) break;

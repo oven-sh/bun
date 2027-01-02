@@ -1,0 +1,134 @@
+# Each line needs some step of the solver that few probes do. rules.ts explains the notation.
+
+# Fields
+see(Object.create(«[1, 2]|new Uint8Array(2)|x => x|/a/»)[«"length"|0|"name"|"lastIndex"»])
+see(Object.create({})[hide("__proto__")])
+see(/a/.lastIndex), see("st"[zero]), see("st"[hide("length") + ""]), see({ set p(x) {} }.p)
+see((function () { return arguments; })(1).length)
+const a = [1, 2]; a[«"length"|hide("length") + ""»] = «0|{ valueOf: () => 0 }»; see(a[0])
+new Uint8Array(1)[0] = N; const r = /a/g; r.lastIndex = N; r.test("a")
+const o = { p: 1, q: "s" }; delete «o|hide(o)».p; «|o.p = 2;» see(o.q), see(o.p)
+const o = { p: 1 }; «Object.defineProperty(o, "p", { writable: false })|Object.freeze(o)»; o.p = 2
+const a = Object.freeze([1]); see(a.length), see(a[zero]), (a[zero] = 2)
+const a = [1]; a[hide("«map|at»") + ""] = F; see(a.length), see(a.map(x => x)), see(a.at(0))
+const a = [1, {}]; Object.defineProperty(a, 0, { get: F, set: F }); see(a.«reverse|sort|shift|slice»())
+const o = {}; o["$$p"] = {}; see(o.$$p)
+const o = { [{ [Symbol.toPrimitive]: () => Symbol.iterator }]: () => 1 }; o[{ [Symbol.toPrimitive]: () => Symbol.match }] ??= {}; see(o[Symbol.iterator]), see(o[Symbol.match])
+const o = { undefined: {}, null: "s", true: 1n, false: 1.5 }; see(o[zero ? 1 : «undefined|null|true|false»])
+const o = { 1: {}, NaN: "s", 1.5: 1n, "-1": true }; see(o[«BigInt(zero + 1)|zero / zero|zero + 1.5|zero - 1»])
+const o = «Object.freeze({ p: 1 })|{ p: 1 }»; Error.captureStackTrace(o); see(o.stack), see(o[hide("stack") + ""])
+const o = { p: 1, ...«{ p: "s" }|hide({ p: "s" })|{ [hide("p")]: "s" }|"st"», q: 1 }; see(o.p), see(o[0])
+
+# Private names
+class A extends «(function (o) { return o; })|Error» { #p = {}; static get(o) { return o.#p; } } see(A.get(new A(hide({}))))
+let get, set; class A { #p = 1; static { get = o => o.#p; set = o => { o.#p = "s"; }; } } const a = new A(); «set(hide(a)), see(get(a))|set(a), see(get(hide(a)))»
+let run; class A { #p = F; static { run = o => o.#p({}); } } see(run(hide(new A())))
+class A { p = 1; #q = "s"; static get(o) { return o.#q; } } see(A.get(«new A()|{}»))
+
+# Prototypes
+const above = {}, o = Object.create(«above|hide(above)»); Object.defineProperty(hide(above), "p", { get: F, set: F }); «see(o.p)|o.p = {}»
+class A { set p(x) {} } class B extends A { constructor() { super(); this.p = 1; this.q = "s"; } } const b = new B(); see(b.q), see(b.p)
+«class A { constructor() { this.p = 1; this.q = "s"; } }|function A() { this.p = 1; this.q = "s"; }» Object.defineProperty(A.prototype, "p", { set: F }); const a = new A(); see(a.q), see(a.p)
+class A { m() {} n() {} } see(A.prototype.n), see(A.prototype.constructor), see(new A().n)
+«|async» function* g() {} «g.prototype.p = {}|g.prototype = null|g.prototype = { p: {} }»; see(g().p), see(g().next), see(g.prototype.p)
+function A() {} A.prototype = 1; see(new A().toString)
+class A extends null {} see(A.call), see(A.prototype.toString)
+const o = «{}|hide({})|Object.create({})»; «Object.setPrototypeOf(o, { m: F })|o.__proto__ = { m: F }»; see(o.m())
+const o = { __proto__: zero ? null : 1 }; see(o.toString)
+const { groups } = /(?<p>a)/.exec("a"); see(Object.getPrototypeOf(groups)), see(groups.p), see(groups.q)
+class A extends «Map|Set» { set(k, x) { see(x); } add(x) { see(x); } } new A([[1, {}]])
+
+# Keys and descriptors
+see(Object.values(new Uint8Array(1))[0]), see({ ...new Uint8Array(1) }[0]), see(Object.values("st")[0])
+const o = {}; hide(o).p = "s"; see(Object.«values|entries»(«o|⟨9|(x => x)(⟩o⟨9|)⟩»)[0])
+const o = {}; Object.defineProperties(«o|hide(o)», { p: { value: 1 }, q: { get: F, set: F } }); const of = «k => Object.getOwnPropertyDescriptor(o, k)|k => Object.getOwnPropertyDescriptors(o)[k]»; see(of("p").value), see(of("q").get), see(of("q").set)
+see(Object.«defineProperties|create»({}, hide({ p: { value: 1 } })).p)
+function f() {} see(f.prototype), see(Object.getOwnPropertyDescriptors(f).prototype.value), see(Object.getOwnPropertyDescriptors([{}]).length.value)
+const o = «(function () { return arguments; })()|x => x»; Object.defineProperty(o, "length", { enumerable: true }); see(Object.values(o)[0])
+const o = Object.defineProperty({ p: 1 }, "p", «{ get: undefined }|{ get writable() { return true; } }|Object.create({ get: F })»); see(o.p)
+
+# Calls
+const o = { m: hide(F) }; see(o.m({}))
+const list = [0, 0, 0, 0, 0, {}]; «hide|»((...all) => see(all[5]))(...list)
+«hide|»((⟨12|a#, ⟩) => see(a11))(⟨11|0, ⟩{})
+(function (...all) { see(all[zero + 19]), see(arguments[19]); })(⟨19|0, ⟩{})
+(function (⟨12|a#, ⟩...all) { see(a11), see(all[0]); })(⟨12|0, ⟩{})
+«F.apply(|Reflect.apply(F, »{}, { length: N, 0: {} })
+see(new (F.bind())({})), see(new (hide(F.bind()))({}))
+class A { static p = {}; } class B extends A { static get length() { return 1; } static get name() { return "s"; } } see(B.bind().p)
+const f = Object.defineProperty(() => {}, «Symbol.hasInstance, { value: F }|"prototype", { get: F }»); see({} instanceof «f|f.bind()|hide(f.bind())»)
+let left = 3; const o = { toString: () => (left-- ? f() : ""), toJSON: () => left-- && f() }; function f() { return «String(o)|[o].join()|JSON.stringify(o)|"" + o|"s".concat(o)»; } see(f())
+function f(n) { return n && [n - 1].«map|find|flatMap»(f); } see(f(3))
+function top§() {} ^ see(top§); top§ = {}; see(top§)
+see((function () { return this; }).call(«1|undefined»))
+
+# Limits
+const o = { first: "s", ⟨420|k#: 0, ⟩last: {} }, copy = «{ ...o }|Object.assign({}, o)|Object.create(null, Object.getOwnPropertyDescriptors(o))»; see(copy.first), see(copy.last)
+const o = ⟨16|Object.create(⟩{ get p() { return see(this), {}; }, q: {} }⟨16|)⟩; see(o.«p|q»)
+see(F⟨7|.bind({})⟩({}))
+see(Reflect.apply(⟨6|Reflect.apply, 0, [⟩F, {}, [{}]⟨6|]⟩))
+for (const o of [⟨270|{}, ⟩{ m: F }]) see(o), see(o.m?.())
+
+# Lists
+const o = «{ length: 1, 0: {} }|[{}]»; o[«|hide»(Symbol.isConcatSpreadable)] = !o.map; see(«[].concat(o)|o.concat()»[0])
+const a = [1]; Object.defineProperty(«a|hide(a)», hide("constructor"), { value: { [Symbol.species]: F } }); see([].«map|slice|filter».call(a, x => x))
+see([].concat([{}])[0]), see([[{}]].flat()[0]), see([1].flatMap(() => [{}])[0]), see(Array(1, {})[1]), see([...[1], ...new Set([{}])][1])
+see(Array.from({ length: N, 0: {} })[0]), String.raw({ raw: { length: N, 0: N } })
+see({ join: «1|F», toString: [].toString }.toString())
+«Symbol|Symbol.for|"s".localeCompare|"s".includes|Object.prototype.toString.call»({ toString: () => "s", get [Symbol.match]() {}, get [Symbol.toStringTag]() {} })
+
+# JSON
+const o = { get p() { return { toJSON: () => ({ q: { toJSON: F } }) }; } }; JSON.stringify(«o|{ o }|[0, o]|{ toJSON: () => o }»)
+see(JSON.parse('{"p":1}').p); const x = JSON.parse("[1]"); for (const y of x) see(y); if (Array.isArray(x)) see(x[0])
+
+# Iteration
+for (const pair of new Map([[{}, "s"]])) see(pair[0]), see(pair[1])
+for (const x of { [Symbol.iterator]: () => «hide|»([{}].values()) }) see(x)
+const [x] = { [Symbol.iterator]: () => ({ next: () => ({ value: {}, get done() {} }), return: F }) }; see(x)
+const a = [1]; Object.defineProperty(«a|hide(a)», hide(Symbol.iterator), { *value() { yield {}; } }); «for (const x of a) see(x)|F(...a)|see((await Promise.all(a))[0])|const [...b] = a; see(b[0])»
+for (const x of (function* () { see(yield 1); })());
+const steps = («|async» function* () {})(); try { see((await steps.«return|throw»({})).value); } catch (error) { see(error); }
+const steps = («|async» function* () { see(yield* «[1]|{ [Symbol.iterator]: () => ({ next: x => ({ value: {}, done: !!x }), throw: F, return: F }) }»); })(); see((await steps.next()).value), see((await steps.«next|throw|return»({})).value)
+for await (const x of «[{}]|[T]|(async function* () { yield {}; yield T; })()») see(x)
+«|await» using x = «null|{ [Symbol.dispose]: F }|{ [Symbol.asyncDispose]: F }»
+
+# Promises
+see(await T), see(await new Promise(go => go(T))), see(await (async () => T)())
+see(await (async () => { «return|throw» {}; })().«then|catch|finally»(«|x => (see(x), {})|() => T|1, () => T»))
+await new Promise((go, fail) => fail({})).catch(x => see(x))
+const p = (async () => 1)(); see(Promise.resolve(«p|hide(p)»))
+await Reflect.apply(Promise.prototype.then, hide(Promise.resolve("s")), [x => see(x)])
+const p = Promise.resolve(1); «p|hide(p)».constructor = { [Symbol.species]: function (run) { run(F, F); } }; see(«Promise.prototype.then.call(p, () => ({}))|await Promise.all([p])»)
+const all = await Promise.«all|allSettled|race»(«[{}]|[T]|[, 1]|new Set([T])|hide([T])»); see(all), see(all[0]), see(all[0].value)
+const [{ status, reason }] = await Promise.allSettled([(async () => { throw {}; })()]); see(status), see(reason)
+const p = (async () => { throw 1; })(); process.once("unhandledRejection", (_, q) => { q.tag = "s"; }); await new Promise(go => setTimeout(go, 1)); see(«p.tag|Object.values(p)[0]») // Alone.
+const host = new Intl.NumberFormat(); see(Reflect.ownKeys(host).length), see(Object.create(host, { p: { value: {} } }).p) // Alone.
+
+# The bundler's helpers
+const m = «|hide|Object.freeze»({ p: 1 }), view = __toESM(m, 1); «__toESM|hide(__toESM)»(m, 1).q = "s"; see(view.q)
+const m = «|hide»({ p: 1 }), view = __toCommonJS(m); hide(__toCommonJS)(m).q = "s"; see(view.q)
+const o = {}, all = «hide|Object.create|»({ p: () => "s" }); «hide(all).q = F|»; see(__export(o, all)), see(o.p), see(o.q)
+const o = {}, all = { p: () => 1 }; __export(o, all); «o|hide(o)».p = {}; see(o.p), see(all.p())
+see(__toESM(«{ get __esModule() {} }|Object.create({ p: {} })»).p), see(Object.getPrototypeOf(__toESM(Object.create({}))))
+
+# What calls.ts cannot see
+const map = new WeakMap(), key = {}; map.set(key, {}); see(map.get(key))
+String.raw({ raw: ["s", "t"] }, N), see(Reflect.ownKeys({ [Symbol.match]: 1 })[0])
+
+# Objects of each kind with a private name, or made to pass for something else
+class A extends (function (o) { return o; }) { #p = 1; static get(o) { return o.#p; } static set(o) { o.#p = "s"; } } const o = «Math|globalThis|isNaN|Array.prototype|Object.getPrototypeOf((function* () {})())|[]|/a/|new Map()|(async () => {})()|new Uint8Array(1)|F.bind()|__toESM({})»; new A(«o|hide(o)»), «A.set(hide(o)), see(A.get(o))|A.set(o), see(A.get(hide(o)))» // Alone.
+«class A extends Map {} const o = new A()|class A extends Set {} const o = new A()|function* A() {} const o = A()|async function* A() {} const o = A()»; Object.assign(A.prototype, { length: 2, 0: N, 1: N, then: T.then, toJSON: F, [Symbol.iterator]: «null|[].values» }); «Array.from(o).forEach(x => see(x))|Array.from(o, F)|F.apply(0, o)|Reflect.apply(F, 0, o)|String.raw({ raw: o })|new Map([o]).forEach(F)|see(await o)|JSON.stringify(o)|[...o].forEach(F)|Reflect.apply([].forEach, o, [F])|see((await Promise.all(o))[0])»
+
+# What runs between two steps that the solver takes for one
+class A { a = «zero + 1 && |»(this«.s|.⟨70|s⟩|["0"]|[0]|[none + "s"]» = 1); b = [1]; set s(x) { see(this.b); } set ⟨70|s⟩(x) { see(this.b); } set 0(x) { see(this.b); } } new A()
+class A { constructor() { «if (!zero)|» this«.s|.⟨70|s⟩|["0"]» = 1; this.b = [1]; } set s(x) { see(this.b); } set ⟨70|s⟩(x) { see(this.b); } set 0(x) { see(this.b); } } new A()
+const o = { get m() { return see(1), F; } }; «o.m(v)|(() => o.m(v))()|o.m?.(v)|o.m`${v}`|o.m(...v)|new o.m(v)|o.m(v = 1)|o.m(null.p)|o.m(await new Promise((_, no) => no()))»; «|return;» let v
+const o = { get [Symbol.toStringTag]() { see(this); }, «|join: 1,|get join() {},» m: «[].toString|[].toLocaleString|{}.toString|{}.toLocaleString|new Uint8Array(0).toString» }; see(o.m())
+
+# What a subclass of a collection may have without escaping
+class A extends «Map|Set» { «get length() { return see(this), N; }|get [Symbol.toStringTag]() { return see(this), N; }|*[Symbol.iterator]() { see(this), yield [N, T]; }|get length() { return 1; } get [Symbol.iterator]() { see(this); }» } class B extends A {} const o = new B(); «Array.from(o, F)|F.apply(0, o)|String.raw({ raw: o })|[].toString.call(o)|new Map(o).forEach(F)|new Map([o]).forEach(F)|new Set(o).forEach(F)|see(Object.fromEntries(o)[1])|see(new Uint8Array(o)[0])|see((await Promise.all(o))[0])|see([].concat(o)[0])|see([].slice.call(o)[0])»
+class A extends «Map|Set» { «async *[Symbol.asyncIterator]() { see(this), yield [N, T]; }|get [Symbol.asyncIterator]() { see(this); }|[Symbol.toPrimitive](hint) { return see(this), see(hint), 1; }» } const o = new A([[1, 2]]); «for await (const x of o) see(x)|see((await Array.fromAsync(o))[0])|see((await (async function* () { yield* o; })().next()).value)|see(o + 1)|see([o].join())|see({ 1: 2n }[o])»
+«async |»function* g() { yield 1; } g.prototype[Symbol.asyncIterator] = «async function* () { see(this), yield N; }|undefined»; g.prototype[Symbol.iterator] = function* () { yield 1n; }; «for await (const x of g()) see(x)|see((await Array.fromAsync(g()))[0])»
+
+# Accessors of an index or a computed key, which do not make their object escape
+const o = { length: 1, get «0|[hide("length") + ""]|[hide(Symbol.match)]|[hide(Symbol.iterator)]»() { return see(this), «1n|N|F»; }, set 1(x) { see(x); } }; «see(Array.from(o)[0])|see(Object.values(o)[0])|see(String.raw({ raw: o }))|see([].indexOf.call(o, 1))|[].push.call(o, N)|see("s".match(o))|see(Object.fromEntries([o])[1])»

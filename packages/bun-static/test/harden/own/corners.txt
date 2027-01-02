@@ -1,0 +1,135 @@
+# Each of these needs one condition of a proof that little else does. cases.ts explains the notation.
+
+[corner]
+> O: { «...{}¦...p¦[name + 1]: 1», «a: X, b: 1¦b: 1, a: X¦a: X, get b() { return keep(this); }¦get a() { return X; }, b: 1¦a: X, toString: spy» }
+>: const _old = []; @ peek(_old.pop()); const _o = { «a: [], ¦»«...{}¦[name + 1]: 1», a: _old, b: 1 }; _o.a%put; const Y = 0;
+>: const _o = { m(x) {}, ...{}, m: %bad, b: 1 }; const Y = _o.m(X);
+>: const _old = []; @ peek(_old.pop()); «const _l = [...[], _old]; _l[0]¦const _l = new Array(_old, 0); _l[0]¦const _o = { ...{ a: _old } }; _o.a¦const _l = []; _l.«push(0, _old)¦unshift(0, _old)¦splice(0, 0, 0, _old)¦push(...[0, _old])»; _l[1]¦const _c = _old, _f = () => _c; _f()¦const _m = new Map(); _m.set(0, _old); _m.get(0)»%put; const Y = 0;
+>: function _f(...r) { r[0]%put; } function _g(o) { o.a%put; } const _old = []; «_f(_old)¦_g({ a: _old })¦[_old].forEach(o => o%put)»; const Y = _old;
+>: function _C() {} class _D {} @ peek(_C.prototype.a), peek(_D.a); «new _C().__proto__¦new _D().constructor¦new _D()[NAMES[6]]¦(() => _D)()».a = X; const Y = 0;
+>: const _o = «[]¦new Set()¦new Map()¦{ push: keep, add: keep, set: keep }¦{}»; (o => { o.«push(X)¦add(X)¦set(X, 1)¦set(1, X)¦push(...[X])»; })(_o); const Y = «_o¦[..._o][0]¦_o.get(1)¦[..._o.keys()]¦0»;
+>: let _l; const Y = (_l = «[]¦new Set()¦new Map()¦/a/», «¦_l.includes = _l.has = _l.test = _l.exec = keep, »_l).«includes¦has¦test»(X);
+>: const _l = «[]¦new Set()¦new Map()¦/a/»; _l.includes = _l.has = _l.exec = _l.own = %bad; const Y = _l.«includes¦has¦test¦own¦own»(X);
+>: const _l = «[]¦new Set()¦new Map()¦/a/¦{}¦() => 1»; _l.own = %bad; @ «_l.own(X)¦(l => l.own(X))(_l)»
+>: const _l = «[]¦[tick]¦new Set()¦new Map()¦/a/¦{}¦() => 1¦new Date(0)¦[].values()»; «_l.own = %bad; const Y = _l.own(X)¦_l.own = %bad; const Y = _l.own(X)¦_l.get = %bad; const Y = _l.get(X)¦_l.find = %bad; const Y = _l.find(X)¦_l.add = %bad; const Y = _l.add(X)¦_l.push = %bad; const Y = _l.push(X)¦_l[0] = %bad; const Y = _l[0](X)»;
+>: class _C extends «Array¦Map¦Set¦Object» { constructor(x) { super(); «this.a = x¦this.push(x)¦this.has(x)¦this.includes(x)»; } push(x) { keep(x); } has(x) { keep(x); } includes() { keep(this); } } @ «new _C(X)¦(new _C(X), 0)»
+>: «Array.from.call(«SubArray¦Species¦p», [X])¦SubArray.from([X])¦({ from: Array.from }).from([X])¦Array.prototype.«map¦filter¦flatMap».call(p, () => X)»«¦.length»
+>: «p¦(%bad)¦[keep][0]».«call(0, X)¦call(X)¦apply(0, [X])¦call(...[0, X])»
+>: function _f(«¦a, »...r) { return «r[«i & 0¦i & 1¦v¦r.length - 1»]¦r.length ? _g(...r) : 0¦_g.call(0, ...r)¦(_l.push(...r), 0)¦new _C(...r)»; } function _g(a, b) { return b; } const _l = []; class _C { constructor(a) { this.a = a; } } @ peek(_l.pop()); const Y = _f(«¦X¦X, X¦X, X, X¦0, 0, 0, 0, 0, X¦X, X, X, 0, 0»);
+>: function _f() { return «arguments[«i & 0¦i & 1¦v¦arguments.length - 1»]¦_g.apply(this, arguments)¦_g(...arguments)»; } function _g(a, b, c, d, e) { return e ?? b; } @ _f(«X, X¦0, 0, 0, 0, X»)
+>: const _l = [], _r = /a/g; «_l.length¦_l[NAMES[4]]¦_r.lastIndex» = «X¦{ valueOf() { keep(X); return 0; } }¦{ valueOf: spy }»; const Y = _r.test(u);
+>: «[]¦[,]¦[1]».reduce(«() => 0¦a => (keep(a), 0)», X)
+>: [1, 2].reduce(a => (keep(a), X), 0) && 0
+>: let Y = 0; const _same = «X¦u¦"ab"¦""¦[X][0]»; if («X === _same¦X === "ab"¦!X¦!!X¦X == null¦!(X !== null)¦typeof X !== "object"¦typeof X === "function"¦Array.isArray(...X)») «Y = X; else peek(X)¦peek(X); else Y = X»;
+>: let Y = 0; try { if (typeof X === "number") peek(X); else null.a; } catch { Y = X; }
+>: let Y, _c = X; try { %loop { peek(_c); _c = _k > 1 ? null.a : «[_k]¦[_k].slice()»; %busy } } catch { %busy Y = _c; }
+> F: let {{_v# = X, }}_z = 0; const Y = () => ({{_v# &&= _v#, }}_z++, _v0), _g = () => ({{_v#, }}_z); «¦peek(_g());¦keep(_g);»
+>: const {{_v# = [X], }}_z = 0; const _f = () => () => ({{peek(_v#), }}_v0[0]), _g = () => [{{_v#, }}]; peek(_g()); const Y = «_f()¦_f()()»;
+# A closure that is only called may be on the stack, and an empty literal that is only read may be shared.
+>: const _f = «async () => { await 0; peek(X); }¦function* () { yield X; }¦() => () => X¦function _g() { return X && _g; }¦function _g() { return () => X && _g; }¦() => class { a = X; }¦() => ({ get a() { return X; } })¦(a = () => X) => a¦() => X && new Error("e")»; const Y = «_f()¦[undefined].map(_f)¦(f => f())(_f)»;
+>: «async function _h(f) { await 0; peek(f()); }¦function* _h(f) { yield f(); }¦function _h(f) { return () => f(); }¦function _h(f) { return f(); }¦function _h(f) { return arguments[0]; }¦function _h(f, g = f) { return g; }¦function _h(f) { return new f(); }» @ _h(() => X)
+>: (late ? p : «[1]¦{ map: keep, some: keep, forEach: keep }¦[1].values()»).«map¦some¦forEach»(() => X)
+>: function _f(x) { return x ? [x] : []; } function _g(o = «[]¦{}») { return o; } @ const _l = «_f(late)¦_g()¦v?.z ?? «[]¦{}»¦Object.keys({ a: 1 })»; peek(_l); const Y = «_l.push(X)¦_l.a = X¦_l[0] = X¦_l === _g()¦_l.valueOf().a = X¦_l.reduce(peek, X)¦_l.%walk((x, k, all) => all.push(X))¦_l.«map¦filter»(peek).push(X)¦_l.join(X)¦[..._l].push(X)¦{ ..._l, a: X }»;
+>: function* _g(x) { «yield 1; yield x;¦yield 1; return x;¦yield [x];¦yield 1; peek(x);¦yield* _h(x);¦const y = yield* _h(x); yield y;¦const y = [tick]; yield 1; «yield y¦return y¦peek(y)»;» } function* _h(x) { «yield x¦return x¦yield 1; peek(x)»; } «const Y = _g(X)¦const Y = [..._g(X)]¦const _it = _g(X); _it.next(); %pause const Y = _it.next()«¦.value»¦let Y; for (Y of _g(X)) %pause¦const Y = _g(X)«[Symbol.iterator]()¦.toArray()¦.map(x => x)»¦const _it = _g(X); _it.next = spy; const Y = _it.next()¦_g.prototype.next = spy; const Y = _g(X).next()»;
+>: let _it; function* _g(x) { try { «_it.«next¦return»()¦[..._it]¦for (const e of _it);¦yield* _it»; } catch { yield x; } yield x; } _it = _g(X); const Y = «_it.next().value¦[..._it]»;
+>: const _l = [X, «1¦», [X], 2]; const Y = _l.%walk((x, k) => («_l.pop()¦_l.shift()¦delete _l[k + 1]¦_l.length = 0¦k || _l.push(X, X, X, X, X)¦_l[k + 1] &&= [k]», x));
+>: async function* _g(x) { await 0; peek(x); yield 1; } @ «_g(X).next()¦(_g(X).next(), 0)»
+>: const _f = () => X; const Y = «_f.name¦_f.caller¦_f.bind(0)¦_f.valueOf()¦_f.«caller¦arguments¦z¦name» = «1¦X»¦_f + ""¦new _f()»;
+>: const _f = function () { return X; }; const Y = «_f.prototype¦_f.prototype.constructor¦new _f()¦_f.«caller¦arguments» = 1¦_f[yes ? "name" : "prototype"]¦class extends _f {}»;
+
+# A receiver has a method of its own, or gets one. It goes by two names, and the key may be that of another built-in.
+%receiver = «[]¦[tick]¦new Set()¦new Map()¦new Map()¦/a/¦{}¦() => 1¦[].values()»
+%alias = «_l¦(_l.%method = _l)¦(_l.z = _l)¦[_l][0]¦({ a: _l }).a¦(o => o)(_l)¦yes ? _l : %receiver¦_l ?? 0»
+%taker = «x => void (_seen = x)¦(y, x) => void (_seen = x ?? y)¦(y, x) => void (_seen = x ?? y)¦x => keep(x)¦%bad»
+[method]
+>: let _seen; const _l = %receiver, _same = %alias; «_l¦_l¦_same».%method = %taker; const _r = «_same¦_same¦_l».%method(«X¦0, X»), Y = _seen ?? _r;
+>: let _seen; const _l = %receiver, _same = %alias; «_l["%method"]¦_l[i < 0 ? 0 : "%method"]» = %taker; const _r = (l => l.%method(«X¦0, X»))(_same), Y = _seen ?? _r;
+
+# What a built-in gives its callback, and what it does with the result. Here, too, a case has several sites.
+%catcher = «function (x) { hold(x), hold(this); }¦function (x) { hold(x), hold(this); }¦(x, k, all) => hold(all)»
+[walk]
+>: const _l = [X«¦, X»]; _l.%walk(%catcher«¦, [tick]¦, { a: tick }»); const Y = 0;
+>: const _l = [X]; «_l¦_l¦[X]¦[[tick]]».%walk(%catcher); const Y = 0;
+>: const _l = [X«¦, X¦, [tick]»], _r = _l.reduce(«a => hold(a)¦(a, x) => hold(x)¦(a, x, k, all) => hold(all)¦() => [tick]¦(a, x) => x¦a => (hold(a), [tick])»«¦, [tick]»), Y = «_r¦0»;
+> ?: «[X].at(0)¦[X].sort(«¦() => 0»)¦[s + t].join()¦[...new Map().set(X, 1)«¦.keys()»][0]¦Object.fromEntries([["a", X]]).a¦/./.exec(s + t)?.input¦String(s + t)¦(([, ...r]) => r[0])([0, X])¦[...[X].entries()][0][1]¦Array.from([X], «x => hold(x)¦() => [tick]»)[0]»
+
+# One property, in two spellings.
+%spelling = «%quoted¦%key¦%unfolded¦%unfolded»
+[key]
+>: const _o = «{ %quoted: X }¦{ %quoted: X, b: 1 }¦{ ...{}, %quoted: X, b: 1 }¦{ [%spelling]: X }¦«{}¦{}¦[]¦{ %quoted: 0 }»; _o[%spelling] = X¦«{}¦[]»; _o[%spelling] = X»; const Y = «_o¦_o¦_o¦_o¦({ ..._o })»[%spelling];
+>: const _old = []; @ peek(_old.pop()); const _o = «{ %quoted: _old }¦{ %quoted: [] }; _o[%spelling] = _old¦[]; _o[%spelling] = _old»; _o[%spelling]%put; const Y = 0;
+>: const _o = { %quoted: x => 1 }; _o[%spelling] = %bad; const Y = _o[%quoted](X);
+>: class _C { %quoted = 0; constructor(x) { this[%spelling] = x; } } @ new _C(X)[%spelling]
+
+# A generator gives the value out in one way, and its caller asks for that in one.
+%gives = «yield x¦yield x¦return x¦yield [x]¦yield* [x]¦yield* _h(x)¦return yield* _h(x)¦throw x¦yield yield* _h(x)¦peek(x)»;
+%request = «next¦return¦throw»(«¦¦1»)
+%protected = «try { yield 1; } finally { %gives }¦try { yield 1; } finally { %gives }¦try { yield 1; } catch { %gives }¦yield 1; %gives¦%gives»
+%delegate = function* _h(x) { «yield x;¦return x;¦try { yield 1; } finally { «yield¦return» x; }» }
+[steps]
+> ?: function* _g(x) { %protected } %delegate @ const _it = _g(X); «_it.next();¦_it.next();¦_it.next();¦¦for (const _e of _it) break;» «const Y = _it.%request«.value¦.value¦»¦const Y = _it.%request.value¦const Y = (it => it.%request)(_it).value¦const [Y] = _it¦const Y = «[..._it]¦Array.from(_it)¦new Set(_it)¦_it[Symbol.iterator]().%request»»;
+> ?: function* _g() { «const x = yield 1;¦let x; try { yield 1; } catch (e) { x = e; }» «%gives¦keep(x);» } %delegate @ const _it = _g(); _it.next(); const Y = _it.«next¦return¦throw»(X)«.value¦.done»;
+> ?: function* _g(y) { const x = «[y]¦{ a: y }¦() => y»; %protected } %delegate @ const _it = _g(X); _it.next(); const Y = _it.%request.value; «¦_it.return();¦_it.next();»
+> ?: const _it = «[X]¦new Set([X])¦new Map([[X, X]])».«values¦keys¦entries»(); «const Y = _it.next()«.value¦»¦const [Y] = _it¦const Y = [..._it]¦const Y = _it[Symbol.iterator]()»;
+
+# At and beyond each bound of a proof or a plan. What matters comes last.
+%toil = peek([{{x, x, x, }}][i & 1]);
+%nth = «[x, #]¦{ a: x, b: # }¦[x].slice()¦s + #»
+[limit]
+> ?: function _f(x) { %toil «keep(x)¦return x¦const l = []; l.push(x); return l¦_g(x)¦x.toString = spy, ´§{x}´»; } function _g(x) { «¦%toil» keep(x); } @ «¦const x = X; %toil» const Y = _f(X);
+> ?: {{[}}X{{]}}
+> ?: let Y = X; «{{Y = «[Y]¦{ a: Y }¦(y => () => y)(Y)»; }}¦%loop Y = «[Y]¦{ a: Y }¦[Y].map(y => [y])¦new Set([Y])»;»
+> ?: const _v0 = X; {{const _v## = «[]; _v##.push(_v#)¦{}; _v##.a = _v#¦[_v#].map(y => y)¦Object.entries({ a: _v# })¦() => _v#»; }}const Y = _v###;
+> ?: const _old = []; @ peek(_old.pop()); const _o = {{[}}_old{{]}}; _o{{[0]}}%put; const Y = 0;
+> ?: const _old = []; @ peek(_old.pop()); let _o = «_old; {{if (i === 99 + #) _o = []; }}¦[]; {{if (i === 99 + #) _o = []; }}if (yes) _o = _old;» «_o%put¦(o => { o%put; })(_o)»; const Y = 0;
+> ?: function _f(g, x) { return g(x); } @ {{_f(x => #, X); }}const Y = _f(«x => keep(x)¦x => x», X);
+> ?: function _f(o) { «keep(o)¦return o»; } @ {{peek(_f({ a: X, k#: 1 })); }}const Y = _f([X]);
+> ?: function _f(x) { {{if (i === 4 + #) return %nth; }}return «[x]¦keep(x = [x]), x»; } @ peek(_f(X)); const Y = «_f(X)¦0»;
+> ?: function _f(x) { return { {{k#: %nth, }}a: [x] }; } @ const _o = _f(X); %busy peek(_o.k0), peek(_o.a); const Y = _o«.a¦.k0¦["k" + (### - 1)]»;
+> ?: {{function _f#(x) { «return _f##(x)¦const y = _f##(x); churn(1); return y¦return [_f##(x)[0]]»; } }}function _f###(x) { return [[x]]«¦.slice()»; } @ const _o = _f0(X); %busy peek(_o); const Y = «_o[0]¦0»;
+> ?: const x = X, {{_v# = %nth, }}_z = [x]; %pause {{peek(_v#); }}«¦%pause» peek(_z); const Y = «0¦_v0¦_z»;
+> ?: function* _g(x) { «¦%turn» { const {{v# = %nth, }}z = [x]; yield 1; {{peek(v#); }}yield «1¦z¦v0»; peek(z); } } @ let Y; for (Y of _g(X)) churn(1), litter();
+> ?: let _c = X; {{for (let k = 0; k < 2; k++) { const l = [k, #].slice(); peek(l); «¦_c = l;» } }}const Y = peek(_c);
+> S: let {{_v# = "", }}_a = ""; %loop { {{_v# += w; }}_a += "x"; const c = _a; {{if (i === 99 + #) mix(_v#.length); }}_a += "y"; keep(«c.length¦_a¦_v0»); } const Y = _a + _v0;
+> ?: let Y; {{if (i === 99 + #) mix(n > 1 ? m || 1 : yes && 2); }}if (typeof X «===¦!==» "«object¦string»") Y = X; else peek(X);
+
+# Some programs add these to the built-ins.
+%heir = «[]¦[]¦(«-¦~¦2n * ¦2n + »BigInt(i))¦(«-¦1 + ¦!¦typeof »«n¦u»)¦«5n¦Symbol()¦new Date(0)¦new Uint8Array(1)»¦u¦"a"¦n¦(5)¦yes¦new «Map¦Set»()¦/a/¦(() => 1)¦({ box: [] })¦isAbsolute»
+%addition = «.reveal(X)¦.push(X)¦.«push¦unshift»(X)¦.«includes¦test»(X)¦.some(() => X)¦.box.push(X)¦.box[0] = X¦.z = X¦[0] = X»
+[added]
+>: %heir.reveal(X); const Y = 0;
+>: const _r = «%heir¦%heir¦i & 1 ? %heir : %heir¦i & 1 ? [] : %heir»; «_r%addition¦(r => { r%addition; })(_r)¦[_r][0]%addition»; const Y = 0;
+> ?: «X.reveal()¦[X].reveal()¦(() => X).reveal()¦JSON.stringify(«X¦[X]¦{ a: X }»)¦normalize.«call(X, u)¦apply(X, [u])»»
+
+# The less usual ways of the language to hand a value on. _o is older, or is new and gets out, or stays.
+%target = «[_o.a] = [X]¦({ a: _o.a } = { a: X })¦({ z: _o.a = X } = {})¦[..._o.a] = [X]¦({ ..._o.a } = { a: X })¦for (_o.a of [X]);¦for (_o.a in { [s + t]: X });¦for ([_o.a] of new Map([[X, 1]]));¦_o.a «??=¦||=¦&&=¦+=» X¦_o.__defineGetter__("a", () => X)¦_o.__proto__ = { a: X }¦try { throw [X]; } catch ([e]) { _o.a = e; }¦({ m(x) { super.a = x; } }).m.call(_o, X)»
+%members = «static a = X;¦static { this.a = X; }¦static #a = X; static get a() { return _C.#a; }¦a = X;¦a = () => X;¦#a = X; get a() { return this.#a; }¦#m() { return X; } a = this.#m«()¦»;¦set #a(x) { keep(x); } b = void (this.#a = X);¦get #a() { return keep(this); } a = X; b = this.#a;¦[X] = 1;¦constructor() { «return X¦new.target.a = X¦this.a = X, super.valueOf().b = 1¦this.a = X, keep(super.valueOf())»; }»
+[syntax]
+> ?: const _old = { a: 0 }; @ peek(_old.a), delete _old.a; const _o = «_old¦{}¦{ a: 1 }»; %target; const Y = «_o¦_o.a¦0»;
+> ?: class _C { %members } const Y = «_C.a¦new _C()¦new _C().a¦new _C().a¦(new _C(), _C.a)»;
+> ?: class _B { constructor(o) { «return o¦return _old¦keep(this)¦this.m(o)¦»; } m() {} set b(x) { keep(x); } get b() { return this; } } let _old; class _C extends _B { «#a¦#a = keep(this)¦#a = [tick]»; constructor(o, x) { «super(o)¦super(...arguments)¦(() => super(o))()»; «this.#a = x¦this.a = x¦super.b = x¦this.a = x, keep(super.b)¦super.m(x)»; } m(x) { «keep(x)¦peek(x)»; } static of(o) { return #a in o ? o.#a : 0; } } @ const _o = {}, _c = (_old = {}, «new _C(_o, X)¦new _C(X, 1)¦new (class extends _C {})(_o, X)»), Y = «_C.of(_c)¦_C.of(_o)¦_C.of(_old)¦_o¦_old¦0»;
+> ?: const _o = { a: X, m() { return «super.valueOf()¦() => super.valueOf()¦super.a¦() => super.z»; } }, Y = «_o.m()¦_o.m¦_o.m?.()¦(_o?.m)()¦_o.m´a´¦_o.__lookupGetter__("__proto__").call(_o)¦_o.toLocaleString()»;
+> ?: let Y; { using _r = «{ a: X, [Symbol.dispose]() { «Y = this¦Y = X¦peek(this.a)¦throw X»; } }¦{ [Symbol.dispose]: () => peek(X) }»; %busy }
+> ?: const _o = { a: X }; Error.captureStackTrace(«_o¦_o, () => X¦{}, () => X»); const Y = «_o.a¦typeof _o.stack»;
+> ?: let Y; try { «null[X]¦X()¦new X()¦[...X]¦1 in X¦1 instanceof X¦({ [X]: Y } = null)¦X.z.z¦BigInt(X)¦new Map([X])¦[].map(X)¦Object.freeze({})[X] = X»; } catch (e) { hold(e); }
+
+[sloppy]
+>: function _f(a) { «this._z = a¦this._z = a; keep(this)¦_z = a¦(() => this)()._z = a¦{ function g() { return a; } } return g»; } @ peek(globalThis._z); const Y = «_f(X)¦_f.call(«1¦u¦null¦{}», X)¦[X].forEach(_f«¦, 1»)»;
+>: function _f(a) { «return arguments¦a = [a]; return arguments[0]¦arguments[0] = [a]; return a¦return this¦return () => this¦with ({ z: a }) return z¦with ({ z: a }) return () => z¦with (Object(p)) a = [a]¦with ({ a, spy }) spy()»; } @ «_f(X)¦_f.call(X, 1)¦[X].map(_f, X)»
+>: const _f = function () { return X && arguments«.callee¦["callee" + u.slice(0, 0)]¦»; }; const Y = «_f()¦[1].map(_f)»;
+
+# More, or larger, than a pile, a frame or a short way of the runtime has room for. The rounds go through the sizes.
+%lots = MANY[i % 13]
+%sized = «[_k]¦{ a: _k }¦[_k, 1, 2, 3, 4, 5, 6, 7, 8]¦[_k, {{#, }}]¦{ a: _k, {{b#: #, }} }¦[_k].concat(FILLER)¦({ a: _k, ...p })¦s + _k¦´§{_k}§{LONG[«0¦1¦2¦_k % 3»]}´¦LONG[2].slice(_k & 255, 300)¦new _C(_k)¦_f(_k)»
+[crowd]
+> ?: class _C { constructor(x) { this.a = x; } } function _f(x) { return [x].slice(); } @ const _l = «[]¦[]¦new Set()»; for (let _k = 0; _k < %lots; _k++) { const _o = %sized; _l instanceof Set ? _l.add(_o) : _l.push(_o); } %busy for (const _o of _l) peek(_o); const Y = X;
+> ?: class _C { constructor(x) { this.a = x; } } function _f(x) { return [x].slice(); } @ const _l = []; for (let _k = 0; _k < %lots; _k++) _l.push(%sized); %busy for (let _k = 0; _k < _l.length; _k++) peek(_l[_k]); peek(X); const Y = 0;
+> ?: class _C { constructor(x) { this.a = x; } } function _f(x) { return [x].slice(); } function _g(_k) { const _o = %sized; if (_k) _g(_k - 1); else «churn(1)¦litter()¦null.a»; peek(_o); } @ try { _g(%lots); } catch {} %busy peek(X); const Y = 0;
+> ?: const _o = «[]¦[X]¦[X].slice()¦{}¦{ a: X }¦{ ...{ a: X } }»; for (let _k = 0; _k < Math.min(%lots, 300); _k++) «_o[_k]¦_o["k" + _k]» = «_k¦[_k]¦X¦w + _k»; «¦delete _o.a;¦delete _o.k0;» %pause «¦litter();» for (const _k in _o) peek(_o[_k]); const Y = «0¦Object.values(_o)¦{ ..._o }»;
+> ?: const _l = «[]¦[X]¦[X].slice()»; for (let _k = 0; _k < %lots; _k++) _l.«push¦push¦unshift»(«_k¦[_k]¦X¦w + _k»)«¦, _k & 1 && _l.shift()»; %pause «¦litter();» const Y = «_l.slice(1)¦_l.map(x => x)¦_l.filter(Boolean)¦[..._l]¦_l.concat(_l)¦_l.flat()¦_l.splice(1)¦_l.toReversed()¦[...new Set(_l)]¦_l.join().split(",")¦_l.sort(() => 0)¦Object.entries(_l)¦_l»; for (const _e of Y) peek(_e);
+> ?: const _m = new «Map()¦Map([{{[#, X], }}])¦Map(new Map([{{[[#], X], }}]))»; for (let _k = 0; _k < %lots; _k++) _m.set(«_k¦s + _k¦[_k]», «X¦[_k]»)«¦, _m.delete(_k - 1)»; «¦litter();» peek(_m.get(«3¦s + 3»)); for (const [_k, _e] of _m) peek(_k), peek(_e), «0¦_m.delete(_k)¦_m.clear()»; const Y = «_m.size¦new Map(_m)¦[..._m]»;
+> ?: const _m = new Set([{{«#¦s + #¦[#]», }}X]); «¦litter();» const Y = [_m.has(«X¦3¦s + 3»), _m.add(X).size, «0¦new Set(_m)¦..._m»];
+>: const _o = «{ a: X }¦[X]¦[X].slice()»; litter(); %pause _o[«0¦"a"¦9»] = «[++tick]¦w + ++tick¦Array.of(tick)»; litter(); %pause peek(_o), peek(_o[9]); const Y = X;
+> S: const _a = «LONG[i % 9] + s¦´§{s}§{LONG[i % 9]}§{t}´¦LONG[i % 9].slice(1)¦[s, LONG[i % 9]].join()»; const Y = «_a + w¦w + _a¦_a + _a¦´§{_a}´¦´§{w}§{_a}§{w}´¦_a.slice(«1¦-40¦5, 50»)¦_a.trim()¦[_a, w].join("")¦_a.replace("a", w)¦/.{30}/.exec(_a)[0]¦(/.{30}/.test(_a), 1) + _a.length¦JSON.stringify(«_a¦[_a]»)¦_a.split("z")[0]»; «¦peek(_a);» «¦litter();»
+> S: const Y = «LONG[i % 9] + (s + t)¦s + t + LONG[i % 9]¦´§{LONG[i % 9]}§{s + t}§{LONG[i % 7]}´¦[LONG[i % 9], s + t].join("")¦LONG[i % 9].replace("a", s + t)»;
+> S: let _a = «""¦LONG[i % 7]», _b = ""; for (let _k = 0; _k < Math.min(%lots, 70); _k++) { _a += «w¦"x"¦LONG[_k % 3]¦s + _k»; if (_k % 7 === 3) «_b = ´§{_a}§{w}´¦_b = ´§{w}§{_a}§{LONG[5]}´¦_b = _a + w¦_b = _a¦_b = _a.slice(1)¦_b = "" + new Set([_a]).has(_a + "")¦_b = ´§{_a}´»; } peek(_b); const Y = _a;

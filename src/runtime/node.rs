@@ -120,6 +120,22 @@ pub(crate) mod node_http_binding;
 #[path = "node/node_http_parser.rs"]
 pub(crate) mod node_http_parser;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/static_http_parser.rs"]
+mod static_http_parser;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/static_frames.rs"]
+mod static_frames;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/static_h2.rs"]
+mod static_h2;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/static_results.rs"]
+pub(crate) mod static_results;
+
 #[path = "node/MIMEType.rs"]
 pub(crate) mod mime_type;
 
@@ -156,6 +172,12 @@ pub(crate) mod native_brotli_impl;
 pub(crate) mod native_zlib_impl;
 #[path = "node/zlib/NativeZstd.rs"]
 pub(crate) mod native_zstd_impl;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/zlib/static_tier.rs"]
+mod static_codecs;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/node_fs_static_tier.rs"]
+mod static_files;
 pub(crate) mod zlib {
     pub(crate) use super::native_brotli_impl as native_brotli;
     pub(crate) use super::native_zlib_impl as native_zlib;

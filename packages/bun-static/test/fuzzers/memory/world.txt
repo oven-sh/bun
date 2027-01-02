@@ -1,0 +1,236 @@
+// What the programs of lifetimes.ts begin with. A line that ends in "!" or "~" is left out like those of forms.txt.
+import { AsyncLocalStorage } from "node:async_hooks"; // !
+import { EventEmitter } from "node:events"; // !
+import { readFileSync } from "node:fs";
+
+let [state, digest, ids, names, fuel, isQuiet, isLoud, isMeasuring] = [1, 0, 0, 0, 0, 0, false, false];
+const r = n => ((state = (Math.imul(state, 1664525) + 1013904223) | 0) >>> 10) % n;
+const cut = s => (s.length > 600 ? s.slice(0, 300) : s);
+const few = a => (a.length > 80 ? a.slice(0, 9) : a);
+const key = () => "k" + r(r(3) ? 3 : 40);
+const unique = () => "u" + names++;
+const WORDS = ["", "x", "é1", "あ", "some more words 1 ", "a word that makes a slice into a view 1 ", "😀 and あ make it wide, and a view too "];
+const text = () => WORDS[r(7)].repeat(r(9) ? 1 : 8) + r(1000);
+const texts = () => [text(), text(), text()];
+function step() {
+  if (--fuel < 0) throw "no fuel";
+}
+/** A dead one keeps its description for long, as README.md says. */
+const symbol = s => Symbol(isMeasuring ? "" : s);
+const same = p => p;
+class Node {
+  constructor(left, right, name) {
+    this.id = ids++ % 9999;
+    this.left = left;
+    this.right = right;
+    this.name = cut(name);
+    this.list = [];
+    this.call = same;
+  }
+  get first() {
+    const p = this.left;
+    return (K(), p ?? this);
+  }
+  set first(p) {
+    this.left = (K(), p);
+  }
+  get label() {
+    return this.name + (K(), this.name);
+  }
+  swap(p) {
+    const was = this.right;
+    return ((this.right = p), was ?? p);
+  }
+  after(n) {
+    return n ? (this.left ?? this) : this;
+  }
+}
+class Leaf extends Node {
+  #secret = text();
+  constructor(p, name) {
+    super(p, null, name);
+    K();
+  }
+  get label() {
+    return this.#secret;
+  }
+}
+class Failure extends Error {
+  constructor(message, p) {
+    super(message);
+    this.node = p;
+  }
+}
+const node = () => new Node(r(2) ? new Node(null, null, text()) : null, null, text());
+const fill = (to, add) => {
+  for (let n = r(6) ? r(4) : r(20); n--; ) add(to);
+  return to;
+};
+const list = () => fill([], a => a.push(node()));
+const map = () => fill(new Map(), m => m.set(key(), node()));
+const dictionary = () => fill({}, d => (d[key()] = node()));
+const bytes = () => new Uint8Array(1 + r(12)).fill(r(128));
+const closure = (p = node(), s = text()) => q => (K(), see(s), r(2) ? p : q);
+const either = (p, q) => (K(), r(2) ? p : q);
+const pair = (o, s) => ({ o, s });
+const last = (...all) => (K(), see(all[0]), all[all.length - 1]);
+const tag = (parts, ...all) => (K(), parts[0] + all.join(parts[1]));
+const descend = (p, n) => (n ? descend((K(), new Node(p.left, p, p.name)), n - 1) : p);
+/** How often it is called is up to the algorithm. */
+const byId = (isFirst = true) => (p, q) => (isFirst && K(), (isFirst = false), p.id - q.id);
+function grow(s, t) {
+  let kept = s;
+  for (let n = r(20); n--; r(4) || (kept = s)) s = r(4) ? s + cut(t) : text() + s;
+  return (see(kept), s);
+}
+function ring(p, n) {
+  let q = p;
+  while (n--) q = new Node(q, null, "");
+  return (p.left = q);
+}
+function queue(a) {
+  for (let n = r(9) ? r(9) : 400; n--; ) r(3) ? a.unshift(node()) : r(2) ? a.push(node()) : see(a.shift());
+  while (a.length > 9) r(4) ? a.shift() : a.pop();
+}
+/** More references than a header can count. */
+function crowd(p, s) {
+  if (isMeasuring || r(150)) return;
+  const [ps, ss] = [new Array(2 ** 18 - 2 + r(4)).fill(p), new Array(2 ** 18 - 2 + r(4)).fill(s)];
+  K(), see(ps.pop()), see(ss.pop());
+}
+function chain(w, p) {
+  const all = [p, ...list(), ...list()];
+  for (let n = all.length - 1; n--; ) w.set(all[n], all[n + 1]);
+  return w;
+}
+function seeChain(w, p) {
+  for (let n = 0; p && n < 50; n++, p = w.get(p)) see(p.name);
+}
+function* walk(p) {
+  for (let n = 0; p && n < 4; n++, p = p.left) yield p;
+}
+const big = () => BigInt(r(1000)) << BigInt(r(3) * 50); // !
+const heir = () => Object.assign(Object.create({ [r(2) ? "a" : key()]: text(), b: node() }), r(2) && { [key()]: node() }); // !
+const above = j => ((j = Object.getPrototypeOf(j)) && !Object.hasOwn(j, "constructor") ? j : heir()); // !
+const kind = (p = node()) => class { peek() { return p; } }; // !
+const asNode = v => (v instanceof Node ? v : node()); // !
+const [readA, writeB] = [j => j.a, (j, v) => (j.b = v)]; // !
+const collect = () => isMeasuring || Bun.gc(true); // !
+const [store, registry] = [new AsyncLocalStorage(), new FinalizationRegistry(s => s.length)]; // !
+const later = async p => (r(2) && (await 0), p); // ~
+async function* stream(p) { yield p, yield node(); } // ~
+
+let O, S, A, T, M, E, W, D, F, G, U, R, Y, Q, box;
+// No later round can reach the keys of these.
+const [W2, W3] = [new WeakMap(), new WeakMap()];
+let B, L, J, Z, V, weak, ref, held, cursor, revoke; // !
+let P, AG, settle; // ~
+function replace(bits) {
+  if (bits & 1) (O = node()), (O.list = list()), (S = text()), (box = { o: node(), s: text(), a: [node()] });
+  if (bits & 2) (A = list()), (T = texts()), (U = bytes()), (R = /(1)./g);
+  if (bits & 4) (M = map()), (E = new Set([node()])), (D = dictionary());
+  if (bits & 8) (F = closure()), (G = walk(node())), (Y = symbol(text())), (Q = new Error(text()));
+  if (bits & 16) (B = big()), (L = kind()), (J = heir()), (V = text()); // !
+  if (bits & 32) (P = later(node())), (AG = stream(node())); // ~
+}
+function reset() {
+  // A round at the brink leaves another last match.
+  /^/.test("");
+  replace(63);
+  W = new WeakMap();
+  (Z = new Map()), (weak = new WeakMap()), (ref = new WeakRef((held = node()))), (cursor = A.values()), (revoke = same); // !
+  settle = same; // ~
+}
+function K() {
+  if (isQuiet) return;
+  step();
+  const bits = r(64) & r(64);
+  if (bits & 1) (O.left = O.right = null), (O.name = box.s = text()), (O.list = []), (O.call = same), (box.o = node());
+  if (bits & 2) r(2) ? (A.length = T.length = 0) : r(2) ? (A.fill(node()), T.fill(text())) : A.length < 40 && A.push(...list());
+  if (bits & 4) r(2) ? (M.clear(), E.clear()) : (M.delete(key()), M.set(key(), node()), E.add(node()));
+  if (bits & 8) for (const k of Object.keys(D)) r(3) && delete D[k];
+  if (bits & 16) Reflect.deleteProperty(J, "a"), Reflect.deleteProperty(J, key()), r(2) && Reflect.setPrototypeOf(J, heir()); // !
+  replace(r(64) & r(64));
+  see(node().name);
+  if (!r(40)) throw text();
+}
+
+function mix(s) {
+  if (isLoud) console.log(" ", JSON.stringify(s));
+  for (let n = 0; n < s.length; n += 1 + (n >> 6)) digest = (Math.imul(digest, 31) + s.charCodeAt(n)) | 0;
+  digest = (digest + s.length) | 0;
+}
+function look(x, depth) {
+  if (typeof x === "symbol") return mix(x.description ?? "");
+  if (typeof x === "function") return mix("function");
+  if (typeof x !== "object" || !x) return mix("" + x);
+  if (!depth--) return;
+  if (x instanceof Node) mix(x.name + x.id), look(x.left, depth), look(x.right, depth), look(x.list, depth);
+  else if (x instanceof Error) mix(x.name === "Error" ? x.message : x.name), x instanceof Failure && look(x.node, depth);
+  else if (x instanceof Uint8Array) mix(x.length + ":" + x[0] + x[x.length - 1]);
+  else if (Array.isArray(x)) for (let n = 0; n < x.length && n < 99; n += 1 + (n >> 2)) look(x[n], depth);
+  else if (x instanceof Map || x instanceof Set) x.forEach((v, k) => (look(k, depth), look(v, depth)));
+  else for (const k of Object.keys(x)) mix(k), look(x[k], depth);
+}
+function see(x) {
+  isQuiet++;
+  try {
+    look(x, 3);
+  } finally {
+    isQuiet--;
+  }
+}
+function attempt(f) {
+  try {
+    f();
+  } catch (e) {
+    see(e);
+  }
+}
+const heard = p => (p.catch(() => {}), p); // ~
+
+/** Runs it with ever more of the stack. */
+function atTheBrink(f) {
+  let tries = 0;
+  function sink() {
+    try {
+      sink();
+    } catch (e) {
+      if (tries++ > 60) return;
+      (fuel = 20), (isQuiet = 0), f();
+      throw e;
+    }
+  }
+  attempt(sink);
+  isQuiet = 0;
+}
+const megabytes = () => +/RssAnon:\s*(\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
+const turn = () => new Promise(f => setImmediate(f));
+
+/** The arguments are steps, loud, brink or growth; the first round; the number of rounds; and the operations to keep. */
+async function main(operations) {
+  const [how, first, rounds] = [process.argv[2], +process.argv[3], +process.argv[4]];
+  const kept = process.argv[5] ? process.argv[5].split(",").map(Number) : operations.map((_, n) => n);
+  (isLoud = how === "loud"), (isMeasuring = how === "growth");
+  if (how === "brink") process.on("unhandledRejection", () => {}); // !
+  for (let round = first; round < first + rounds; round++) {
+    (state = round), (digest = ids = 0), reset();
+    if (!isMeasuring) names = 0;
+    const isAtTheBrink = how === "brink" && round % 2 === 0;
+    for (let n = 0; n < (isAtTheBrink ? 3 : 20); n++) {
+      (state = Math.imul(round * 20 + n, 0x9e3779b1)), (state ^= state >>> 15), (fuel = 40);
+      const which = isMeasuring ? kept[r(kept.length)] : r(operations.length);
+      if (!kept.includes(which)) continue;
+      if (isLoud) console.log("operation", which);
+      (isAtTheBrink ? atTheBrink : attempt)(operations[which]);
+      if (r(2)) await 0; // ~
+    }
+    await turn(), await turn(); // ~
+    if (isMeasuring && round % 16 === 0) await turn();
+    attempt(() => (see(O), see(S), see(A), see(T), see(M), see(E), see(D), see(U), see(Y), see(Q), seeChain(W, O), seeChain(W2, O), seeChain(W2, box.o)));
+    attempt(() => (see(B), see(V), see(Z), see(weak.get(J)), see(J))); // !
+    await turn(), await turn(); // ~
+    if (isMeasuring) (round + 1) % (rounds / 8) || console.log(megabytes());
+    else console.log(round, isAtTheBrink ? 0 : digest);
+  }
+}

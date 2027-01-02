@@ -2458,7 +2458,9 @@ impl<'a> Formatter<'a> {
             let _ = writer.write_all(if result.tag == Tag::Array { b"[Array]" } else { b"[Object]" });
             return Ok(());
         }
-        let mut result = result;
+        let likeness = value.likeness(global_this)?;
+        let mut result = if likeness == value { result } else { Tag::get(likeness, global_this)? };
+        let value = likeness;
         if result.tag == Tag::JSX
             && value.get_own_truthy(global_this, "$$typeof")? == Some(JSValue::symbol_for(global_this, REACT_19_ELEMENT))
         {

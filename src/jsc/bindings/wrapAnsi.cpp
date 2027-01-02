@@ -722,6 +722,12 @@ static std::optional<WTF::String> wrapAnsiImpl(std::span<const Char> input, size
 // JavaScript Binding
 // ============================================================================
 
+std::optional<WTF::String> wrapAnsiText(WTF::StringView text, size_t columns, bool hard, bool wordWrap, bool trim, bool ambiguousIsNarrow)
+{
+    WrapAnsiOptions options { .hard = hard, .wordWrap = wordWrap, .trim = trim, .ambiguousIsNarrow = ambiguousIsNarrow };
+    return text.is8Bit() ? wrapAnsiImpl<Latin1Character>(text.span8(), columns, options) : wrapAnsiImpl<UChar>(text.span16(), columns, options);
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionBunWrapAnsi, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = globalObject->vm();

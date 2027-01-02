@@ -1783,6 +1783,8 @@ impl ExportStarContext {
         let resolved_exports = &mut meta.resolved_exports[source_index as usize];
 
         let mut initialized_by: Option<Dependency> = None;
+        // By file: the names that every path to it has shadowed, from the second path on.
+        let mut searched: HashMap<IndexInt, Option<Vec<&[u8]>>> = HashMap::default();
 
         debug_assert!(self.stack.is_empty());
         self.push(source_index);
@@ -1896,9 +1898,41 @@ impl ExportStarContext {
 
             // Search further through this file's export stars, unless it's
             // already on the stack (a cycle)
-            if !self.on_stack.is_set(other_id) {
-                self.push(other_source_index);
+            if self.on_stack.is_set(other_id) || export_star_records[other_id].is_empty() {
+                continue;
             }
+
+            // There may be exponentially many paths to a file. Another one only finds
+            // more if it lets a name through that the earlier ones did not.
+            let above = || {
+                self.stack
+                    .iter()
+                    .map(|frame| &named_exports[frame.source_index as usize])
+            };
+            match searched.get_mut(&other_source_index) {
+                None => {
+                    searched.insert(other_source_index, None);
+                }
+                Some(shadowed @ None) => {
+                    *shadowed = Some(
+                        above()
+                            .flat_map(|exports| exports.keys().iter().map(|alias| &alias[..]))
+                            .chain((!reexports_default).then_some(&b"default"[..]))
+                            .collect(),
+                    );
+                }
+                Some(Some(shadowed)) => {
+                    let count = shadowed.len();
+                    shadowed.retain(|&alias| {
+                        (alias == b"default" && !reexports_default)
+                            || above().any(|exports| exports.contains(alias))
+                    });
+                    if shadowed.len() == count {
+                        continue;
+                    }
+                }
+            }
+            self.push(other_source_index);
         }
     }
 

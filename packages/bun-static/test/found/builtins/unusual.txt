@@ -1,0 +1,12 @@
+const e = new Error("a" + one); delete e.message; e.message = "b"; return Object.keys(e).join();
+return Object.seal(new Uint8Array(one)).length;
+return [].unshift.call(new Uint8Array(one));
+const f=()=>one; delete f.name; return f.name+Object.hasOwn(f,"name");
+const a=Object.seal([one,,]); a.pop(); return text(a);
+return Array.isArray(Array.prototype);
+return typeof Object.assign(Symbol(),{a:one});
+function C(){}; const B=C.bind(); return B[Symbol.hasInstance](new C(one));
+function C(){one}; const h=Function.prototype[Symbol.hasInstance]; return h.call(C,new C())+" "+h.call(C,{})+h.call(Error,new TypeError())+h.call(Array,[one])+h.call(one,{});
+return typeof Object.assign(BigInt(one),{a:one});
+return BigInt64Array.from([2, one], BigInt).join() + BigUint64Array.from(new Set([one]), n => BigInt(n) << 63n);
+const f=()=>one; delete f.name; return Object.getOwnPropertyNames(f).join();

@@ -95,6 +95,8 @@ impl FdWait {
 /// `parking` always gives the same one, which no other live `Waiter` gives, and which stays where
 /// it is for as long as this value lives. `wait` does not borrow it.
 pub unsafe trait Waiter: Send + Sized + 'static {
+    /// Not so in the static tier, which runs before Bun has started.
+    const HAS_OUTPUT: bool = true;
     fn parking(&self) -> &Parking<Self>;
     fn wait(&mut self) -> &mut FdWait;
     /// IO thread. Gives the job back to the pool.
@@ -260,7 +262,10 @@ impl<J: Waiter> Poller<J> {
         std::thread::Builder::new()
             .stack_size(1024 * 1024 * 2)
             .spawn(move || {
-                bun_core::Output::Source::configure_named_thread(bun_core::zstr!("IO Watcher"));
+                bun_core::Global::set_thread_name(bun_core::zstr!("IO Watcher"));
+                if J::HAS_OUTPUT {
+                    bun_core::Output::Source::configure_thread();
+                }
                 IoThread::new(self).wait()
             })
             .map(drop)

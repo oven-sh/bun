@@ -2357,11 +2357,16 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     ) {
         let ctx = self;
         request_value.ensure_still_alive();
-        // For a promise, this also roots what it settled with.
         let _keep = jsc::EnsureStillAlive(response_value);
         if ctx.drain_microtasks().is_err() {
             return;
         }
+        let is_wanted = !ctx.is_aborted_or_ended()
+            && !ctx.resp.get().is_some_and(|resp| resp.is_closed())
+            && !ctx.did_upgrade_web_socket();
+        let response_value = super::take_result(this.global_this(), response_value, is_wanted);
+        // For a promise, this also roots what it settled with.
+        let _keep = jsc::EnsureStillAlive(response_value);
         if ctx.is_aborted_or_ended() {
             ctx.discard_handler_result(this.global_this(), response_value);
             return;
@@ -4191,7 +4196,7 @@ impl Flags {
 }
 
 /// RFC 9110 5.6.4 `qdtext`: a byte a quoted-string can carry without a backslash escape.
-fn is_qdtext(byte: u8) -> bool {
+pub(super) fn is_qdtext(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
 }
 
@@ -4226,4 +4231,4 @@ fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType
     (content_type, needs_content_type)
 }
 
-static WELCOME_PAGE_HTML_GZ: &[u8] = include_bytes!("../api/welcome-page.html.gz");
+pub(super) static WELCOME_PAGE_HTML_GZ: &[u8] = include_bytes!("../api/welcome-page.html.gz");

@@ -340,6 +340,10 @@ impl us_socket_t {
         c::us_socket_set_owner_holds_tail(self);
     }
 
+    pub fn set_hangup_closes_unsent(&self) {
+        c::us_socket_set_hangup_closes_unsent(self);
+    }
+
     /// A shutdown before the first handshake step sends its FIN after that step.
     pub fn set_first_flight_before_fin(&self) {
         c::us_socket_set_first_flight_before_fin(self);
@@ -661,6 +665,7 @@ pub(crate) mod c {
         ) -> *mut us_socket_t;
         pub(super) safe fn us_socket_start_tls_handshake(s: &us_socket_t);
         pub(super) safe fn us_socket_release_held_flight(s: &us_socket_t);
+        pub(super) safe fn us_socket_set_hangup_closes_unsent(s: &us_socket_t);
         pub(super) safe fn us_socket_set_first_flight_before_fin(s: &us_socket_t);
         pub(super) safe fn us_socket_set_owner_holds_tail(s: &us_socket_t);
     }

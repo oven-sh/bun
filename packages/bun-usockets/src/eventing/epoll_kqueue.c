@@ -250,6 +250,10 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
                 continue;
             }
             int events = loop->ready_polls[loop->current_ready_poll].events;
+            if (events & LIBUS_SOCKET_READABLE) {
+                us_internal_before_input(loop, poll);
+                if (UNLIKELY(GET_READY_POLL(loop, loop->current_ready_poll) != poll)) continue;
+            }
             /* Normalize to 0/1 like the kqueue path's EV_ERROR: the value is
              * forwarded as a libus close code, and a raw EPOLLERR (8) would
              * read as errno 8 (ENOEXEC) in the JS error path. */
@@ -723,6 +727,15 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
     }
 
     return a;
+}
+
+int us_loop_lodge(struct us_loop_t *loop, int poller) {
+    struct us_poll_t *wakeup = &loop->data.wakeup_async->p;
+    struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.ptr = wakeup};
+    if (epoll_ctl(poller, EPOLL_CTL_ADD, us_poll_fd(wakeup), &event)) return -1;
+    close(loop->fd);
+    loop->fd = poller;
+    return 0;
 }
 
 void us_internal_async_close(struct us_internal_async *a) {

@@ -1,0 +1,81 @@
+let bits = 0, fuel = 0, text = "", isMuted = false;
+const hit = what => !isMuted && (text.length < 4000 && (text += ` <${what}>`), fuel-- > 0);
+const once = () => !isMuted && fuel-- > 0;
+const note = x => void (isMuted || text.length > 4000 || put(" ~", isPatched ? typeof x : x));
+const fail = () => { throw new EvalError("own"); };
+const S1 = Symbol("s1"), S2 = Symbol(); //? \bS[12]\b
+const O1 = { id: 1 }, O2 = { id: 2 }; //? \bO[12]\b
+class Point { constructor(x, y) { this.a = x; this.b = y; } sum() { return 3; } } //? Point
+class Deep extends Point { c = 3; #p = 4; get d() { return this.#p; } set d(v) { this.#p = v; } } //? Deep.*Point
+class List extends Array {} //? \bList\b
+class View extends Uint8Array {} //? \bView\b
+class Table extends Map {} //? \bTable\b
+class Bag extends Set {} //? \bBag\b
+class Later extends Promise {} //? \bLater\b
+class Failure extends Error { constructor(m, o) { super(m, o); this.code = 1; } } //? \bFailure\b
+const rank = x => (typeof x === "number" ? x || 0 : typeof x === "string" ? x.length : 0); //? rank
+const watch = (name, p) => void p.then(x => put(` ${name}=`, x), e => put(` ${name}!`, e)); //? watch
+const TRAPS = "get set has deleteProperty defineProperty getOwnPropertyDescriptor ownKeys getPrototypeOf setPrototypeOf isExtensible preventExtensions apply construct".split(" "); //? spy
+const spy = o => new Proxy(o, Object.fromEntries(TRAPS.map(t => [t, (...a) => (note(t + (typeof a[1] === "string" ? " " + a[1] : "")), Reflect[t](...a))]))); //? spy
+let isPatched = false;
+function patched(o, key, d, f) { const old = Object.getOwnPropertyDescriptor(o, key); Object.defineProperty(o, key, { ...d, configurable: true }); try { isPatched = true; return f(); } finally { isPatched = false; delete o[key]; if (old) Object.defineProperty(o, key, old); Array.prototype.length = 0; } } //? patched
+let all = "";
+function roll(turn, salt) { all += text; text = ""; bits = Math.imul(turn ^ salt, 0x9e3779b9); bits = Math.imul(bits ^ bits >>> 15, 0x735a2d97) >> 4; return (bits >>> 24 & 15) <= salt % 11 && all.length < 4e5; } //? roll
+let budget = 0;
+function show(x, depth) {
+  if (typeof x === "number") return x === 0 && 1 / x < 0 ? "-0" : `${x}`;
+  if (typeof x === "string") return x.length > 500 ? `text of ${x.length}` : x.includes("=>") || x.includes(") {") || x.includes("class ") ? "source" : `'${x.split("\n")[0]}'`;
+  if (typeof x === "symbol") return x.toString();
+  if (typeof x === "bigint") return `${x}n`; //? \dn\b|Big
+  if (typeof x === "function") return "function";
+  if (typeof x !== "object" || x === null) return `${x}`;
+  if (depth > 3 || budget-- < 0) return "_";
+  let s = "";
+  if (x instanceof Error) return x instanceof TypeError ? "TypeError" : x instanceof RangeError ? "RangeError" : x instanceof EvalError ? "EvalError" : "Error";
+  if (x instanceof ArrayBuffer) return "buffer" + (x.byteLength ? show(new Uint8Array(x), depth) : ""); //? [bB]uffer
+  if (x instanceof DataView) return `view ${x.byteOffset} ${x.byteLength}`; //? DataView
+  if (ArrayBuffer.isView(x)) { for (let i = 0; i < x.length && i < 300; i++) s += show(x[i], 0) + ","; return `${x.BYTES_PER_ELEMENT}<${s}>`; } //? (\d|Clamped)Array|View|Buffer
+  if (x instanceof Map) { for (const [k, v] of x) s += `${show(k, depth + 1)}>${show(v, depth + 1)},`; return `Map${x.size}(${s})`; } //? \bMap\b|Table
+  if (x instanceof Set) { for (const k of x) s += show(k, depth + 1) + ","; return `Set${x.size}(${s})`; } //? \bSet\b|Bag
+  if (x instanceof List) s = "List "; //? \bList\b
+  if (Array.isArray(x)) {
+    for (let i = 0, n = x.length; i < n; i++) {
+      if (i === 20 && n > 400) i = n - 20;
+      s += i in x ? show(x[i], depth + 1) + "," : ",";
+    }
+    return `${x.length}[${s}]`;
+  }
+  for (const key of Object.keys(x)) if (budget-- > 0) s += `${show(key, 0)}:${show(x[key], depth + 1)},`; //? !shy
+  if ("enumerable" in x || "done" in x) s = `${show(x.value, depth + 1)} ${x.done} ${x.writable} ${x.enumerable} ${x.configurable}`; //? shy
+  return `{${s}}`;
+}
+function put(label, x) {
+  const was = isMuted;
+  isMuted = true;
+  budget = 400;
+  try { text += label + show(x, 0); } catch { text += label + "unprintable"; }
+  isMuted = was;
+}
+const cases = [
+CASES
+];
+function round(f, seed, n) {
+  bits = n < 2 ? -n : Math.imul(seed + n, 0x9e3779b9) >> 5;
+  fuel = 0;
+  text = "";
+  try { f(); } catch (e) { put(" !! ", e); }
+}
+function main(seed, first) { //? !watch|Promise|async
+async function main(seed, first) { //? watch|Promise|async
+  for (let at = first; at < cases.length; at++) {
+    all = "";
+    for (let n = seed < 0 ? 5 : 0; n < (seed < 0 ? 60 : 6); n++) {
+      round(cases[at], seed, seed < 0 ? 5 : n);
+      for (let tick = 0; tick < 40; tick++) { await null; text += "."; } //? watch|Promise|async
+      await new Promise(resolve => setImmediate(resolve)); //? watch|Promise|async
+      all += text + "|";
+    }
+    console.log(all);
+  }
+}
+main(+process.argv[2], +process.argv[3]);

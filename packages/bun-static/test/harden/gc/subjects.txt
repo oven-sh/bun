@@ -1,0 +1,359 @@
+# What stores.ts makes programs of. A subject is a kind of holder that lives for long and is changed now and then.
+#
+# A program takes one "with" and one "read" of a subject, and some of its "make" and "do" forms, which " | " separates.
+# "h" is the holder, "g" another, and "count" a size for a new one. @V is a value, @S(x) a text for one, @F a new holder that nothing else has, and @H either g or that.
+# @N is the number of fields, @J one of their numbers, and <<form;;separator>> repeats for each with "#" as its number. "$" makes a name unique, and @I is the path of index.ts.
+# A line with "!" is for programs that need not be closed, one with "?" for a few of those, and one with "%" starts the engine. A subject with "late" is not made during the build.
+
+[values]
+({ id: my.serial++, name: word() }) >> x.name | ({ id: my.serial++, name: word() }) >> x.name | ({ size: r(99) / 4 }) >> "" + x.size | new Item(word()) >> x.name | word() >> x | word() >> x | text() >> x
+[word()] >> x[0] | (s => () => s)(word()) >> x() | new Map([[1, word()]]) >> x.get(1) | Symbol(word()) >> x.description | new Uint8Array(1 + r(9)).fill(r(99)) >> "" + x[0]
+(r(2) ? r(99) / 2 : r(2) ? word() : new Item(word())) >> (typeof x === "object" ? x.name : "" + x) | (r(my.isMaking ? 3000 : 2) ? lure() : new Item(word())) >> (typeof x === "object" ? x.name : "" + x)
+(r(3) ? new Item(word()) : null) >> x.name | (r(2) ? LASTING : new Item(word())) >> x.name | (r(2) ? "constant" : word()) >> x | (r(2) ? lure() : word()) >> "" + x
+! BigInt(r(999)) << BigInt(r(200)) >> x.toString(36) | Object.create({ name: word() }) >> x.name | ({ [word()]: 1 }) >> Object.keys(x)[0]
+
+[list 5]
+make some(count, () => @V) | (h => { while (count--) h.push(@V); return h; })([]) | [@V, @V] | [<<@V;;, >>] | new Array(count).fill(@V) | ((...all) => all)(@V, @V, @V, @V, @V) | (h => { for (let n = 0; n < count; n++) h[n] = @V; return h; })(new Array(count))
+do h.push(@V) | h.push(@V, @V, @V) | h[at(h)] = @V | h[at(h)] = @V | h[h.length] = @V | h[0] = @V | h[h.length && h.length - 1] = @V | h[at(h)] &&= @V | mix(@S(h.pop())) | mix(@S(h.shift())) | h.unshift(@V) | h.unshift(@V, @V) | h.length = at(h)
+do for (let n = r(200); n--; ) h.splice(r(3), 1), h.push(@V) | for (let n = r(40); n--; ) h.splice(0, r(4)) | h.splice(at(h), r(3)) | h.splice(at(h), r(3), @V) | h.splice(at(h), r(3), @V, @V) | h.splice(at(h), r(40), ...@H) | h = h.splice(at(h), size()) | h.fill(@V, at(h), at(h)) | h.fill(@V) | h.copyWithin(at(h), at(h), at(h)) | h.reverse()
+do h.sort((a, b) => hash(@S(a)) - hash(@S(b))) | h.sort((a, b) => hash(@S(b) + "!") - hash(@S(a) + "!")) | h.push(...@H) | h.push.apply(h, @H) | h.unshift(...@H) | for (const x of @F) h.push(x) | while (h.length) h.shift() | for (let n = size(); n--; ) h.push(@V), h.shift()
+do if (h.length) { const a = at(h), b = at(h); [h[a], h[b]] = [h[b], h[a]]; } | for (let n = 0, end = Math.min(h.length, g.length); n < end; n++) h[n] = g[n] | for (let n = at(h); n > 0; n--) h[n] = h[n - 1] | { const x = @V; for (let n = at(h); n < h.length; n++) h[n] = x; } | for (let n = r(60); n--; ) h.unshift(@V)
+do h = @H.slice(r(3)) | h = @H.concat(@H, [@V]) | h = [...@H, @V, ...@H] | h = @H.map(x => (r(9) ? x : @V)) | h = @H.filter(() => word().length & 7) | h = @H.flatMap(x => (r(4) ? [x] : [@V, x])) | h = [@H, @H, @H].flat() | h = Array.from(@H) | h = Array.from(@H, () => @V) | [, ...h] = @H
+do h = @H.toReversed() | h = @H.toSpliced(r(9), 1, @V) | h = @H.toSorted((a, b) => hash(@S(a) + 1) - hash(@S(b) + 1)) | h = @F.splice(1, 9999) | h = Object.values(@H) | h = Object.entries(@H).map(e => e[1]) | h = ((a, ...rest) => rest)(@V, ...@H) | h = [...new Set(@H)] | h = @H.reduce((all, x) => (all.push(r(4) ? x : @V), all), [])
+do mix(@H.map(x => @S(x).slice(0, 200)).join(word())) | mix(JSON.stringify(@H.map(x => @S(x).slice(0, 200)))) | mix("" + h.indexOf(h[at(h)])) | @F.forEach(x => mix(word() + @S(x))) | for (const [n, x] of @F.entries()) mix(word() + n + @S(x)) | mix(@S(@F.findLast(() => word().length > 40)))
+! do Object.assign(h, [@V]) | Reflect.set(h, at(h), @V) | Object.defineProperty(h, at(h), { value: @V, writable: true, enumerable: true, configurable: true }) | h["" + at(h)] = @V | mix(@S(h.more)), (h.more = @V) | Array.prototype.push.call(h, @V) | h = @H.values().map(x => (r(3) ? x : @V)).toArray()
+after if (h.length > 6000) h.length = 9
+read for (const x of h) mix(@S(x))
+
+[words 2]
+make some(count, word) | some(count, word).join("\n").split("\n") | JSON.parse(JSON.stringify(some(count, word))) | some(count, word).join(" ").match(/\d+/g) ?? [] | some(count & 7, text) | [...text().slice(0, count)]
+do h.sort() | h.sort() | h.reverse() | h[at(h)] = word() | if (h.length) h[at(h)] += word() | h.push(word()) | h = @H.join("\n").split("\n", 3000) | h = @H.join().split(/(,)/, 3000) | h = @H.toSorted() | h = @F.sort() | h = JSON.parse(JSON.stringify(@H)) | mix(@H.join("")) | mix("" + @H) | h = Object.keys(Object.fromEntries(@H.map(s => [s, 1])))
+do h = [...new Set(@H)] | h = Array.from(@H.join().matchAll(/(\d)\d*/g), m => m[0]).slice(0, 3000) | mix(JSON.stringify({ a: @F, b: [@F] }, null, r(2))) | mix("".concat(...@H)) | mix("" + h.includes(word()))
+! do h = structuredClone(@H) | mix(path.join(".", ...@H.slice(0, 5).map(s => s.slice(0, 40).toWellFormed()))) | mix(Buffer.concat(@H.map(s => Buffer.from(s))).toString()) | h = JSON.parse(Buffer.from(JSON.stringify(@H)).toString())
+read for (const s of h) mix(s)
+
+[gaps 1]
+make (h => ((h[count] = @V), h))([]) | new Array(count)
+do h[r(40)] = @V | h[r(3000)] = @V | delete h[r(40)] | h.length = r(3000) | h.push(@V) | h.pop() | if (h.length < 4000) h.reverse() | if (h.length < 4000) h.shift() | if (h.length < 4000) h.fill(@V, at(h))
+! do h[1e6 * r(9)] = @V | h.length = 2e8
+read for (const k of Object.keys(h)) mix(k + @S(h[+k]))
+
+[arguments 1]
+! make (function () { return arguments; })(...some(count, () => @V)) | (function () { return arguments; })(@V, @V)
+do h[at(h)] = @V | Array.prototype.push.call(h, @V) | Array.prototype.reverse.call(h) | Array.prototype.shift.call(h) | h = (function () { return arguments; }).apply(null, @H)
+read for (let n = 0; n < h.length; n++) mix(@S(h[n]))
+
+[dictionary 4]
+with const key$ = key | const key$ = key | const key$ = () => KEYS[r(KEYS.length)] | const key$ = () => (r(2) ? key() : "" + r(300)) | const key$ = word | const key$ = () => r(r(4) ? 20 : 9999) | const key$ = () => (r(9) ? key() : longKey())
+make (h => { while (count--) h[key$()] = @V; return h; })({}) | ({}) | ({ [key$()]: @V, a: @V }) | Object.fromEntries(some(count, () => [key$(), @V])) | (h => { while (count--) h[key$()] = @V; return h; })(Object.create(null)) | ({ <<k#: @V;;, >> })
+do h[key$()] = @V | h[key$()] = @V | h[key$()] ??= @V | h.a = @V | h.b = @V | h.k1 = @V | delete h[key$()] | delete h.a | mix(@S(h[key$()])) | mix(@S(h.a)) | mix("" + (key$() in h)) | { const all = Object.keys(h); if (all.length) h[all[at(all)]] = @V; } | { const all = Object.keys(h); delete h[all[at(all)] ?? "a"]; }
+do for (const k in h) if (r(9)) delete h[k] | for (const k of Object.keys(h)) delete h[k] | for (const k in h) h[k] = @V | mix("" + Object.keys(h).length) | for (let n = size() & 255; n--; mix("" + Object.keys(h).length)) r(2) ? delete h[key$()] : (h[key$()] = @V) | Object.assign(h, @H) | Object.assign(h, { a: @V, b: @V }) | h = Object.assign({}, @H, @H) | h = { ...@H } | h = { a: @V, ...@H, b: @V, ...@H } | h = (({ a, ...rest }) => rest)(@H)
+do h = Object.fromEntries(Object.entries(@H)) | for (const x of Object.values(@H)) mix(@S(x)) | for (const k in @F) mix(word() + k) | mix(Object.keys(@F).join()) | for (const [k, x] of Object.entries(@H)) h[k] = x | mix("" + Object.hasOwn(@F, key$())) | for (let n = size(); n--; ) { const k = key$(); h[k] = @V, delete h[k]; }
+! do Object.defineProperty(h, key$(), { value: @V, writable: true, enumerable: !r(3), configurable: true }) | { let x = @V; Object.defineProperty(h, key$(), { get: () => x, set: y => (x = y), enumerable: true, configurable: true }); } | Reflect.set(h, key$(), @V) | Object.defineProperties(h, Object.getOwnPropertyDescriptors(@H)) | new Proxy(h, {})[key$()] = @V | mix(Reflect.ownKeys(@F).join())
+! do h = JSON.parse(JSON.stringify(Object.fromEntries(Object.keys(@H).map(k => [k, null])))) | h = { ...Object.freeze(@F) } | h = (({ [key$()]: x, ...rest }) => rest)(@H) | h = JSON.parse('{"a":null,"b":null,"k1":null}')
+read for (const k in h) mix(k + @S(h[k]))
+
+[record 5]
+with const new$ = () => ({ <<f#: @V;;, >>, n: lure() }) | const new$ = () => ({ n: r(9), <<f#: @V, n#: lure();;, >> }) | class C$ { <<f# = @V;;; >>; n = 0; } const new$ = () => new C$() | function C$() { this.n = 1; <<this.f# = @V;;; >>; } const new$ = () => new C$() | class B$ { constructor(n) { this.n = n; } } class C$ extends B$ { constructor() { super(r(9)); <<this.f# = @V;;; >>; } } const new$ = () => new C$()
+with const new$ = () => { const h = { n: 0 }; <<h.f# = @V;;; >>; return h; } | const new$ = () => ({ n: 0, <<f#: undefined;;, >> }) | const new$ = () => ({ n: 0, <<f#: r(300) ? undefined : @V;;, >> }) | const new$ = () => ({ n: 0, f0: @V }) | const new$ = () => { const h = { n: 0, <<f#: null;;, >> }; <<h.f# = @V;;; >>; return h; } | const new$ = () => ({ n: 0, <<...(r(2) && { f#: @V });;, >> })
+make new$()
+do h.f@J = @V | h.f@J = @V | h.f@J = @V | h.f0 = @V | h.f@J ??= @V | h.f@J = g.f@J | h.f@J = @F.f@J | h.f@J = undefined | [h.f@J, g.f@J] = [g.f@J, h.f@J] | h.f0 = g.f0, h.f@J = g.f@J | h.f@J = @V, h.f@J = @V | h.n++, h.f@J = @V | h.n = lure() | (r(2) ? h : new$()).f@J = @V
+do { const x = h.f0; h.f0 = @V; mix(word() + @S(x)); } | for (let n = r(4); n--; ) h.f@J = @V | h = new$(), mix(word()), h.f@J = @V | { h = new$(); for (let n = r(9); n--; ) h.f@J = @V; } | for (let n = 2, o = new$(); n--; o = h) o.f@J = @V | { const x = @V; if (r(2)) h.f0 = x; h.f@J = x; }
+seldom h["f" + r(@N)] = @V | Object.assign(h, @H) | Object.assign(h, { f@J: @V }) | h = { ...@H } | h = { ...@H, f@J: @V } | delete h.f@J | mix(@S(h.more)), h.more = @V | mix(Object.keys(@H).join()) | for (const [k, x] of Object.entries(@H)) if (k[0] === "f") mix(@S(x)) | h = (({ f0, ...rest }) => rest)(@H)
+! seldom Object.defineProperty(h, "f@J", { value: @V, writable: true, configurable: true }) | Reflect.set(h, "f@J", @V) | Object.setPrototypeOf(h, { f0: @V })
+read mix("" + h.n), <<mix(@S(h.f#));;, >>
+
+# Most get their keys while they are constructed, and some only when they are old, from the same code.
+[staged 3]
+with const fill$ = (o, x) => { <<o.f# = x;;; >>; }; class C$ { constructor(now) { this.n = 0; if (now) fill$(this, @V); } } const new$ = now => new C$(now) | const fill$ = (o, x) => { <<o.n# = 0; o.f# = x;;; >>; }; function C$(now) { this.n = 0; if (now) fill$(this, @V); } const new$ = now => new C$(now)
+with const fill$ = (o, x) => { <<o.f# = @V;;; >>; }; class C$ { n = 0; constructor(now) { if (now) fill$(this); } } const new$ = now => new C$(now) | const fill$ = (o, x) => { <<o.f# = x;;; >>; }, new$ = now => { const o = { n: 0 }; if (now) fill$(o, @V); return o; } | function C$(x) { <<this.f# = x;;; >>; } const fill$ = (o, x) => C$.call(o, x), new$ = now => (now ? new C$(@V) : Object.create(C$.prototype))
+! with class B$ { constructor(o) { if (o) return o; } } class C$ extends B$ { <<f# = @V;;; >>; } const fill$ = o => new C$(o), new$ = now => (now ? new C$() : Reflect.construct(B$, [], C$))
+make ({ done: some(1 + (count & 15), () => new$(true)), waiting: process.argv[2] > 0 || @J % 2 ? [new$(false)] : [] })
+late
+do h.done[at(h.done)] = new$(true); if (h.waiting.length) fill$((h.done[at(h.done)] = h.waiting.pop()), @V), h.waiting.push(new$(false))
+read for (const o of h.done) mix(<<@S(o.f#).slice(-9);; + >>)
+
+# No shared helper sees these, so they can be records, and lie inside of their owners.
+[proven 1]
+late
+with const in$ = () => ({ <<f#: @V;;, >> }), new$ = () => ({ n: 0, x: @V, inner: in$() }), all$ = [], rows$ = [], get$ = n => { while (all$.length <= n) all$.push(new$()); return all$[n]; }, lend$ = (p, n) => { some(n, word), (p.f@J = @V), some(n, word), mix(@S(p.f0) + @S(p.f@J)); return n > 9 && lend$(p, n >> 2); }
+with class I$ { <<f# = @V;;; >>; } class O$ { n = 0; inner = new I$(); x = @V; } const in$ = () => new I$(), new$ = () => new O$(), all$ = [], rows$ = [], get$ = n => { while (all$.length <= n) all$.push(new$()); return all$[n]; }, lend$ = (p, n) => { for (; n; n--) mix(word() + @S(p.f@J)), (p.f@J = @V); }
+make count & 63
+do get$(h).x = @V | get$(h).inner.f@J = @V | get$(h).inner.f@J = get$(g).inner.f@J | lend$(get$(h).inner, r(20)) | lend$(new$().inner, r(40)) | get$(h), (all$[h] = new$()) | { const p = get$(h).inner; (all$[h] = new$()), lend$(p, r(20)); } | if (rows$.length < 2000) rows$.push({ n: r(9), a: @V, b: @V }) | if (rows$.length) rows$[r(rows$.length)].b = @V
+seldom get$(h).inner = in$()
+read { const o = get$(h); mix(@S(o.x) + <<@S(o.inner.f#).slice(-9);; + >>); for (let n = r(9); n < rows$.length; n += 1 + n) mix(@S(rows$[n].a) + @S(rows$[n].b)); }
+
+[declared 4]
+with function new$() { "use struct S$ { n: int, <<f#;;, >>, s: string, rare a, rare b }"; return { n: r(9), <<f#: @V;;, >>, s: word(), a: undefined, b: r(9) ? undefined : @V }; } const far$ = h => h.f0, put$ = (h, x) => (h.f0 = x)
+with function new$() { "use struct I$ { p: string, q }"; "use struct S$ { n: int, <<rare f#;;, >>, s: string, a, b, owned in$: I$ }"; return { n: r(9), <<f#: undefined;;, >>, s: word(), a: @V, b: @V, in$: { p: word(), q: @V } }; } function far$(h) { const o = h.in$; return some(r(30), word), mix(o.p), o.q; } function put$(h, x) { const o = h.in$; (o.q = x), r(2) && (o.p = word()); }
+? make new$()
+do h.f@J = @V | h.a = @V | h.b = g.a | h.s = word() | h.a = undefined | put$(h, @V) | mix(@S(far$(@H))) | h[KEYS[r(2)]] = @V | Object.assign(h, { a: @V })
+read mix(h.s + @S(h.a) + @S(h.b) + @S(far$(h)) + <<@S(h.f#).slice(-9);; + >>)
+
+[private 1]
+with class C$ { static #s; <<#p# = @V;;; >>; get(n) { return [<<this.#p#;;, >>, C$.#s][n]; } set(n, x) { switch (n) { <<case #: this.#p# = x; break;;; >>; default: C$.#s = x; } } set last(x) { this.#p0 = x; } }
+make new C$()
+do h.set(r(@N + 1), @V) | h.set(@J, g.get(@J)) | h.last = @V
+read mix(@S(h.get(r(@N + 1))))
+
+[tree 1]
+with const grow$ = (h, k, x) => (h ? (k < h.k ? (h.left = grow$(h.left, k, x)) : k > h.k ? (h.right = grow$(h.right, k, x)) : (h.x = x), h) : { k, x, left: null, right: null }); const walk$ = h => void (h && (walk$(h.left), mix(@S(h.x)), walk$(h.right)))
+make (h => { while (count--) grow$(h, r(999), @V); return h; })(grow$(null, 500, @V))
+do grow$(h, r(999), @V) | h.left = null | h.right = @F.right | if (h.left) { const top = h.left; h.left = top.right, top.right = h, h = top; } | { let p = h; while (p.right) p = p.right; p.x = @V; }
+read walk$(h)
+
+[heir 2]
+! make Object.create({ a: @V, b: @V }) | Object.create(Object.create({ a: @V })) | (x => new (class { b = @V; get a() { return x; } set a(y) { x = y; } })())(@V) | (C => ((C.prototype.a = @V), new C()))(function () { this.b = @V; }) | ({ __proto__: { [key()]: @V, a: @V } }) | Object.setPrototypeOf([], { a: @V }) | Object.setPrototypeOf(() => {}, { b: @V })
+do Object.setPrototypeOf(h, { a: @V }) | Object.setPrototypeOf(h, @F) | h.__proto__ = { b: @V } | Object.getPrototypeOf(h).a = @V | Object.getPrototypeOf(h)[key()] = @V | delete Object.getPrototypeOf(h).a | h.b = @V | h.a = @V | delete h.a | h = Object.create(Object.getPrototypeOf(g)) | for (const k in h) mix(k)
+do for (let n = r(40); n--; ) mix(@S(h.a)) | for (let n = r(9); n--; ) mix(@S(@F.a)) | mix(@S(@H[KEYS[r(3)]])) | mix(@S(@H.b)) | for (let n = r(90); n--; ) mix(@S(@F[KEYS[r(2)]])) | @F[KEYS[r(3)]] = @V
+read mix(@S(h.a) + @S(h.b))
+
+[class 1]
+! make (x => class { static s = @V; a = x; m() { return x; } })(@V) | (C => ((C.prototype.m = function () { return this.a; }), C))(function () { this.a = @V; }) | function () {} | (x => class extends Item { #x = x; m() { return this.#x; } })(@V)
+do h.s = @V | { const x = @V; h.prototype.m = () => x; } | for (let n = r(40); n--; ) mix(@S(new h().m?.())) | h = class extends @F { b = @V; } | mix("" + (new g() instanceof h)) | Reflect.set(h, "prototype", { a: @V }) | mix(@S(Reflect.construct(g, [], h).a)) | mix(typeof h.prototype) | for (let n = r(9); n--; ) mix(@S(new (@F)().m?.()))
+read mix(@S(h.s) + @S(new h().m?.()))
+
+[function 1]
+! make (x => () => x)(@V) | (x => function () { return x; })(@V) | (x => x).bind(null, @V) | function () { return this; }.bind(@V) | ((...all) => all.at(-1)).bind(null, ...some(count, () => @V)) | (x => Object.values({ [word()]: () => x })[0])(@V)
+do h.a = @V | h[key()] = @V | mix(h.name.replace(/^bound.*/s, "")) | mix("" + h.length) | h = @F.bind(null) | Object.defineProperty(h, "name", { value: word() }) | if (h.prototype) mix(@S(h.prototype.a)), (h.prototype.a = @V) | Object.assign(h, { a: @V, b: @V })
+read mix(@S(h()) + @S(h.a))
+
+[map 4]
+with const key$ = key | const key$ = word | const key$ = () => r(400) | const key$ = () => ({ id: my.serial++ }) | const key$ = () => ({ id: my.serial++ }) | const key$ = () => (r(3) ? key() : r(2) ? [my.serial++] : () => my.serial) | const key$ = () => (r(4) ? key() : r(2) ? longKey() : [my.serial++]) | const key$ = () => Symbol(word()) | const key$ = lure
+! with const key$ = () => BigInt(r(99)) << 70n
+make new Map(some(count, () => [key$(), @V])) | new Map() | (h => { while (count--) h.set(key$(), @V); return h; })(new Map())
+do h.set(key$(), @V) | h.set(key$(), @V) | if (h.size) h.set(any([...h.keys()]), @V) | h.delete(any([...h.keys()])) | h.delete(h.keys().next().value) | mix(@S(h.get(key$()))) | if (!r(4)) h.clear() | h = new Map(@H) | for (const [k, x] of @F) h.set(k, x) | h.forEach((x, k) => r(4) && h.delete(k))
+do if (h.size) for (let n = r(4) ? 1 : size(); n--; ) { const [[k, x]] = h; h.delete(k), h.set(k, x); } | for (const x of [...@F.values()]) mix(@S(x)) | @F.forEach(x => mix(word() + @S(x))) | h = new Map([...@H]) | for (const k of h.keys()) h.set(k, @V) | for (let n = size(); n--; ) { const k = key$(); h.set(k, @V), h.delete(k); }
+! do mix(@S(h.getOrInsert(key$(), @V))) | mix(@S(h.getOrInsertComputed(key$(), () => @V))) | h.cursor = h.values() | mix(@S(h.cursor?.next().value))
+read for (const k of h.keys()) mix(@S(h.get(k)) + h.has(k))
+
+[set 2]
+make new Set(some(count, () => @V)) | new Set()
+do h.add(@V) | h.add(@V) | h.delete(any([...h])) | if (!r(4)) h.clear() | h = new Set(@H) | for (const x of @F) h.add(x) | for (const x of h) r(4) && h.delete(x) | h = new Set([...@H, @V]) | for (const x of Array.from(@F)) mix(@S(x)) | if (h.size) for (let n = size(); n--; ) { const [x] = h; h.delete(x), h.add(x); }
+! do h = @F.union(@H) | h = @H.difference(@F) | h.cursor = h.values() | mix(@S(h.cursor?.next().value))
+read for (const x of h) mix(@S(x) + h.has(x))
+
+[weak 3]
+with const key$ = () => ({ id: my.serial++ }) | const key$ = () => [my.serial++] | const key$ = (id = my.serial++) => () => id
+! with const key$ = () => Symbol(word()) | const key$ = () => (r(2) ? new Map() : Object.create({}))
+make (keys => ({ keys, map: new WeakMap(keys.map(k => [k, @V])), set: new WeakSet(keys), next: new WeakMap() }))(some(count + 1, key$))
+do h.map.set(any(h.keys), @V) | h.map.set(key$(), @V) | h.map.set((h.keys[at(h.keys)] = key$()), @V) | h.map.delete(any(h.keys)) | h.keys[at(h.keys)] = any(g.keys) | h.set.add((h.keys[at(h.keys)] = key$())) | h.keys.length = 1 + at(h.keys) | for (let n = size(); n--; ) h.map.set(key$(), @V) | h.next = g.next | h.map = g.map
+do { let k = key$(); for (let n = r(40); n--; ) { const before = key$(); h.map.set(k, @V), h.next.set(before, k), k = before; } h.next.set(h.keys[0], k); } | { const { map } = h, k = key$(); map.set(k, @V), some(r(99), word), h.keys.push(k), mix(@S(map.get(k))); } | { const map = new WeakMap(); for (const k of h.keys) map.set(k, @V); h.map = map; }
+! do h.ref = new WeakRef((h.target = key$())) | mix("" + (h.ref?.deref() === h.target)) | registry.register(any(h.keys), word(), any(g.keys)) | registry.unregister(any(h.keys))
+read for (const k of h.keys) mix(@S(h.map.get(k)) + h.set.has(k)); for (let k = h.keys[0]; k; k = h.next.get(k)) mix(@S(h.map.get(k)))
+
+[collisions 1]
+with const key$ = () => alike(r(9) ? "" + r(150) : ("" + r(20)).padEnd(r(9) ? 800 : 17000, r(3) ? "key " : "鍵"), r(4) ? @J & 1 : r(2))
+make (h => { for (let n = r(4) ? count & 15 : 200; n--; ) { const k = key$(); h.map.set(r(9) ? k : [k], (h.object[k] = @V)), h.set.add(r(9) ? k : [k]); } return h; })({ map: new Map(), set: new Set(), object: {} })
+do h.map.set(key$(), @V) | h.map.set([word()], @V), h.set.add([word()]) | h.set.add(key$()) | h.object[key$()] = @V | { const k = key$(); h.map.delete(k), h.set.delete(k), delete h.object[k]; } | h = { map: new Map(g.map), set: new Set(g.set), object: { ...g.object } }
+read for (let n = 0; n < 9; n++) { const k = key$(); mix(@S(h.map.get(k)) + h.set.has(k) + @S(h.object[k])); } if (!r(4)) for (const k of h.map.keys()) mix("" + h.map.has(k))
+
+[twins 1]
+with const twin$ = s => { const from = r(2) ? at(s) : Math.max(s.length - r(20), 0); return [s.slice(0, from), r(3) ? String.fromCharCode(s.charCodeAt(from) ^ (r(9) ? 1 : 256)) : s.charAt(from), s.slice(from + 1)].join(""); }
+make (s => some(2 + (count & 15), () => twin$(s)))(r(2) ? word() : long(r(2) ? r(3000) : r(40000))) | some(9, () => any(["a", "\u6161", "\0"]).repeat(1 + count + r(2)))
+do h[at(h)] = twin$(any(h)) | h[at(h)] = any(h).slice(r(2)) | h[at(h)] = any(h) + r(9) | mix("" + new Set(h).size)
+! do h[at(h)] = Buffer.from(any(h), "utf16le").latin1Slice().slice(0, h[0].length) | h[at(h)] = Buffer.from(some(9 + 30 * size(), () => r(256))).toString(r(3) ? "base64" : "base64url")
+read { const s = any(h); let sum = 0; for (let n = 0; n < s.length; n++) sum = (sum * 31 + s.charCodeAt(n)) >> 0; mix(sum + " " + h.indexOf(s)); }
+
+[watched 1]
+late
+with const ends$ = new FinalizationRegistry(note => (@S(note.x), note.holder.target?.note === note && pool$.includes(note.holder) && mix("too early"))), watch$ = h => ((h.ref = new WeakRef((h.target = { x: @V }))), r(2) && ends$.register(h.target, (h.target.note = { holder: h, x: @V }), h), h)
+! make watch$({})
+do watch$(h) | for (let n = size(); n--; ) new WeakRef({}) | { const all = some(size(), () => watch$({})); for (const o of all) mix(@S(o.ref.deref().x)); } | h.ref = new WeakRef(h.target) | ends$.unregister(h) | { const ref = new WeakRef({ x: @V }); for (let n = size(); n--; ) new WeakRef([]); mix(@S(ref.deref().x)); } | h.target.x = @V
+read mix(@S(h.ref.deref().x))
+
+[region 1]
+late
+with import { region as region$ } from @I; class N$ { constructor(n) { this.a = word(); this.left = n > 0 ? new N$(n >> 1) : null; this.b = word(); this.right = n > 1 ? new N$(n >> 1) : null; this.c = word(); } show() { mix(this.a + this.b + this.c), this.left?.show(), this.right?.show(); } }
+do region$(() => { const top = new N$(size() & 1023); some(r(99), word), top.show(); })
+make some(1 + (count & 63), () => @V)
+do region$(() => { let top = null; for (let n = size(); n--; ) top = { next: top, s: word(), x: any(h), list: [word()] }; for (let p = top; p; p = p.next) (p.s = word()), p.list.push(word(), word()); for (; top; top = top.next) mix(top.s + @S(top.x) + top.list); }) | h[at(h)] = @V
+do region$(() => { const all = []; for (let n = size() & 63; n--; ) region$(() => { const inner = some(size() & 255, () => [word()]); mix(inner.map(a => a[0]).join()); }), all.push({ s: word(), last: all.at(-1) }); for (const o of all) mix(o.s + o.last?.s); })
+read for (const x of h) mix(@S(x))
+
+[nested 1]
+make (h => { for (let n = count % 40; n--; ) h = { key: h.key, map: new WeakMap([[h.key, h]]), x: @V }; return h; })({ key: {}, map: new WeakMap(), x: @V })
+do h.map.set(h.key, @F) | h.map.set({}, g) | (h.map.get(h.key) ?? h).x = @V | h = h.map.get(h.key) ?? h
+read for (; h; h = h.map.get(h.key)) mix(@S(h.x))
+
+[symbols 1]
+! make Object.fromEntries(some(count & 63, () => [Symbol(word()), @V])) | ({ [Symbol(text())]: @V })
+do h[Symbol(word())] = @V | h[Symbol.for(key())] = @V | delete h[any(Object.getOwnPropertySymbols(h))] | h[any(Object.getOwnPropertySymbols(g)) ?? "a"] = @V | h = { ...@H } | for (let n = size(); n--; ) mix(Symbol(key()).description) | mix(@S(h[Symbol()])) | { const s = Symbol(word()); for (let n = r(99); n--; ) mix("" + (s === Symbol(word()))); mix(s.description); }
+read for (const k of Object.getOwnPropertySymbols(h)) mix(k.description + @S(h[k]))
+
+[scope 3]
+make (() => { let <<v# = @V;;, >>; return { get: n => [<<v#;;, >>][n], set(n, x) { switch (n) { <<case #: v# = x; break;;; >>; } }, renew() { v@J = @V; } }; })() | (x => ({ get: n => x, set(n, y) { x = y; }, renew() { x = @V; } }))(@V)
+make (() => { const h = { get: n => (n ? a : b), set(n, x) { b = x; }, renew() { b = a; } }; some(r(9), word); const a = @V; let b = @V; return h; })() | (() => { let h; for (let n = 0, x = @V; n < 3; n++, x = @V) if (!h || r(2)) h = { get: n => x, set(n, y) { x = y; }, renew() { x ??= @V; } }; return h; })()
+make (() => { function get(n) { return n > 1 ? other(n) : a; } function other(n) { return get(n >> 1); } var a = @V; return { get, set(n, x) { [a] = [x]; }, renew() { for (a of [@V]); } }; })() | (() => { const <<v# = @V;;, >>; return { get: n => [<<v#;;, >>][n], set(n, x) {}, renew() {} }; })()
+do h.set(r(@N), @V) | h.renew() | h.set(@J, @H.get(@J))
+read mix(@S(h.get(r(@N))))
+
+[globals 2]
+late
+with let <<v#$ = @V;;, >>, lazy$; const only$ = { a: @V, list: [@V, @V], map: new Map() }; class S$ { static a = @V; } function f$() {}
+make count
+do if (!r(9)) v@J$ = @V | if (!r(9)) v@J$ = v@J$ | if (!r(9)) lazy$ = undefined | mix(@S((lazy$ ??= @V))) | if (!r(9)) only$.a = @V | if (!r(9)) only$.list[r(2)] = @V | only$.list.length > 99 ? (only$.list.length = 2) : only$.list.push(@V) | only$.map.set(r(20), @V) | if (!r(9)) S$.a = @V | try { throw @V; } catch (e) { mix(word() + @S(e)); } finally { word(); }
+! do mix(@S(f$.a)), f$.a = @V | mix(@S(globalThis.g$)), globalThis.g$ = @V | mix(@S(S$.prototype.b)), S$.prototype.b = @V
+read mix(<<@S(v#$).slice(-9);; + >> + @S(only$.a) + @S(any(only$.list)) + @S(only$.map.get(r(20))) + @S(S$.a))
+
+[generator 3]
+late
+make (function* () { let <<v# = @V;;, >>; for (;;) { <<v# = (yield v#) ?? v#;;; >>; } })() | (function* (x) { for (;;) { const y = @V; yield x; word(); yield y; x = @V; } })(@V) | (function* () { for (;;) for (const x of some(count + 1, () => @V)) yield x; })() | (function* () { for (;;) yield [@V, yield @V, @V, yield @V][r(4)]; })()
+make (function* () { for (;;) yield* (function* (x) { yield (yield x) ?? x; })(@V); })() | (function* () { for (;;) try { yield @V; } catch (e) { yield @V; yield e; } finally { yield @V; } })() | (function* () { for (;;) { const o = { a: @V, list: [@V] }; o.a = (yield o.a) ?? @V; o.list.push(@V); yield o.list[r(2)]; yield o.a; } })()
+make (function* () { for (let s = word(); ; s = s.length > 20000 ? "" : s + text()) mix(s), yield @V; })() | (function* () { for (;;) { const o = { [word()]: @V, a: @V }; for (const k in o) yield o[k]; for (const [, x] of new Map([[o, @V], [{}, @V]])) yield x; } })() | (function* (...all) { for (let x = @V, f = () => x; ; x = any(all)) yield f(); })(@V, @V, @V, @V, @V)
+do mix(@S(h.next(@V).value)) | mix(@S(h.next().value)) | h.next(g.next().value) | if (!r(9)) try { h.throw(@V), h.next(), h.next(); } catch (e) { mix(@S(e)), (h = @F); } | if (!r(9) && h.return(@V).done) h = @F
+read mix(@S(h.next().value))
+
+[early_generator 1]
+! make (h => (h.next(), h))((function* () { let <<v# = @V;;, >>; for (;;) { <<v# = (yield v#) ?? @V;;; >>; } })()) | (function* (x) { for (;;) { const y = [@V]; yield x; some(r(99), word); x = @V; some(r(99), word); yield y[0]; } })(@V)
+do mix(@S(h.next(@V).value)) | mix(@S(h.next().value))
+read mix(@S(h.next().value))
+
+[promise 2]
+late
+make (h => ((h.promise = new Promise(f => (h.settle = f))), h))({ promise: null, settle: null })
+do h.settle(@V) | h.settle(Promise.resolve(@V)) | { const x = @V; h.promise.then(y => mix(@S(x) + @S(y))); } | h.promise = h.promise.then(x => (r(2) ? x : @V)) | h.promise = Promise.all([h.promise, g.promise, @V]).then(any) | h.promise = Promise.race([g.promise, h.promise]) | h.promise = h.promise.finally(word)
+do h.promise = (async (p, x) => [@V, await p, x][r(3)])(h.promise, @V) | h.promise = h.promise.then(x => { throw x; }).catch(e => e) | h = @F | for (let n = size(); n--; ) { const x = @V; queueMicrotask(() => mix(@S(x))); } | setImmediate(x => mix(@S(x)), @V) | for (let n = size() & 255; n--; ) h.promise.then(x => mix(@S(x)))
+! do store.run(@V, () => h.promise.then(() => mix(word() + @S(store.getStore())))) | store.run(@V, () => setImmediate(() => mix(@S(store.getStore())))) | process.nextTick(x => mix(@S(x)), @V) | h.promise = Promise.allSettled([g.promise, h.promise]).then(all => all[1].value)
+read h.promise.then(x => mix(@S(x)))
+
+[task 2]
+late
+with const wait$ = h => new Promise(f => (h.wake = f))
+make (h => ((async () => { let <<v# = @V;;, >>; for (;;) { <<h.x = v#, v# = await wait$(h);;; >>; } })(), h))({ x: @V, wake: null }) | (h => ((async () => { for (;;) { const list = [@V, await wait$(h), @V]; await wait$(h); h.x = any(list); } })(), h))({ x: @V, wake: null })
+make (h => ((async () => { for await (h.x of (async function* () { for (;;) { const x = @V; yield await wait$(h); yield x; } })()); })(), h))({ x: @V, wake: null }) | (h => ((async () => { const inner = async x => (r(2) && (await wait$(h)), x); for (await wait$(h); ; ) h.x = await inner(@V); })(), h))({ x: @V, wake: null })
+do h.wake(@V) | h.wake(g.x)
+read mix(@S(h.x))
+
+[stream 1]
+late
+make (async function* (x) { for (;;) { const y = @V; x = (yield x) ?? y; await 0; yield y; } })(@V) | (async function* () { for (;;) yield* (async function* (x) { yield x; await turn(); yield (yield x) ?? x; })(@V); })()
+do h.next(@V).then(s => mix(@S(s.value))) | h.next(@V), h.next(@V) | if (!r(9)) h.return(@V).then(s => mix(@S(s.value))), (h = @F)
+read h.next().then(s => mix(@S(s.value)))
+
+[text 5]
+make text() | long(40 * count) | long(700 + r(9000)) | long(r(20) ? 2000 : 70000 + r(200000)).slice(r(999), -r(999) - 1) | longKey() | long(9000) + word() | JSON.stringify([long(9000), word(), { a: text() }])
+do for (let n = r(60); n--; ) h = h.replace(/^[^]{2}/, "") | for (let n = r(60); n--; ) h = h.replace(/[^]$/, "") | h += word() | h = word() + h | h += @H | h = @H + word() + @H | h = g | h = @H.slice(r(300)) | { const from = at(g); h = g.slice(from, from + size() * 9); } | h = @H.trim() | for (let n = size(); n--; ) h += key() | h = [@H, word(), @H].join("") | h = any(@H.split("\n")) | h = @H.replace(word(), word()) | h = @H.replace(/\d{3}/g, s => s + r(9)) | h = JSON.stringify({ a: @H, b: [word(), @H] })
+do h = JSON.parse(JSON.stringify([@H]))[0] | h = /\d(.*)/s.exec(@H)?.[1] ?? "" | h = @H.toUpperCase() | h = @H.padEnd(r(20000), key()) | h = @H.replaceAll("1", key()) | mix("" + h.charCodeAt(at(h))) | { const from = at(h); mix(h.slice(from, from + r(200))); } | mix("" + h.indexOf(key(), at(h))) | { const from = at(h); mix("" + h.indexOf(h.substr(from, 9 + r(60)), from >> 1)); }
+do mix("" + (h === @H) + (h < @H)) | mix("" + h.length + h.endsWith("1") + h.startsWith("a")) | mix("" + JSON.stringify(h).length) | mix(JSON.stringify([h, 1, g])) | mix("" + Buffer.byteLength(h)) | mix(Buffer.from(h).toString()) | mix("" + new Set([h, g, longKey()]).size) | mix("" + h.isWellFormed()) | for (let n = 0, s = @F; n < s.length; n += 1 + (n >> 2)) mix(word() + s.charCodeAt(n))
+! do mix(createHash("md5").update(h).digest("hex")) | mix(createHash("md5").update(JSON.stringify({ h, g })).digest("hex")) | mix("" + Buffer.byteLength(JSON.stringify([h, g]))) | hash(RegExp.$1), /(\d.{0,200})/s.test(@H) && (some(r(99), word), mix(RegExp.$1)) | h = Object.keys({ [@H]: 1 })[0] | h = Buffer.from(@H).toString("base64") | mix(new TextDecoder().decode(new TextEncoder().encode(@H)))
+do { const from = edge(h); mix("" + h.indexOf(h.substr(from, 9 + r(60)), from - r(9))); } | { const from = edge(h); mix(h.slice(from, from + r(60)) + h.codePointAt(from + r(20))); } | if (!r(300)) { const s = word().padEnd(2e7, key()).slice(1e7 + r(9)); some(r(99), word), mix(s.slice(r(999), 2000)); } | { const from = at(g); h = [g.slice(0, from), "#", g.slice(from + 1)].join(""); } | h = Array.from(g.slice(0, 3000)).join("")
+after if (h.length > 400000) h = word()
+read mix(h)
+
+# Texts of several blocks that are read so little that they stay compressed.
+[archive 2]
+late
+with const new$ = () => (r(3) ? long(17000 + r(60000)) : "x".repeat(r(2)).padEnd(17000 + r(60000), "😀😁" + (10 + r(90)) + any(["", "\n", "\ud83d"]))), all$ = some(2 + r(9), new$), seam$ = s => Math.max((at(s) & (-4096 << r(4))) - r(r(2) ? 3 : 60), 0)
+! make at(all$)
+do if (!r(9)) all$[h] = new$() | { const s = all$[h], from = seam$(s); mix("" + s.indexOf(s.substr(from, 2 + r(99)), from - r(3))); } | { const s = all$[h], from = seam$(s); mix(s.slice(from, from + r(99)) + s.codePointAt(from)); } | { const s = all$[h], from = at(s); mix(s[from] + (r(4) ? all$[g][from] : /\d$/.test(all$[g])) + s[from]); }
+do if (!r(4)) mix(createHash("md5").update(r(2) ? all$[h] : JSON.stringify([all$[h], all$[g]])).digest("hex")) | if (!r(4)) mix("" + Buffer.byteLength(r(2) ? all$[h] : all$[h] + all$[g])) | if (!r(4)) mix("" + Bun.hash.crc32(Buffer.from(r(2) ? all$[h] + all$[g] : JSON.stringify({ a: all$[h] }))))
+read mix("" + all$[h].charCodeAt(at(all$[h])))
+
+# Most pages of these have only numbers.
+[sparse 1]
+make (h => ((h[edge(h)] = @V), h.splice(0, r(2) * r(300)), h))(new Array(70 + r(r(2) ? 900 : 5000)).fill(0))
+do h[r(2) ? at(h) : edge(h) + r(40)] = @V | h.fill(0) | h.fill(0), (h[at(h)] = @V) | for (let n = r(200); n--; ) h.shift() | h = @H.slice(r(99)) | h = @H.map(x => x) | h.copyWithin(at(h), at(h))
+read for (const x of h) if (x) mix(@S(x))
+
+[bytes 2]
+make new Uint8Array(4 * count + 4).fill(r(256)) | new Uint8Array(new Uint32Array(count + 1).map(lure).buffer) | new Uint8Array(new ArrayBuffer(16 * count + 9), 8) | new TextEncoder().encode(text()) | new Uint8Array(r(30) ? 9 : 300000)
+do h[at(h)] = r(256) | h = @H.subarray(r(9)) | h = h.subarray(at(h)) | h = @H.slice(r(3)) | h = new Uint8Array(@H.buffer) | mix("" + h.buffer.byteLength) | h.set(@H.subarray(0, h.length)) | h.fill(r(256), at(h)) | h = @H.map(n => n + (r(99) || word().length)) | h = new Uint8Array(@H) | mix(new TextDecoder().decode(@H)) | h = new Uint8Array(Buffer.from(@H)) | mix(Buffer.from(@F).toString("hex"))
+do for (let n = 0, a = @F; n < a.length; n += 1 + (n >> 2)) mix(word() + a[n]) | { const v = new DataView(@F.buffer); for (let n = 0; n < v.byteLength && n < 20; n++) mix(word() + v.getUint8(n)); } | h = new Uint8Array(@H.buffer.slice(r(3)))
+do if (!r(99)) { const a = new Uint8Array(2e7).subarray(1e5 + r(1e5), 3e5).fill(7); for (let n = r(99); n--; ) mix(word() + a[n]); }
+! do h = new Uint8Array(@F.buffer.transfer(r(20000))) | h = new Uint8Array(Buffer.concat([@F, @F])) | mix(@S(h.more)), h.more = @V | mix(Buffer.from(@F.buffer).toString("base64")) | mix(Buffer.from(@F.buffer).latin1Slice()) | { const a = @F, b = a.subarray(1); some(r(30), word), (h = new Uint8Array(a.buffer.transfer())), mix("" + b.length); }
+read { let sum = h.length; for (let n = 0; n < h.length; n++) sum = (sum * 31 + h[n]) >> 0; mix("" + sum); }
+
+[pattern 1]
+make new RegExp("(" + r(10) + ")(?<rest>.*)" + (r(2) ? "" : "|" + key()), any(["g", "", "s", "gi"])) | /(\d)(?<rest>\d*)/g
+do mix(h.exec(text())?.[0] ?? "") | mix(text().replace(h, (s, a) => a + key())) | mix(h.source + h.flags) | h = new RegExp(@H) | mix(word().split(@H).join())
+! do mix(h.match?.input + h.match?.[2] + h.match?.groups.rest), (h.match = h.exec(text())) | h.cursor = text().matchAll(new RegExp(h, "g")) | mix(h.cursor?.next().value?.[0] ?? "") | h.lastIndex = (s => ({ valueOf: () => s.length & 3 }))(word())
+read mix(h.source + h.test(word()))
+
+[host 1]
+late
+! make ({ error: new Error(word(), { cause: @V }), events: new EventEmitter().setMaxListeners(0), query: new URLSearchParams(), headers: new Headers(), control: new AbortController(), hash: createHash("sha1"), date: new Date(r(1e6)), proxy: new Proxy({ a: @V }, { get: (o, k) => o[k] }) })
+do mix(typeof h.error.stack) | Error.captureStackTrace(h.error) | h.error.cause = @V | h.error.message += key() | { const x = @V; h.events.once(KEYS[r(3)], y => mix(@S(x) + @S(y))); } | h.events.emit(KEYS[r(3)], @V) | h.query.set(KEYS[r(9)], word()) | h.headers.set(KEYS[r(9)], key()) | h.control.abort([@V]) | h.hash.update(text()) | h.proxy.a = @V | h.date.setUTCDate(r(28))
+do { const x = @V; h.control.signal.addEventListener("abort", () => mix(@S(x))); } | clearTimeout(h.timer), (h.timer = setTimeout(mix, 1e8, word()).unref())
+read mix(h.error.message + @S(h.error.cause) + h.query + [...h.headers] + @S(h.control.signal.reason?.[0]) + h.hash.copy().digest("hex") + h.date.toISOString() + @S(h.proxy.a))
+
+[file 1]
+late
+! make text() | long(800 + 40 * count) | long(70000) | JSON.stringify([long(9000), long(70000)])
+do { const s = @H; if (!r(9)) withFile(name => fs.promises.writeFile(name, s).then(() => fs.promises.readFile(name, "utf8"))); } | if (!r(9)) { const s = @H; withFile(name => fs.promises.appendFile(name, Buffer.from(s).subarray(1)).then(() => fs.promises.readFile(name)).then(String)); } | if (!r(9)) { const s = @H; withFile(name => Bun.write(name, s).then(() => Bun.file(name).text())); }
+do if (!r(9)) { const s = @H; withFile(async name => (fs.writeFileSync(name, s), fs.readFileSync(name, "utf8"))); } | if (!r(9)) later(new Promise(f => zlib.gzip(@H, (_, bytes) => f("" + zlib.gunzipSync(bytes))))) | later(new Response(@H.toWellFormed()).text()) | later(new Blob([@H, word()]).text())
+do for (let n = r(40); n--; ) later(fs.promises[any(["readdir", "stat", "realpath", "readFile", "readlink", "rm"])]("./".repeat(r(500)) + "main.mjs/" + key(), r(2) ? undefined : { recursive: true }).then(String, e => e.code))
+read mix(h)
+
+[giant 1]
+late
+with const only$ = { list: [], map: new Map(), object: {}, chain: null, weak: new WeakMap() }, many$ = () => (width > 20 ? (4096 << r(6)) + r(5) - 2 : size())
+make count
+do if (!r(99)) only$.list = Array.from({ length: many$() }, (_, n) => (n % 500 ? only$.list[0] : @V)) | only$.list[edge(only$.list)] = @V | only$.list.push(@V) | only$.list[at(only$.list)] = @V | if (!r(9)) only$.list.unshift(@V) | if (!r(9)) only$.list.splice(edge(only$.list), 1) | if (!r(99)) only$.list = only$.list.concat([@V]) | if (!r(99)) only$.list.reverse()
+do if (!r(300)) for (let n = many$(); n--; ) only$.map.set(n, n % 500 ? undefined : @V) | only$.map.set(r(only$.map.size + 1), @V) | if (!r(300)) for (let n = many$() >> 1; n--; ) only$.object["k" + n] = undefined | only$.object["k" + r(many$() + 1)] = @V | if (!r(300)) for (let n = ((only$.chain = null), many$()); n--; ) only$.chain = { next: only$.chain, x: n % 500 ? undefined : @V }
+do if (!r(300)) for (let p = only$.chain; p; p = p.next) only$.weak.set(p, [p.x]) | if (!r(30)) (function down(n, x) { n ? down(n - 1, n % 50 ? x : @V) : some(99, word); n % 50 || mix(@S(x)); })(size() >> 1, @V)
+read mix(@S(only$.list[edge(only$.list)]) + @S(only$.list[500 * r(99)]) + @S(only$.map.get(500 * r(99))) + @S(only$.chain?.x) + @S(only$.weak.get(only$.chain)?.[0]))
+
+[crowd 2]
+with class C$ { constructor(n) { this.n = n, this.is = !n; <<this.f# = undefined;;; >>; this.x = @V; } put(x) { this.f@J = x; } } const new$ = () => new C$(r(99)) | const new$ = () => ({ n: r(99), is: !r(2), <<f#: undefined;;, >>, x: @V }) | class C$ { n = r(99); <<f# = null;;; >>; x = @V; } const new$ = () => new C$()
+make some(1 + count, new$)
+do any(h).x = @V | if (!r(20)) any(h).f@J = @V | if (!r(20)) any(h).f0 = @V | h[at(h)] = new$() | for (const o of h) o.n++ | for (const o of h) if (!r(9)) o.x = any(g).x | any(h).put?.(@V) | any(h).f@J = undefined
+seldom h[at(h)] = { ...any(g) } | if (process.argv[2] > 0 && !r(9)) any(h).n = word().length / 7 | if (process.argv[2] > 0 && !r(9)) any(h).more = @V | if (process.argv[2] > 0 && !r(9)) delete any(h).f0
+? seldom if (process.argv[2] > 0 && !r(99) && h[0].constructor !== Object) Object.defineProperty(Object.getPrototypeOf(h[0]), any(["x", "f0", "put"]), { get() {}, set(x) {}, configurable: true })
+read for (const o of h) mix(o.n + @S(o.x) + @S(o.f0) + @S(o.f@J))
+
+# Each leads to the cell next to it, and to itself.
+[ring 1]
+with class C$ { constructor(x) { <<this.f# = null;;; >>; this.x = x; } } const new$ = x => new C$(x) | const new$ = x => ({ <<f#: null;;, >>, x })
+make (h => (h.forEach((o, n) => { <<o.f# = h[(n + r(2)) % h.length];;; >>; }), h))(some(1 + (count & 255), () => @V).map(x => new$(x)))
+do any(h).x = @V | any(h).f@J = any(h) | h = h.filter((o, n) => !n || r(2)) | h.reverse()
+read for (const o of h) mix(<<@S(o.f#.x).slice(-9);; + >>)
+
+[evaluated 2]
+late
+? make new Function("x", "f", "let y = x; const all = [x, f()]; return { get(n) { return n ? y : all[1]; }, set(z) { y = z; all[1] = f(); }, run(n) { const o = { a: f(), list: [f(), f()] }; let s = ''; for (let k = 0; k < n; k++) { o.list.push(f()); s += 'k' + k; o[s] = f(); } try { throw o; } catch (e) { f(); return e.list[n]; } } }; //" + r(9))(@V, () => @V)
+do h.set(@V) | mix(@S(h.run(r(20)))) | h.set(g.get(r(2))) | h = @F
+read mix(@S(h.get(r(2))))
+
+[data 2]
+with const new$ = n => (n < 2 ? (r(3) ? word() : r(2) ? lure() : text()) : r(2) ? some(r(4) ? 2 : n, () => new$(n >> 4)) : Object.fromEntries(some(r(4) ? 3 : n, () => [r(2) ? any(KEYS) : key(), new$(n >> 4)])))
+! make JSON.parse(JSON.stringify({ a: new$(count & 255), b: [8, 1 + r(9), ...some(count, () => new$(r(3)))] })) | JSON.parse(JSON.stringify({ a: [new$(count & 127)], b: some(count, () => ({ a: word(), b: lure() })) }))
+do h.a = new$(r(40)) | h.b[at(h.b)] = new$(r(9)) | h.b.push(word()) | h[key()] = word() | h = structuredClone(@H) | h = JSON.parse(JSON.stringify(@H, null, r(2))) | h = JSON.parse(JSON.stringify(@H), (k, x) => (typeof x === "string" && !r(9) ? word() : x)) | mix(JSON.stringify(@F, (k, x) => (word(), x))) | mix(JSON.stringify([@F, { toJSON: () => @F }, @F]))
+do { const b = Buffer.from(" " + JSON.stringify(@H)); h = JSON.parse(b.toString("utf8", 1, b.length)); } | h = JSON.parse(new TextDecoder().decode(Buffer.from(JSON.stringify(@H)))) | try { JSON.parse(JSON.stringify(@H).slice(0, -1 - r(9))); } catch (e) { mix(e.name); } | mix("" + Bun.deepEquals(@F, @H))
+read mix(JSON.stringify(h))
+
+[made 2]
+late
+! make [word()]
+do h = [new URL(key() + "?" + word().toWellFormed(), "http://a/b/")] | h = [...new Intl.Segmenter().segment(word())].map(s => s.segment) | h = Object.values(path.parse(key() + "/" + word() + ".x")) | h = [path.relative("/" + key(), "/" + word()), path.basename(word()), path.dirname(word() + "/a"), path.normalize("a//" + word())] | h = [lure().toFixed(r(9)), r(1e6).toString(2), "" + lure(), "" + r(300)]
+do h = [Buffer.from(text()).subarray(r(9), size() + 9)] | h = [Buffer.allocUnsafe(1 + size()).fill(key())] | h = [Float64Array.from(some(size(), lure)).sort()] | h = some(size(), lure).sort() | h = some(size(), () => r(9999)).sort((a, b) => a - b) | h = [BigInt(r(1e6)) ** BigInt(size() & 511) / (BigInt(1 + r(99)) << BigInt(size()))] | h = [text().normalize("NFD"), encodeURIComponent(word().toWellFormed())]
+do h = Object.values(Object.groupBy(some(size(), word), s => s.slice(-2))) | h = [...Map.groupBy(some(size(), word), s => s.slice(-2))] | h = [String.fromCharCode(...some(size(), () => r(999)))] | h = [String.raw({ raw: [word(), word()] }, text())] | h = [new AggregateError(some(size(), word)).errors] | h = [...(/(?<a>\d)(.)/d.exec(text())?.indices ?? [])] | h = [Bun.stripANSI("\x1b[1m" + word())]
+do { const f = store.run([word()], () => AsyncLocalStorage.bind(() => "" + store.getStore())); h = [{ toString: f }]; } | { const f = store.run([word()], () => AsyncLocalStorage.snapshot()); h = [{ toString: () => f(() => "" + store.getStore()) }]; } | { const s = word(); h = [{ toString: () => s + key() }]; } | process.env["HELD_" + r(9)] = key(), h = [process.env["HELD_" + r(9)]] | h = some(size() & 63, key).sort((a, b) => a.localeCompare(b))
+do h = [new (Item.bind(null, word()))().name] | try { h[9999][key()](); } catch (e) { h = [e.name, typeof e.stack]; } | { const { promise, resolve } = Promise.withResolvers(); promise.then(mix), (h = [{ toString: () => (resolve(word()), "") }]); } | h = [@H, @H].flat().slice(0, 999)
+read mix(h.join())
+
+[wire 2]
+late
+? make text() | long(800 + 40 * count) | long(300000) | JSON.stringify([long(9000), long(70000)])
+do { const body = @H.toWellFormed(); if (!r(20)) inTurn(async () => (await fetch("http://127.0.0.1:" + (await echoes())[0], { method: "POST", body })).text()); } | { const body = JSON.stringify({ h, g }); if (!r(20)) inTurn(async () => (await (await fetch("http://127.0.0.1:" + (await echoes())[0], { method: "POST", body })).json()).g); }
+do { const all = [@H, Buffer.from(@H).subarray(1)]; if (!r(20)) inTurn(async () => { const socket = net.connect((await echoes())[1], "127.0.0.1"); return socket.write(all.pop()), socket.end(all.pop()), textOf(socket); }); } | { const s = @H; if (!r(99)) inTurn(() => { const child = spawn("cat"); return child.stdin.end(s), textOf(child.stdout); }); }
+do { const s = @H; if (!r(20)) withFile(name => new Promise(f => fs.createWriteStream(name).end(s, f)).then(() => textOf(fs.createReadStream(name)))); } | { const s = @H; if (!r(20)) inTurn(() => textOf(zlib.createDeflate().end(s).pipe(zlib.createInflate()))); }
+read mix(h)
+
+[engine 6]
+late
+% make foreign("x => ({ a: x, list: [x], map: new Map(), weak: new WeakMap() })")(@V)
+do h.a = @V | h.list[r(3)] = @V | h.map.set(r(9), @V) | { const x = @V; h.f = () => x; } | mix(@S(h.f?.())) | h.weak.set((h.key = { h }), @V) | mix(@S(h.weak.get(h.key))) | h.own = { h, a: @V } | foreign("(o, x) => o && (o.a = x)")(h.own, @V) | mix(@S(h.own?.a)) | mix(foreign("(a, b) => a + b")(text(), longKey()))
+do mix(foreign("s => s")(longKey())) | mix(foreign("(f, n) => f(...Array.from({ length: n }, (_, k) => 'item ' + k))")((...all) => all.join(), size() & 255)) | mix(@S(foreign("(...all) => all[all.length >> 1]")(<<@V;;, >>))) | if (!r(200)) Bun.gc(true) | h.bytes = new Uint8Array(1 + size()).fill(r(99)) | mix("" + foreign("h => h.bytes?.[0]")(h))
+do sides.set((h.other = foreign("() => ({})")()), [@V]) | mix(@S(sides.get(h.other)?.[0])) | try { foreign("f => f()")(() => { throw [@V]; }); } catch (e) { mix(@S(e[0])); }
+do if (!r(9)) sides.set((h.own = { a: @V }), context()) | if (!r(9)) h.own = { context: context() } | if (!r(9)) h.own = { sides: new WeakMap().set(LASTING, context()) } | { const c = sides.get(h.own) ?? h.own?.context ?? h.own?.sides?.get(LASTING); if (c) mix(runInContext("hidden", c)); } | foreign("() => {}")(...some(size(), () => ({})))
+read mix(@S(h.a) + @S(h.list[r(3)]) + @S(h.map.get(r(9))))
+
+# A chain of links in either heap, each with what makes it and what follows it.
+[bridged 12]
+late
+with const far$ = foreign("() => new WeakMap()")(), other$ = () => foreign("() => ({})")(), weak$ = (map, make) => [(x, k = make()) => (map.set(k, x), k), k => map.get(k)], LINKS$ = [[x => ({ x }), o => o.x], [x => [x], o => o[0]], [x => () => x, f => f()], [x => new WeakMap().set(LASTING, x), m => m.get(LASTING)], weak$(sides, () => ({})), weak$(sides, other$), weak$(far$, () => ({})), weak$(far$, other$), [foreign("x => ({ x })"), o => o.x], [foreign("x => () => x"), f => f()], [x => (o => ((o.far = foreign("o => ({ o })")(o)), o.far))({ x }), far => far.o.x], [x => (c => (runInContext("let hidden = given; given = 0", c), c))(createContext({ given: x })), c => runInContext("hidden", c)]], link$ = (h, n = r(LINKS$.length)) => (h.path.push(n), (h.top = LINKS$[n][0](h.top)), h)
+% make some(1 + r(6), () => 0).reduce(h => link$(h), { top: @V, path: [] })
+do if (h.path.length < 9) link$(h) | if (h.path.length) h.top = LINKS$[h.path.pop()][1](h.top) | if (!r(60)) Bun.gc(r(2))
+after foreign("() => {}")(...some(size() & 511, () => ({})))
+read mix(@S(h.path.reduceRight((o, n) => LINKS$[n][1](o), h.top)))

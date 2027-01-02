@@ -171,6 +171,7 @@ void discardBackEndOptionsOfEnvironment()
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();
 extern "C" size_t Bun__sizeOfPayloadWithCompiledProgram();
 extern "C" size_t Bun__sizeOfProgramFile(int argc, char** argv);
+extern "C" bool Bun__StaticTier__mayDoWithoutEngine();
 
 // Called before the first allocation of the process, which is where the allocator reserves its first arena.
 extern "C" void Bun__askForAddressSpaceToStart(int argc, char** argv)
@@ -188,7 +189,7 @@ extern "C" void Bun__askForAddressSpaceToStart(int argc, char** argv)
         needed += sizeOfProgram;
     else if (roomForFile)
         munmap(roomForFile, sizeOfProgram);
-    if (isRefused) {
+    if (isRefused && !Bun__StaticTier__mayDoWithoutEngine()) {
         char message[256];
         int length = snprintf(message, sizeof(message), "error: this executable needs %zu MB of address space to start, and the limit on address space (ulimit -v) leaves %zu MB. Raise the limit.\n", (needed + MB - 1) / MB, left / MB);
         if (length > 0)

@@ -714,7 +714,7 @@ fn matches_generated_anchor_name(str: &BunString) -> bool {
     false
 }
 
-fn string_needs_quotes(str: &BunString) -> bool {
+pub(crate) fn string_needs_quotes(str: &BunString) -> bool {
     if str.is_empty() {
         return true;
     }

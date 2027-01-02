@@ -1410,6 +1410,12 @@ impl FileSystemFlags {
     /// Open file for writing. The file is created (if it does not exist) or truncated (if it exists).
     pub(crate) const W: Self = Self(O::TRUNC | O::CREAT | O::WRONLY);
 
+    /// Flags or a mode that the static tier's `files.js` has validated.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(super) fn from_validated(flags: c_int) -> Self {
+        Self(flags)
+    }
+
     #[inline]
     pub(crate) fn as_int(self) -> c_int {
         self.0

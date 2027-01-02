@@ -1,0 +1,69 @@
+array:
+0 %literal ¦ %literal ¦ %literal ¦ %literal ¦ new Array(%size) ¦ new Array(%size).fill(%item) ¦ [%item, , %item, , ] ¦ @array.slice(%range) ¦ @array.concat(%items) ¦ [...%iterable] ¦ Object.freeze(%literal) ¦ "a,b,c".split(",") ¦ Object.keys({ a: 1, b: 2 }) ¦ ((...r) => r)(%items) ¦ @array.map(%callback)
+1 Object.%closer(%array) ¦ Object.%closer(%array) ¦ Object.assign(%literal, { p: %item }) ¦ (r => (r[140000] = %item, r))(%literal) ¦ (r => (r.length = 140000, r))(%literal) ¦ List.from(%literal) ¦ /(a)(b)?/.exec("ca" + bits) ¦ JSON.parse("[1,\"a\",[2],null]") ¦ (s => s)`a${1}b`
+2 new Proxy(%array, {}) ¦ spy(%literal) ¦ Object.defineProperty(%literal, %small, %descriptor) ¦ Object.defineProperty(%literal, "length", { writable: false }) ¦ Object.setPrototypeOf([, %item, , ], %literal) ¦ Object.assign(%literal, { constructor: { [Symbol.species]: function (n) { hit("species") && %act; return %array; } } }) ¦ Object.assign(%literal, { [Symbol.isConcatSpreadable]: %odd }) ¦ Object.assign(%literal, { constructor: %odd })
+arrayEffect:
+0 (@array.length = 0) ¦ (@array.length = %size) ¦ @array.pop() ¦ @array.shift() ¦ @array.push(%items) ¦ @array.unshift(%items) ¦ (@array[%small] = %item) ¦ (@array[%size] = %item) ¦ delete @array[%small] ¦ @array.splice(%small, %small) ¦ @array.reverse() ¦ @array.fill(%item) ¦ @array.push(...Array(40).fill(%item))
+1 Object.%closer(@array) ¦ (@array[140000] = %item) ¦ (@array.length = 140000) ¦ (@array.length = %odd) ¦ (@array[%odd] = %item) ¦ @array.sort() ¦ @array.push(@array)
+2 Object.defineProperty(@array, %small, %descriptor) ¦ Object.defineProperty(@array, "length", { value: %small, writable: %bool }) ¦ (@array.length = %tricky) ¦ (@array[%tricky] = %item) ¦ Object.setPrototypeOf(@array, %literal)
+arrayCall:
+0 slice(%range) ¦ at(%at) ¦ concat(%items) ¦ concat(@array, %item, @array) ¦ copyWithin(%at, %range) ¦ fill(%item, %range) ¦ %walker(%callback) ¦ %walker(%callback) ¦ %walker(%callback) ¦ flatMap(%callback) ¦ flatMap(() => @array) ¦ flat() ¦ flat(%small) ¦ %finder(%item) ¦ %finder(%item, %at) ¦ %finder(@array[%small]) ¦ %finder(%primitive) ¦ join() ¦ join(%string) ¦ join(%at) ¦ pop() ¦ push(%items) ¦ shift() ¦ unshift(%items) ¦ reduce(%reducer) ¦ reduceRight(%reducer) ¦ reverse() ¦ sort(%order) ¦ sort(%order) ¦ splice(%range) ¦ splice(%at, %at, %items) ¦ toReversed() ¦ toSorted(%order) ¦ toSpliced(%range) ¦ toSpliced(%at, %at, %items) ¦ with(%at, %item) ¦ toString() ¦ %stepper().next()
+arrayStep:
+0 @array.%arrayCall ¦ @array.%arrayCall ¦ @array.%arrayCall ¦ @array.%arrayCall ¦ @array.%arrayCall ¦ %arrayUse ¦ %arrayUse
+arrayUse:
+0 [...@array] ¦ [%item, ...@array, , ...%iterable] ¦ [...@array.%stepper()] ¦ Array.from(@array, %callback) ¦ Array.from(%iterable) ¦ Array.from(%iterable, %callback) ¦ Array.of(%items) ¦ Array(%odd) ¦ new Array(%item, %item) ¦ Object.%stepper(@array) ¦ ({ ...@array }) ¦ Object.assign(@array, @array) ¦ JSON.stringify(@array) ¦ @array[%at] ¦ (%at in @array) ¦ (([a, , b = %act, ...r]) => [a, b, r])(@array) ¦ (() => { for (const x of @array) { once() && %act; note(x); } })() ¦ (() => { for (const [i, x] of @array.entries()) { once() && %act; note(x); } })() ¦ (() => { for (const k in @array) { once() && %does; note(k); } })() ¦ @array.push(...@array.slice(0, 200)) ¦ (r => r.length < 200 && r.push(...r))(@array) ¦ (r => r.length < 200 && r.unshift.apply(r, r))(@array) ¦ (r => r.length < 200 && r.splice(%small, %small, ...r))(@array) ¦ new Set(@array) ¦ structuredClone(@array) ¦ Object.isFrozen(@array) ¦ Object.isSealed(@array) ¦ [@array, [@array]].flat(%at) ¦ "" + @array ¦ @cursor.next() ¦ [...@cursor] ¦ Reflect.ownKeys(@array) ¦ Object.getOwnPropertyDescriptor(@array, %at) ¦ Object.getOwnPropertyDescriptor(@array, "length") ¦ Object.groupBy(@array, %callback) ¦ new Float64Array(@array) ¦ Math.max(...@array.slice(0, 99)) ¦ @array.toLocaleString()
+cursor:
+0 @array.%stepper()
+
+like:
+0 ({ length: 3, 0: %item, 2: %item }) ¦ (function () { return arguments; })(%items) ¦ (function (a, b) { return arguments; })(%item, %item, %item) ¦ %string ¦ new Int16Array([3, 1, 2]) ¦ ({ length: %size }) ¦ ({}) ¦ %array
+1 ({ length: %odd, 0: %item, 1: %item }) ¦ %odd ¦ Object.%closer(%like) ¦ new String("abc") ¦ Object.create(%literal) ¦ Object.create({ length: 2, 1: %item }) ¦ Object.assign((a, b) => 0, { 0: %item }) ¦ (bits & 1 ? %like : %like)
+2 spy({ length: 3, 0: %item, 2: %item }) ¦ ({ length: %tricky, 0: %item, 1: %item }) ¦ ({ get length() { return (hit("length"), 2); }, set length(v) { note(v); }, get 0() { return (hit("0") && %act, %item); }, 1: %item }) ¦ ({ length: 2, 0: %item, [Symbol.isConcatSpreadable]: true })
+likeEffect:
+0 (@like.length = %small) ¦ (@like[%small] = %item) ¦ delete @like[%small] ¦ [].push.call(@like, %items)
+likeStep:
+0 (o => [o.m(...[%small, %small].slice(bits & 1)), o])({ ...@like, m: [].%spreadable }) ¦ [].%spreadable.apply(@like, [%small, %small].slice(bits & 1)) ¦ (o => [o.m(...[%callback].slice()), o])({ ...@like, m: [].%walker }) ¦ (o => [o.m(), o])({ ...@like, m: [].%bare }) ¦ (o => [o.m(%at, %range), o])({ ...@like, m: [].%ranged }) ¦ (o => [o.m(%callback), o])({ ...@like, m: [].%walker }) ¦ (o => [o.m(%item, %range), o])({ ...@like, m: [].%finder }) ¦ [].slice.call(@like, %range) ¦ [].%walker.call(@like, %callback) ¦ [].%walker.call(@like, %callback) ¦ [].%finder.call(@like, %item, %range) ¦ [].%bare.call(@like) ¦ [].%bare.call(@like) ¦ [].%ranged.call(@like, %at, %range) ¦ [].splice.call(@like, %at, %at, %items) ¦ [].unshift.call(@like, %items) ¦ [].concat.call(@like, %items) ¦ [].concat(@like) ¦ [].reduce.call(@like, %reducer) ¦ [].reduceRight.call(@like, %reducer) ¦ [].sort.call(@like, %order) ¦ [].flatMap.call(@like, %callback) ¦ [...[].%stepper.call(@like)] ¦ Array.from(@like) ¦ Array.from(@like, %callback) ¦ Array.of.apply(Array, @like) ¦ Reflect.apply((...r) => r, 0, @like) ¦ new Uint8Array(@like) ¦ Array.isArray(@like)
+1 [].%bounded.call({ length: %huge, [%huge - 1]: 1 }, -2) ¦ (o => [[].%atEnd.call(o, 1), o])({ length: %huge }) ¦ (r => (r[%huge - 2] = 1, [r.length, r.%bounded(-2), r.%atEnd(1), r.length]))([]) ¦ Array.from.call(%odd, @like) ¦ Array.of.call(Point, %items)
+spreadable:
+0 splice ¦ unshift ¦ push ¦ concat ¦ toSpliced ¦ lastIndexOf ¦ %bare ¦ %ranged
+bare:
+0 pop ¦ shift ¦ reverse ¦ join ¦ toString ¦ toReversed ¦ toSorted ¦ flat
+ranged:
+0 at ¦ fill ¦ copyWithin ¦ with ¦ toSpliced ¦ join
+bounded:
+0 at ¦ slice ¦ splice
+atEnd:
+0 push ¦ pop
+huge: sticky
+0 2 ** 32 ¦ 2 ** 31 ¦ (2 ** 32 - 1) ¦ 2 ** 53 ¦ (2 ** 29 + 3)
+
+kind: sticky
+0 Uint8Array ¦ Int8Array ¦ Uint8ClampedArray ¦ Int16Array ¦ Uint16Array ¦ Int32Array ¦ Uint32Array ¦ Float32Array ¦ Float64Array
+1 View ¦ Float16Array ¦ (bits & 2 ? Uint8Array : Float64Array) ¦ Uint8Array ¦ Int32Array
+buffer:
+0 new ArrayBuffer(16) ¦ new ArrayBuffer(%size) ¦ new ArrayBuffer(8 * %size) ¦ @typed.buffer ¦ @typed.buffer ¦ @buffer.slice(%range) ¦ new Uint8Array(32).fill(255).buffer
+1 new ArrayBuffer(%odd) ¦ new SharedArrayBuffer(16) ¦ new ArrayBuffer(16, { maxByteLength: 64 }) ¦ @buffer.transfer(%size)
+offset: chosen
+0 0 ¦ 0 ¦ 8 ¦ 4 ¦ %at
+typed:
+0 new %kind([3, 1, 2]) ¦ new %kind(%size) ¦ new %kind([%number, %number, %number, %number]) ¦ %kind.from({ length: %size }, (_, i) => i * 37 - 90.5) ¦ new %kind(%size).map((_, i) => (i * 7) % 11) ¦ new %kind(@buffer) ¦ new %kind(@buffer, %offset) ¦ new %kind(@buffer, %offset, %at) ¦ @typed.subarray(%range) ¦ new %kind(@typed) ¦ @typed.slice(%range) ¦ Buffer.alloc(%size, 7)
+1 new %kind(%iterable) ¦ new BigInt64Array([1n, -2n, 3n]) ¦ new BigUint64Array(@buffer) ¦ Object.preventExtensions(%typed) ¦ Object.assign(%typed, { p: 1 }) ¦ new %kind(20000).fill(3)
+2 Object.assign(%typed, { constructor: { [Symbol.species]: function () { hit("species") && %act; return %typed; } } }) ¦ Object.assign(%typed, { constructor: %kind }) ¦ Object.defineProperty(%typed, "length", { value: %size }) ¦ Object.setPrototypeOf(%typed, Float64Array.prototype)
+data:
+0 new DataView(@buffer) ¦ new DataView(@buffer, %range)
+typedEffect:
+0 (@typed[%small] = %number) ¦ @typed.fill(%number) ¦ (@typed[%at] = %number) ¦ @typed[%small]++ ¦ @typed.reverse() ¦ @typed.buffer.byteLength
+1 @typed.buffer.transfer().byteLength ¦ @buffer.transfer(%size).byteLength ¦ @buffer.resize(%size) ¦ (b => structuredClone(b, { transfer: [b] }).byteLength)(@typed.buffer) ¦ delete @typed[%at]
+2 @typed.buffer.transfer(0).byteLength ¦ @buffer.transferToFixedLength().byteLength
+typedCall:
+0 slice(%range) ¦ subarray(%range) ¦ at(%at) ¦ copyWithin(%at, %range) ¦ fill(%number, %range) ¦ %walker(%callback) ¦ %walker(%callback) ¦ %finder(%primitive) ¦ %finder(%number, %at) ¦ %finder(@typed[%small], %at) ¦ join(%at) ¦ reduce(%reducer) ¦ reduceRight(%reducer) ¦ reverse() ¦ sort(%order) ¦ toSorted(%order) ¦ toReversed() ¦ with(%at, %number) ¦ set(@typed) ¦ set(@typed, %at) ¦ set([%number, %number], %at) ¦ set(%like, %offset) ¦ toString() ¦ byteOffset ¦ byteLength ¦ buffer ¦ %stepper().next() ¦ constructor.name
+width:
+0 Uint8 ¦ Int8 ¦ Int16 ¦ Uint16 ¦ Int32 ¦ Uint32 ¦ Float32 ¦ Float64
+1 Float16 ¦ BigInt64 ¦ BigUint64
+atomic:
+0 load ¦ store ¦ add ¦ sub ¦ and ¦ or ¦ xor ¦ exchange ¦ compareExchange
+typedStep:
+0 @typed.%typedCall ¦ @typed.%typedCall ¦ @typed.%typedCall ¦ @typed.%typedCall ¦ %typedUse ¦ %typedUse ¦ @data.get%width(%at, %bool) ¦ (@data.set%width(%at, %number, %primitive), @data.buffer)
+typedUse:
+0 [...@typed] ¦ %typed ¦ @typed[%at] ¦ (%at in @typed) ¦ %kind.from(%iterable, %callback) ¦ %kind.from(@typed, %callback) ¦ %kind.of(%items) ¦ Array.from(@typed) ¦ Object.%stepper(@typed) ¦ JSON.stringify(@typed) ¦ structuredClone(@typed) ¦ @buffer.slice(%range) ¦ (() => { for (const x of @typed) { once() && %act; note(x); } })() ¦ ((a, b) => { for (let i = 0; i < %size; i++) a[i + %small] = b[i]; })(@typed, @typed) ¦ Atomics.%atomic(@typed, %at, %number, %number) ¦ Object.prototype.toString.call(@typed) ¦ Math.max(...@typed)
+1 Object.%closer(@typed) ¦ Object.isFrozen(@typed) ¦ Object.getOwnPropertyDescriptor(@typed, %at) ¦ Reflect.defineProperty(@typed, %at, %descriptor) ¦ Reflect.set(@typed, %at, %number) ¦ Reflect.ownKeys(@typed) ¦ [@buffer.detached, @buffer.resizable, @buffer.maxByteLength] ¦ %kind.prototype.%bare.call(%like) ¦ (@typed["-0"] = 1, @typed["1.5"] = 2, Object.keys(@typed)) ¦ Atomics.notify(@typed, %at)

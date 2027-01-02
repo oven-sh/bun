@@ -1,0 +1,344 @@
+{ const f = () => n; f.then = A; B = f.then; } ¦ { const f = () => n; f.v = A; B = Object.values(f)[0]; } ¦ { const f = () => n; f.v = A; B = { ...f }.v; }
+{ function f(x) { g.v = x; } function g() { return n < 0 ? f : g.v; } f(A); B = g(); } ¦ let k$; function c$(h, x) { h(x); } ⇒ { function f(x) { c$(g, x); } function g(x) { k$ = n < 0 ? f : x; } f(A); B = k$; }
+let k$; ⇒ { const f = x => [x].forEach(g), g = x => { k$ = n < 0 ? f : x; }; f(A); B = k$; } ¦ { const f = x => { o.v = x; }, o = { v: 0, f }; f(A); B = o.v; }
+{ B = 0; try { "".at.v$ = A; B = "".at.v$; } catch { B = A; } }
+async function f$() {} ⇒ { const p = f$(); p.v = A; B = p.v; } ¦ async function f$() { await 0; } ⇒ { const p = f$(); p.v = A; B = p.v; } ¦ function* f$() {} ⇒ { const p = f$(); p.v = A; B = p.v; } ¦ async function* f$() {} ⇒ { const p = f$(); p.v = A; B = p.v; }
+let k$; function f$(r, h) { r[Symbol.replace] = (s, h) => ((k$ = h), s); "a".replace(r, h); } ⇒ { f$(/a/, () => A); B = k$(); }
+let k$; ⇒ { const r = n < 0 ? /a/ : /b/; r[Symbol.replace] = (s, h) => ((k$ = h), s); "a".replace(r, () => A); B = k$(); }
+let k$; ⇒ { const o = []; o.constructor = { [Symbol.species]: function () { return (k$ = []); } }; Array.prototype.concat.call(o, [A]); B = k$[0]; }
+let k$; ⇒ { const o = [1]; o.constructor = { [Symbol.species]: function () { return (k$ = []); } }; Array.prototype.map.call(o, () => A); B = k$[0]; }
+let k$; ⇒ { const o = [1]; o.constructor = { [Symbol.species]: function () { return (k$ = []); } }; o.map(() => A); B = k$[0]; }
+let k$; class C$ extends Array { constructor() { super(); k$ = this; } } ⇒ { new C$().concat([A]); B = k$[0]; }
+let k$; class C$ extends Array { constructor() { super(); k$ = this; } } ⇒ { const o = n > 999 ? C$.of(1) : [1], x = A; k$ = [{ v: x }]; o.map(() => ({ v: x })); noise(n); B = k$[0].v; }
+let k$; function C$() { return (k$ = []); } C$.of = Array.of; ⇒ { C$.of(A); B = k$[0]; } ¦ let k$; function C$() { return (k$ = []); } C$.from = Array.from; ⇒ { C$.from([A]); B = k$[0]; }
+let k$; const o$ = { length: 0, push: Array.prototype.push, set 0(x) { k$ = x; } }; ⇒ { o$.length = 0; o$.push(A); B = k$; }
+{ const o = { v: A, at: Array.prototype.concat }; B = o.at()[0].v; } ¦ { const o = { length: 1, 0: A, at: Array.prototype.at }; B = o.at(0); }
+{ const o = []; o.v = A; B = o.v; } ¦ { const o = new Map(); o[0] = A; B = Object.values(o)[0]; } ¦ { const f = () => n; f[0] = A; B = Object.values(f)[0]; } ¦ { const f = x => n; f[0] = A; B = Array.from(f)[0]; } ¦ { const f = x => n; f[0] = A; B = (x => x).apply(null, f); }
+let k$; ⇒ { const s = new Set(); s.has = x => (k$ = x); s.add(1).add(2); new Set([A]).isSubsetOf(s); B = k$; } ¦ let k$; ⇒ { const s = new Set([1, 2]); s.has = x => (k$ = x); new Set([A]).intersection(s); B = k$; }
+{ const o = { "[]": A }; B = o["[]"]; } ¦ { const o = { "-a": { v: 0 } }; o["-a"].v = A; B = o["-a"].v; } ¦ const k$ = { v: 0 }; ⇒ { const o = [{ v: 0 }, k$]; o.reverse(); o[0].v = A; B = k$.v; }
+const k$ = { v: 0 }; ⇒ { const o = [{ v: 0 }]; o.push(...[k$]); o[1].v = A; B = k$.v; } ¦ const k$ = { v: 0 }; ⇒ { const o = { a: { v: 0 }, ...{ a: k$ } }; o.a.v = A; B = k$.v; } ¦ const k$ = { v: 0 }; ⇒ { const o = [...[k$]]; o[0].v = A; B = k$.v; }
+const k$ = { v: 0 }; ⇒ { const o = { __proto__: { a: k$ } }; o.a.v = A; B = k$.v; } ¦ const k$ = { v: 0 }; ⇒ { const o = { a: {} }; Object.defineProperty(o, "a", { value: k$ }); o.a.v = A; B = k$.v; }
+const k$ = { v: 0 }; ⇒ { const o = { a: {}, toString() { this.a = k$; } }; [o].join(); o.a.v = A; B = k$.v; } ¦ const k$ = { v: 0 }; ⇒ { const o = { a: {}, toJSON() { this.a = k$; } }; JSON.stringify({ o }); o.a.v = A; B = k$.v; }
+let k$; class C$ { constructor(x) { this.v = x; } } class D$ extends C$ { set v(x) { k$ = x; } } ⇒ { new C$(1); new D$(A); B = k$; } ¦ let k$; class C$ { v; constructor(x) { this.v = x; } } class D$ extends C$ { w = (k$ = this); } ⇒ { new D$(A); B = k$.v; }
+let k$; class C$ { constructor(x) { this.v = x; } get [Symbol.toStringTag]() { k$ = this; } } ⇒ { Object.prototype.toString.call(new C$(A)); B = k$.v; } ¦ let k$; class C$ { constructor(x) { this.v = x; } get length() { k$ = this; return 0; } } ⇒ { (() => 0).apply(null, new C$(A)); B = k$.v; }
+let k$; class C$ { constructor(x) { this.v = x; } *[Symbol.iterator]() { k$ = this; } } ⇒ { for (const x of new C$(A)); B = k$.v; } ¦ let k$; class C$ { constructor(x) { this.v = x; } get then() { k$ = this; } } async function f$(x) { await x; } ⇒ { f$(new C$(A)); B = k$.v; }
+let k$; class C$ { constructor(x) { this.v = x; } get [Symbol.isConcatSpreadable]() { k$ = this; } } ⇒ { [].concat(new C$(A)); B = k$.v; } ¦ let k$; class C$ { constructor(x) { this.v = x; } get cause() { k$ = this; } } ⇒ { new Error("", new C$(A)); B = k$.v; }
+let k$; ⇒ { const o = { v: A, toString() { k$ = this; return "0"; } }; [1].at([o]); B = k$.v; } ¦ let k$; ⇒ { const o = { v: A, valueOf() { k$ = this; return 0; } }; Array.from({ length: o }); B = k$.v; } ¦ let k$; ⇒ { const o = { v: A, valueOf() { k$ = this; return 0; } }; (() => 0).apply(null, { length: o }); B = k$.v; }
+let k$; ⇒ { const o = { v: A, toLocaleString() { k$ = this; } }; [o].toLocaleString(); B = k$.v; } ¦ let k$; ⇒ { const o = { v: A, toString() { k$ = this; return "0"; } }; Object.fromEntries([[o, 1]]); B = k$.v; }
+{ const o = { v: A }; o[Symbol.iterator] = Array.prototype.values; o[0] = o.v; o.length = 1; [B] = o; } ¦ { const o = [A].values(); B = [...o][0]; } ¦ { const a = [], o = a.values(); a.push(A); B = o.next().value; } ¦ { const a = new Map(), o = a.keys(); a.set(A, 1); B = o.next().value; }
+const k$ = []; function f$(o = k$) { return o; } ⇒ { f$().push(A); B = k$.pop(); } ¦ const k$ = []; function f$(...r) { return r[0]; } ⇒ { f$(k$).push(A); B = k$.pop(); } ¦ const k$ = []; function f$() { try { return []; } finally { return k$; } } ⇒ { f$().push(A); B = k$.pop(); }
+const k$ = []; function f$(a, b, c, d, e, o, x) { o.push(x); } ⇒ { f$(1, 2, 3, 4, 5, k$, A); B = k$.pop(); } ¦ const k$ = []; function f$(x) { arguments[1].push(x); } ⇒ { f$(A, k$); B = k$.pop(); } ¦ const k$ = []; function f$(o, x) { o.push(x); } function g$(...r) { f$(...r); } ⇒ { g$(k$, A); B = k$.pop(); }
+function F$(x) { new.target.v = x; } ⇒ { new F$(A); B = F$.v; } ¦ { const f = function g(x) { g.v = x; return n; }; f(A); B = f.v; } ¦ function t$(s, x) { return x; } ⇒ t$`a${A}`
+{ const h = () => ((B = A), 0); const o = [], k = n < 0 ? "a" : "length"; o[k] = { valueOf: h }; }
+{ const h = () => ((B = A), 0); Object.assign([], { length: { valueOf: h } }); }
+{ const h = () => ((B = A), 0); Object.defineProperty([], "length", { value: { valueOf: h } }); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).includes(1); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).indexOf(1); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).lastIndexOf(1); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).join(); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).at(0); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).slice(); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).fill(1, 5).concat(); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).toSorted(); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).flat(); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).entries().next(); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { get: h }).with(1, 1); }
+{ const h = () => ((B = A), 0); Object.defineProperty([1, 2], 0, { set: h }).fill(1); }
+{ const h = () => ((B = A), 0); JSON.stringify(Object.defineProperty([1], 0, { get: h })); }
+{ const h = () => ((B = A), 0); new Uint8Array(Object.defineProperty([1], 0, { get: h })); }
+{ const h = () => ((B = A), 0); Math.max.apply(0, Object.defineProperty([1], 0, { get: h })); }
+{ const h = () => ((B = A), 0); const o = new Date(0); o.toISOString = h; o.toJSON(); }
+{ const h = () => ((B = A), 0); const o = new Date(0); o.toISOString = h; JSON.stringify(o); }
+{ const h = () => ((B = A), 0); const o = new Date(0); o.valueOf = h; o.toJSON(); }
+{ const h = () => ((B = A), 0); const o = new Uint8Array(1); o.constructor = { get [Symbol.species]() { h(); } }; o.slice(); }
+{ const h = () => ((B = A), 0); const o = new Uint8Array(1); o.constructor = { get [Symbol.species]() { h(); } }; o.subarray(0); }
+{ const h = () => ((B = A), 0); const o = new Uint8Array(1); o.constructor = { get [Symbol.species]() { h(); } }; o.map(x => x); }
+{ const h = () => ((B = A), 0); const o = new Uint8Array(1); o.constructor = { get [Symbol.species]() { h(); } }; o.filter(x => x); }
+{ const h = () => ((B = A), 0); const o = [1]; o.constructor = { get [Symbol.species]() { h(); } }; o.slice(); }
+{ const h = () => ((B = A), 0); const o = [1]; o.constructor = { get [Symbol.species]() { h(); } }; o.splice(0); }
+{ const h = () => ((B = A), 0); const o = new Uint8Array(1); o.join = h; o + ""; }
+{ const h = () => ((B = A), 0); const o = Object.defineProperty(/a/, "global", { get: h }); o.flags; }
+{ const h = () => ((B = A), 0); const o = Object.defineProperty(/a/, "global", { get: h }); o[n < 0 ? "a" : "flags"]; }
+{ const h = () => ((B = A), 0); const o = Object.defineProperty(/a/, "source", { get: h }); o + ""; }
+{ const h = () => ((B = A), 0); const o = Object.defineProperty(Promise.resolve(), "constructor", { get: () => (h(), Promise) }); Promise.resolve(o); }
+{ const h = () => ((B = A), 0); const o = Object.defineProperty(Promise.resolve(), "constructor", { get: () => (h(), Promise) }); (async () => { await o; })(); }
+{ const h = () => ((B = A), 0); const o = Promise.resolve(); o.constructor = { get [Symbol.species]() { h(); } }; o.then(); }
+{ const h = () => ((B = A), 0); const o = Promise.resolve(); o.then = h; o.catch(); }
+{ const h = () => ((B = A), 0); const o = Promise.resolve(); o.then = h; Promise.all([o]); }
+{ const h = () => ((B = A), 0); Object.defineProperty([], Symbol.isConcatSpreadable, { get: h }).concat(); }
+{ const h = () => ((B = A), 0); Object.prototype.toString.call({ get [Symbol.toStringTag]() { h(); } }); }
+{ const h = () => ((B = A), 0); ({ toString: h }).toLocaleString(); }
+{ const h = () => ((B = A), 0); const o = new Set([1]); o.keys = () => (h(), [].values()); new Set().union(o); }
+{ const h = () => ((B = A), 0); const o = new Map([[1, 1]]); o.keys = () => (h(), [].values()); new Set().union(o); }
+{ const h = () => ((B = A), 0); const o = [1].values(); o.return = () => (h(), {}); for (const x of o) break; }
+{ const h = () => ((B = A), 0); const o = [1].values(); o.return = () => (h(), {}); const [] = o; }
+{ const h = () => ((B = A), 0); const o = { [Symbol.iterator]: () => o, next: () => ({ value: 1 }), return: h }; try { new Map(o); } catch {} }
+{ const h = () => ((B = A), 0); new Map([{ get 0() { h(); } }]); }
+{ const h = () => ((B = A), 0); new WeakMap([{ get 0() { return h(), {}; } }]); }
+{ const h = () => ((B = A), 0); ({ toString: h }) in {}; }
+{ const h = () => ((B = A), 0); delete {}[{ toString: h }]; }
+{ const h = () => ((B = A), 0); try { null[0] = 1; } catch { h(); } }
+{ const h = () => ((B = A), 0); Object.hasOwn({}, { toString: h }); }
+{ const h = () => ((B = A), 0); [2, 1].sort(() => ({ valueOf: h })); }
+{ const h = () => ((B = A), 0); "a".replace("a", () => ({ toString: h })); }
+{ const h = () => ((B = A), 0); Object.groupBy([1], () => ({ toString: h })); }
+{ const h = () => ((B = A), 0); new Uint8Array(1).map(() => ({ valueOf: h })); }
+{ const h = () => ((B = A), 0); new Uint8Array(1)[n < 0 ? "a" : "0"] = { valueOf: h }; }
+{ const h = () => ((B = A), 0); const f = () => {}; Object.defineProperty(f, "name", { get: h }); f.bind(); }
+{ const h = () => ((B = A), 0); const f = () => {}; Object.defineProperty(f, "prototype", { get: () => (h(), {}) }); ({}) instanceof f; }
+{ const h = () => ((B = A), 0); const f = () => {}; f.toJSON = h; JSON.stringify(f); }
+{ const h = () => ((B = A), 0); JSON.stringify({ toJSON: () => ({ get a() { h(); } }) }); }
+{ const h = () => ((B = A), 0); JSON.stringify(1, () => ({ get a() { h(); throw 0; } }) && h()); }
+{ const h = () => ((B = A), 0); JSON.stringify({ __proto__: { get a() { h(); } } }, ["a"]); }
+{ const h = () => ((B = A), 0); class C { static set v(x) { h(); } } class D extends C {} D.v = 1; }
+{ const h = () => ((B = A), 0); class C { set v(x) { h(); } } class D extends C { f() { super.v = 1; } } new D().f(); }
+{ const h = () => ((B = A), 0); Object.create({ set 0(x) { h(); } })[n - n] = 1; }
+{ const h = () => ((B = A), 0); Object.assign(Object.create({ set v(x) { h(); } }), { v: 1 }); }
+{ const h = () => ((B = A), 0); const { v, ...r } = { v: 1, get w() { h(); } }; }
+{ const h = () => ((B = A), 0); ({ ...{ get w() { h(); } }, w: 1 }); }
+{ const h = () => ((B = A), 0); class C extends Set { get add() { h(); return () => {}; } } new C([]); }
+{ const h = () => ((B = A), 0); new RegExp({ [Symbol.match]: 1, get source() { return h(); }, flags: "" }); }
+{ const h = () => ((B = A), 0); new Error("", { get cause() { h(); } }); }
+{ const h = () => ((B = A), 0); (function* () { try { yield; } finally { h(); } })().some(() => 1); }
+class C$ { static name() {} } class D$ extends C$ {} ⇒ typeof D$.name === "string" ? A : 0
+class C$ { static get length() { return ""; } } class D$ extends C$ {} ⇒ typeof D$.length === "number" ? A : 0
+class C$ { static name = 1; } ⇒ typeof C$.bind().name === "string" ? A : 0
+function g$(x) { return Array.isArray(x) ? 0 : x[0]; } function f$() { return g$(arguments); } ⇒ f$(A)
+function g$(x) { return [].concat(x)[0][0]; } function f$() { return g$(arguments); } ⇒ f$(A)
+function g$(x) { return [x].flat()[0][0]; } function f$() { return g$(arguments); } ⇒ f$(A)
+function g$(x) { return [1].flatMap(() => x)[0][0]; } function f$() { return g$(arguments); } ⇒ f$(A)
+function g$(x) { return x.map ? 0 : x[0]; } function f$() { return g$(arguments); } ⇒ f$(A)
+function g$(x) { return ((x.length = x[0]), x.length); } function f$() { return g$(arguments); } ⇒ f$(A)
+function g$(x) { return (delete x.length, x.length ?? x[0]); } function f$() { return g$(arguments); } ⇒ f$(A)
+function g$(x) { return x.constructor === Object ? x[0] : 0; } function f$() { return g$(arguments); } ⇒ f$(A)
+function g$(x) { return Array.isArray(x) ? 0 : x[0]; } function f$() { return g$(arguments); } ⇒ f$(A, 1, 2, 3, 4, 5)
+function g$(x) { return [].concat(x)[0][0]; } function f$() { return g$(arguments); } ⇒ f$(A, 1, 2, 3, 4, 5)
+function g$(x) { return [x].flat()[0][0]; } function f$() { return g$(arguments); } ⇒ f$(A, 1, 2, 3, 4, 5)
+function g$(x) { return [1].flatMap(() => x)[0][0]; } function f$() { return g$(arguments); } ⇒ f$(A, 1, 2, 3, 4, 5)
+function g$(x) { return x.map ? 0 : x[0]; } function f$() { return g$(arguments); } ⇒ f$(A, 1, 2, 3, 4, 5)
+function g$(x) { return ((x.length = x[0]), x.length); } function f$() { return g$(arguments); } ⇒ f$(A, 1, 2, 3, 4, 5)
+function g$(x) { return (delete x.length, x.length ?? x[0]); } function f$() { return g$(arguments); } ⇒ f$(A, 1, 2, 3, 4, 5)
+function g$(x) { return x.constructor === Object ? x[0] : 0; } function f$() { return g$(arguments); } ⇒ f$(A, 1, 2, 3, 4, 5)
+function f$(a, b) { arguments[0] = b; return a; } ⇒ f$(1, A)
+function f$(a, b) { a = b; return arguments[0]; } ⇒ f$(1, A)
+function f$(a, b) { return a === 1 ? arguments.callee(b) : a; } ⇒ f$(1, A)
+function g$(x) { return x.callee; } function f$(a, b) { return a === 1 ? g$(arguments)(b) : a; } ⇒ f$(1, A)
+function f$(x) { this.v$ = x; } ⇒ (f$(A), globalThis.v$)
+function f$() { return this; } ⇒ f$.call(A).valueOf()
+{ const o = new Set(); o[Symbol.iterator] = undefined; o.length = 1; o[0] = A; B = Array.from(o)[0]; }
+[].concat({ [Symbol.isConcatSpreadable]: true, length: 1, 0: A })[0]
+{ const o = { length: 1, 0: A }; Reflect.set(o, Symbol.isConcatSpreadable, true, o); B = [].concat(o)[0]; }
+{ const o = [A]; o[Symbol.isConcatSpreadable] = false; B = o.concat()[0][0]; }
+{ const o = new Map(); o[0] = 1; o[1] = A; B = new Map([o]).get(1); }
+{ const o = /a/; o.lastIndex = ""; o.lastIndex = A; B = o.lastIndex; }
+{ const o = new Uint8Array(1); o["-a"] = A; B = o["-a"]; }
+{ const o = new Uint8Array(1); o["01"] = A; B = o["01"]; }
+{ const o = []; o[-1] = A; B = o[-1]; }
+({ NaN: A })[n * NaN]
+({ "1e+21": A })[1e21]
+({ null: A })[n < 0 ? 1 : null]
+({ 1: A })[1n]
+({ 0: A })[-0]
+{ const o = { v: 1 }; new WeakSet([o]); new WeakMap().set(o, 1); new Set([o]); Object.create(o).v; o.v = A; B = Object.values(o)[0]; }
+{ const o = { v: 1, w: 2 }; Object.defineProperty(o, "v", { enumerable: false }); o.w = A; B = Object.values(o)[0]; }
+{ const o = { v: 1, w: 2 }; Object.seal(o); Object.assign(o, { w: A }); B = o.w; }
+class C$ { constructor(o) { return o; } } class D$ extends C$ { #v = 1; } ⇒ { const o = { v: 1 }; new D$(o); o.v = A; B = Object.values(o)[0]; }
+{ const o = { v: 1, w: 2, v: A }; B = o.v; }
+{ const o = { get v() { return 1; }, w: 2, v: A }; B = o.v; }
+{ const o = { ["__proto__"]: A }; B = o.__proto__; }
+class C$ { constructor(x) { this.__proto__ = { v: x }; this.w = 1; } } ⇒ new C$(A).v
+class C$ { constructor(x) { this.__proto__ = 1; this.w = x; } } ⇒ new C$(A).w
+class C$ { constructor(x) { for (let k = 0; k < 2; k++) { if (k) this.v = x; this.w = 1; } this.v = x; } } ⇒ new C$(A).v
+class C$ { constructor(x) { for (let k = 0; ; k++) { if (k) break; this.w = 1; } this.v = x; } } ⇒ new C$(A).v
+class C$ { constructor(x) { for (let k = 0; k < 1; k++) this.w = 1; this.v = x; } } ⇒ new C$(A).v
+class C$ { constructor(x, k) { do { this.u = 1; if (k--) { this.w = 1; continue; } this.v = x; return; } while (1); } } ⇒ new C$(A, 1).v
+class C$ { constructor(x, k) { for (;;) { if (!k--) { this.v = x; return; } this.w = 1; } } } ⇒ new C$(A, 1).v
+class C$ { constructor(x, k) { for (; k; k--) this[k] = 1; this.v = x; } } ⇒ new C$(A, 1).v
+function F$(x) { this.v = x; } F$.prototype = 1; ⇒ new F$(A).v
+function* f$() {} f$.prototype.v = 1; ⇒ (Object.getPrototypeOf(f$()).v = A, f$().v)
+function F$() {} ⇒ (F$[n < 0 ? "a" : "prototype"].v = A, new F$().v)
+class C$ {} ⇒ (new C$()[n < 0 ? "a" : "constructor"].v = A, C$.v)
+class C$ extends Map {} ⇒ (new C$()[n < 0 ? "a" : "__proto__"].v = A, C$.prototype.v)
+class C$ extends null { static f(x) { return x; } } ⇒ C$.f(A)
+[, 1].find(x => x === undefined) ?? A
+{ [, 1].findIndex(x => { if (x === undefined) B = A; }); }
+{ const o = [1]; o[3] = 1; for (const [, x] of o.entries()) B ??= x ? undefined : A; }
+{ const o = [1, 1]; o.findLast(x => { o.length = 0; if (x === undefined) B = A; }); }
+{ Array.from(Array(1), x => { B = x ?? A; }); }
+{ Array(1).toReversed().forEach(x => { B = x ?? A; }); }
+{ [...Array(1)].forEach(x => { B = x ?? A; }); }
+{ Array(2).with(0, 1).forEach(x => { B = x ?? A; }); }
+{ new Map([[]]).forEach(x => { B = x ?? A; }); }
+{ "a".split(/(b)?a/).forEach(x => { if (x === undefined) B = A; }); }
+{ ((...r) => r.forEach(x => { B = x ?? A; }))(...Array(9)); }
+typeof new BigInt64Array(1)[0] === "bigint" ? A : 0
+typeof -{ valueOf: () => 1n } === "bigint" ? A : 0
+typeof Object(1n).valueOf() === "bigint" ? A : 0
+Object.assign(1, { v: A }).v
+typeof Object.assign("", {}) === "object" ? A : 0
+{ const o = [1]; o.join = () => A; B = o.toString(); }
+({ toString: () => A }).toLocaleString()
+{ const g = (function* () { try { yield 1; } finally { yield 2; } })(); g.next(); Reflect.apply(g.return, g, [A]); B = g.next().value; }
+{ const g = (function* () { B = yield* { [Symbol.iterator]() { return this; }, next: () => ({}), throw: () => ({ done: true, value: A }) }; })(); g.next(); g.throw(); }
+(function* () { yield* { [Symbol.iterator]() { return this; }, next: () => ({ v: A }) }; })().next().v
+(function* () { yield* { [Symbol.iterator]() { return this; }, next: () => ({ done: 0 }) }; })().next().done === 0 ? A : 0
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; o.m = keep$; o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; o.m = keep$; o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; o[n < 0 ? "a" : "m"] = keep$; o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; o[n < 0 ? "a" : "m"] = keep$; o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; Object.assign(o, { m: keep$ }); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; Object.assign(o, { m: keep$ }); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; Object.defineProperty(o, "m", { value: keep$ }); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; Object.defineProperty(o, "m", { value: keep$ }); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; Reflect.set(o, "m", keep$); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; Reflect.set(o, "m", keep$); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; [o.m] = [keep$]; o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; [o.m] = [keep$]; o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; for (o.m of [keep$]); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; for (o.m of [keep$]); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; o.m &&= keep$; o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; o.m &&= keep$; o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; [o].forEach(p => { p.m = keep$; }); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; [o].forEach(p => { p.m = keep$; }); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; o.s(keep$); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; o.s(keep$); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; delete o.m; o.__proto__ = { m: keep$ }; o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; delete o.m; o.__proto__ = { m: keep$ }; o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; o.__defineGetter__("m", () => keep$); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; o.__defineGetter__("m", () => keep$); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; new (class extends function (p) { return p; } { m = keep$; })(o); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; new (class extends function (p) { return p; } { m = keep$; })(o); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; ({ f() { super.m = keep$; } }).f.call(o); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; ({ f() { super.m = keep$; } }).f.call(o); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; Reflect.set({}, "m", keep$, o); o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; Reflect.set({}, "m", keep$, o); o.v = A; o.m(); B = k$; }
+let k$; function keep$(x) { k$ = x; } ⇒ { const o = { v: A, m(x) {}, s(f) { this.m = f; } }; try { throw o; } catch (p) { p.m = keep$; } o.m(o.v); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: 0, m() {}, s(f) { this.m = f; } }; try { throw o; } catch (p) { p.m = keep$; } o.v = A; o.m(); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { ({ v: A, m() {}, m: keep$ }).m(); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { ({ v: A, m() {}, ...{ m: keep$ } }).m(); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { ({ v: A, m() {}, [n < 0 ? "a" : "m"]: keep$ }).m(); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { ({ v: A, m() {}, get m() { return keep$; } }).m(); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { ({ v: A, m() {}, ...{}, m: keep$ }).m(); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { ({ v: A, __proto__: { m: keep$ } }).m(); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { ({ v: A, m: n < 0 ? () => {} : keep$ }).m(); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: A, length: 1, "0"() {} }; o[n - n] = keep$; o["0"](); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: A, length: 1, "0"() {} }; [].fill.call(o, keep$); o["0"](); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: A, length: 1, "NaN"() {} }; o[n * NaN] = keep$; o["NaN"](); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: A, length: 1, "Infinity"() {} }; o[1 / (n - n)] = keep$; o["Infinity"](); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: A, length: 1, "-1"() {} }; o[(n | 0) - n - 1] = keep$; o["-1"](); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: A, length: 1, "undefined"() {} }; o[void 0] = keep$; o["undefined"](); B = k$; }
+let k$; function keep$() { k$ = this.v; } ⇒ { const o = { v: A, length: 1, "true"() {} }; o[n >= 0] = keep$; o["true"](); B = k$; }
+let s$ = []; class C$ { constructor() { this.l = s$; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { constructor() { this.l = s$; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { l = s$; } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { l = s$; } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { l = []; constructor() { s$ = this.l; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { l = []; constructor() { s$ = this.l; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { l = []; constructor() { return { l: s$ }; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { l = []; constructor() { return { l: s$ }; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { l = []; m = (this.l = s$); } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { l = []; m = (this.l = s$); } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { get l() { return s$; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { get l() { return s$; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { static { this.prototype.l = s$; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { static { this.prototype.l = s$; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { constructor() { this.l = []; } set l(x) { s$ = x; } get l() { return s$; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { constructor() { this.l = []; } set l(x) { s$ = x; } get l() { return s$; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { l = []; constructor() { Object.assign(this, { l: s$ }); } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { l = []; constructor() { Object.assign(this, { l: s$ }); } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { l = []; constructor() { delete this.l; } static { this.prototype.l = s$; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { l = []; constructor() { delete this.l; } static { this.prototype.l = s$; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { constructor() { this.l = []; this.f(); } f() { this.l = s$; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { constructor() { this.l = []; this.f(); } f() { this.l = s$; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { l = []; constructor() { (() => { s$ = this.l; })(); } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { l = []; constructor() { (() => { s$ = this.l; })(); } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { #l = s$; get l() { return this.#l; } } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { #l = s$; get l() { return this.#l; } } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$ = []; class C$ { ["l"] = s$; } ⇒ (new C$().l[0] = A, s$[0])
+let s$ = []; class C$ { ["l"] = s$; } class D$ extends C$ { put(x) { this.l.length = 0; this.l.push(x); } } ⇒ (new D$().put(A), s$[0])
+let s$; class C$ { constructor() { s$ = this; } } class D$ extends C$ { #v; put(x) { this.#v = x; } get() { return this.#v; } } ⇒ (new D$().put(A), s$.get())
+const s$ = {}; class C$ { constructor() { return s$; } } ⇒ (new C$().v = A, s$.v)
+const s$ = {}; function F$() { return s$; } class C$ extends F$ {} ⇒ (new C$().v = A, s$.v)
+let s$; class C$ { set v(x) { s$ = x; } } ⇒ (new C$().v = A, s$)
+let s$; class C$ { set 0(x) { s$ = x; } } ⇒ (new C$()[n - n] = A, s$)
+let s$; class C$ { push(x) { s$ = x; } } ⇒ (new C$().push(A), s$)
+class C$ {} ⇒ (new C$().constructor.v = A, C$.v)
+class C$ { m() {} } ⇒ (new C$().m.v = A, C$.prototype.m.v)
+class C$ extends Array { constructor(x) { super(x, 1); } } const s$ = []; ⇒ (new C$(s$)[0][0] = A, s$[0])
+class C$ extends Error {} const s$ = []; ⇒ (new C$("", { cause: s$ }).cause[0] = A, s$[0])
+function f$() {} ⇒ ({ m: f$ }.m.v = A, f$.v)
+function f$(r, x) { r.push({ x }); } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { r.push({ x }); } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { r.push({ x }); } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { r.push({ x }); } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { r[r.length] = { x }; } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { r[r.length] = { x }; } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { r[r.length] = { x }; } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { r[r.length] = { x }; } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { [x].forEach(x => r.push({ x })); } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { [x].forEach(x => r.push({ x })); } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { [x].forEach(x => r.push({ x })); } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { [x].forEach(x => r.push({ x })); } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { for (let k = 0; k < 2; k++) r.push({ x: k ? 0 : x }); } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { for (let k = 0; k < 2; k++) r.push({ x: k ? 0 : x }); } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { for (let k = 0; k < 2; k++) r.push({ x: k ? 0 : x }); } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { for (let k = 0; k < 2; k++) r.push({ x: k ? 0 : x }); } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { r.push({ x }); throw 0; } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { r.push({ x }); throw 0; } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { r.push({ x }); throw 0; } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { r.push({ x }); throw 0; } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { try { r.push({ x }); throw 0; } finally { noise(1); } } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { try { r.push({ x }); throw 0; } finally { noise(1); } } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { try { r.push({ x }); throw 0; } finally { noise(1); } } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { try { r.push({ x }); throw 0; } finally { noise(1); } } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { const t = [x, 1].map(x => [x]); r.push({ x: t[0][0] }); null.a; } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { const t = [x, 1].map(x => [x]); r.push({ x: t[0][0] }); null.a; } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { const t = [x, 1].map(x => [x]); r.push({ x: t[0][0] }); null.a; } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { const t = [x, 1].map(x => [x]); r.push({ x: t[0][0] }); null.a; } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { r.push({ x }); if (x) f$(r, 0); } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { r.push({ x }); if (x) f$(r, 0); } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { r.push({ x }); if (x) f$(r, 0); } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { r.push({ x }); if (x) f$(r, 0); } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { if (r.length < 3) { r.push({ x }); return f$(r, 0); } } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { if (r.length < 3) { r.push({ x }); return f$(r, 0); } } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { if (r.length < 3) { r.push({ x }); return f$(r, 0); } } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { if (r.length < 3) { r.push({ x }); return f$(r, 0); } } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+function f$(r, x) { for (const t of [[x], [0]]) { const u = t.slice(); r.push({ x: u[0] }); } } ⇒ { const r = []; try { f$(r, A); } catch {} noise(n); try { f$([], 1); } catch {} B = r[0].x; }
+function f$(r, x) { for (const t of [[x], [0]]) { const u = t.slice(); r.push({ x: u[0] }); } } ⇒ { const r = []; for (let k = 0; k < 3; k++) { try { f$(r, k ? 0 : A); } catch {} } B = r[0].x; }
+function f$(r, x) { for (const t of [[x], [0]]) { const u = t.slice(); r.push({ x: u[0] }); } } ⇒ { let p; for (let k = 0; k < 2; k++) { const r = []; p ??= r; try { f$(r, k ? 0 : A); } catch { continue; } } B = p[0].x; }
+function f$(r, x) { for (const t of [[x], [0]]) { const u = t.slice(); r.push({ x: u[0] }); } } ⇒ { const r = []; [A, 0].forEach(x => { try { f$(r, x); } catch {} }); B = r[0].x; }
+{ let v, w; const f = x => { w = v; v = { x }; }; for (let k = 0; k < 2; k++) f(k ? 0 : A); B = w.x; }
+function f$(o, x) { const p = o.v; o.v = { x }; return p; } ⇒ { const o = { v: 0 }; let p; for (let k = 0; k < 2; k++) p = f$(o, k ? 0 : A); B = p.x; }
+const s$ = {}; function f$(o, x) { (o ?? s$).v = { x }; } function g$(x) { f$(undefined, x); } ⇒ (g$(A), noise(n), s$.v.x)
+const s$ = {}; function f$(x, o = s$) { o.v = { x }; } function g$(x) { f$(x); } ⇒ (g$(A), noise(n), s$.v.x)
+const s$ = [{}]; function g$(x) { s$.forEach((o, k, l) => { l[0] = { x }; }); } ⇒ (g$(A), noise(n), s$[0].x)
+const s$ = {}; function f$(o, x) { o.v = { x }; } const b$ = f$.bind(null, s$); function g$(x) { b$({ x }); } ⇒ (g$(A), noise(n), s$.v.x.x)
+const s$ = {}; function f$(a, b, x) { a.o = s$; b.o.v = { x }; } function g$(x) { const t = { o: {} }; f$(t, t, x); } ⇒ (g$(A), noise(n), s$.v.x)
+function f$(x) { f$.v = { x }; } ⇒ (f$(A), noise(n), f$.v.x)
+function f$(x) { (this ?? globalThis).w$ = { x }; } function g$(x) { f$(x); } ⇒ (g$(A), noise(n), globalThis.w$.x)
+const s$ = {}; function f$(t, x) { t.raw.constructor; s$.v = { x }; } ⇒ (f$`${A}`, s$.v.x)
+function f$(k, x) { if (!k) return { x }; const a = f$(k - 1, x), b = f$(k - 1, 0); return { x: a.x || b.x }; } ⇒ f$(3, A).x
+function f$(k, x) { return k ? [f$(k - 1, x), f$(k - 1, 0)] : [x]; } ⇒ f$(2, A)[0][0][0]
+function f$(k, x) { if (!k) return [x]; const a = f$(k - 1, x); f$(k - 1, 0); return a; } ⇒ f$(3, A)[0]
+{ const o = { length: 1, 0: A }; o[n < 0 ? "a" : Symbol.isConcatSpreadable] = true; B = [].concat(o)[0]; }
+{ const o = [A]; o[n < 0 ? "a" : Symbol.isConcatSpreadable] = false; B = [].concat(...[o])[0][0]; }
+{ const o = [A]; o[n < 0 ? "a" : Symbol.iterator] = undefined; B = Array.from(o)[0]; }
+{ const o = {}; o[n < 0 ? "a" : "__proto__"] = null; o.__proto__ = A; B = o.__proto__; }
+{ const o = Object.freeze({ v: [] }); globalThis.e$ = o; globalThis.e$.v.push(A); B = o.v[0]; }
+{ const o = Object.freeze({ __proto__: (globalThis.e$ = {}) }); globalThis.e$.v = A; B = o.v; }
+{ const o = Object.freeze({ set v(x) { B = x; } }); globalThis.e$ = o; globalThis.e$.v = A; }
+{ const o = { v: 1 }; Object.freeze(o, (globalThis.e$ = o, globalThis.e$.v = A)); B = o.v; }
+let k$; function g$() {} function f$(...r) { g$(...r); k$ = r; } ⇒ (f$(A), k$[0])
+let k$; function f$(...r) { r.slice(); k$ = r; } ⇒ (f$(A), k$[0])
+let k$; function f$(b, ...r) { if (b) r.includes(1); k$ = r; } ⇒ (f$(n & 1, A), k$[0])
+let k$; function f$(...r) { for (let k = 0; k < 2; k++) { if (k) k$ = r; r.includes(1); } } ⇒ (f$(A), k$[0])
+let k$; function f$(...r) { try { r.includes(1); throw 0; } catch { k$ = r; } } ⇒ (f$(A), k$[0])
+function f$(...r) { r.includes(1); return r; } ⇒ f$(A)[0]
+let k$; function f$(x, ...r) { k$ = r; r.push({ x }); } function g$(x) { f$(x); } ⇒ (g$(A), noise(n), k$[0].x)
+let k$; function f$(x, ...r) { r.push({ x }); k$ = r; } function g$(x) { f$(x); } ⇒ (g$(A), noise(n), k$[0].x)
+let k$; function f$(x, ...r) { r.push({ x }); k$ = r[0]; } function g$(x) { f$(x); } ⇒ (g$(A), noise(n), k$.x)
+let k$; function h$(y) { k$ = y; } function f$(x, ...r) { r.push({ x }); h$(...r); } function g$(x) { f$(x); } ⇒ (g$(A), noise(n), k$.x)
+let k$; function f$(x, ...r) { k$ = r; k$.includes = y => { k$ = y; }; r.includes({ x }); } function g$(x) { f$(x); } ⇒ (g$(A), noise(n), k$.x)
+let k$; function f$() { [].includes.call(arguments, 1); k$ = arguments; } ⇒ (f$(A), k$[0])
+let k$; function f$(x) { "use strict"; k$ = arguments; arguments[0] = { x }; } function g$(x) { f$(x); } ⇒ (g$(A), noise(n), k$[0].x)
+function f$(...r) { for (let k = 0; k < 2; k++) { r.includes(1); noise(k); [k, k].map(String); } return r[0]; } ⇒ f$(A)

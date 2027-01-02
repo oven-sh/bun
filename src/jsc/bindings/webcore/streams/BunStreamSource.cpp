@@ -187,6 +187,8 @@ static void setNativeSourceCloseAdapter(JSC::VM& vm, JSObject* handle, JSValue a
 }
 
 extern "C" void Bun__FileReader__resume(void* source);
+extern "C" void Bun__FileReader__noteRelease(void* source);
+extern "C" void Bun__FileReader__setAwaited(void* source, bool isAwaited);
 extern "C" void Bun__ByteStream__onReaderLockChanged(void* source, bool locked);
 
 void resumeNativeSource(JSReadableStream* stream)
@@ -204,6 +206,24 @@ void nativeSourceReaderReleased(JSObject* handle)
 {
     if (auto* bytes = dynamicDowncast<JSBytesInternalReadableStreamSource>(handle))
         Bun__ByteStream__onReaderLockChanged(bytes->wrapped(), false);
+}
+
+static JSFileInternalReadableStreamSource* fileSourceOf(JSReadableStream* stream)
+{
+    JSValue handle = stream->m_nativePtr.get();
+    return handle ? dynamicDowncast<JSFileInternalReadableStreamSource>(handle) : nullptr;
+}
+
+void staticInputReleased(JSReadableStream* stream)
+{
+    if (auto* file = fileSourceOf(stream))
+        Bun__FileReader__noteRelease(file->wrapped());
+}
+
+void setStaticInputAwaited(JSReadableStream* stream, bool isAwaited)
+{
+    if (auto* file = fileSourceOf(stream))
+        Bun__FileReader__setAwaited(file->wrapped(), isAwaited);
 }
 
 // object.<name>(...args) with a real [[Get]], as the replaced builtins did.

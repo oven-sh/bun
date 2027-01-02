@@ -1,7 +1,10 @@
+import type { Place } from "./clusters.ts";
 import type { GraphReading, SectionGraph } from "./graph.ts";
 import type { NamedBytes } from "./icu-data.ts";
+import type { Constant } from "./packing.ts";
 import type { Partition } from "./partition.ts";
 import type { OutputPolicy } from "./ranges.ts";
+import type { FeatureModel } from "./types.ts";
 
 export type LinkName = "first" | "second";
 
@@ -50,8 +53,12 @@ export interface SectionOrder {
   // Partition.groupsOutsidePrograms.
   groupsOutsidePrograms: number;
   nodes: number[];
-  // Object → section → index into `groups`.
+  // Object → section → index into `groups`, or -1 for a section of a cluster that is in no group.
   unnamed: Map<string, Map<string, number>>;
+  // ELF: see clusters.ts. `unnamed` is by object and section, with a space between them.
+  clustered?: { names: (Place & { group: number; name: string })[]; unnamed: Map<string, Place> };
+  // ELF: by name. One without a name is there by object and section, until it gets one.
+  constants?: Map<string, Constant>;
 }
 
 export interface LinkerFormat extends OutputPolicy {
@@ -71,7 +78,7 @@ export interface LinkerFormat extends OutputPolicy {
   secondLinkArguments(order: SectionOrder): LinkArguments;
   read(link: Link): GraphReading;
   namedBytes(link: Link): NamedBytes | undefined;
-  orderOf(graph: SectionGraph, partition: Partition): SectionOrder;
+  orderOf(graph: SectionGraph, partition: Partition, model: FeatureModel): SectionOrder;
   // Adds the new names to `order`. Returns original path → edited copy.
   nameUnnamedSections(order: SectionOrder, writable: string[]): Map<string, string>;
   writeTable(table: Buffer): void;

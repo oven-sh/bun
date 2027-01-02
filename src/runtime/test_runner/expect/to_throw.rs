@@ -93,7 +93,7 @@ impl Expect {
         let received = m.received()?;
         // Nothing was thrown if the promise resolved to a value that can't be called. Jest, unlike Vitest, counts an error as thrown.
         let resolved_without_throwing = m.promise() == Promise::Resolves
-            && !received.js_type().is_function()
+            && !received.is_function()
             && (!received.is_any_error() || self.is_vitest());
         let outcome =
             if resolved_without_throwing { Received::Value(received) } else { Self::call_to_throw(&m, received)? };

@@ -1753,6 +1753,7 @@ dependencies = [
  "bun_uws_sys",
  "bun_valkey",
  "bun_watcher",
+ "bun_webcrypto",
  "bun_webp",
  "bun_websocket",
  "bun_which",

@@ -17,6 +17,7 @@ const inspectCustom = {
 
 const iterates = { returns: b.instance(() => URLSearchParamsIterator), capability: "heap", passThis: true } as const;
 const size = { getter: b.u32, rustName: "size" } as const;
+const repeatChange = { args: { kind: b.any, name: b.any, value: b.any }, returns: b.any, ...heap } as const;
 
 export const URLSearchParams = b.class({
   rustPath: "crate::webcore::URLSearchParams",
@@ -44,7 +45,7 @@ export const URLSearchParams = b.class({
     "@@iterator": { sameAs: "entries" },
     "@@inspectCustom": inspectCustom,
   },
-  calledFromCpp: { hasSamePairsAs: { args: { other: b.any }, returns: b.bool } },
+  calledFromCpp: { hasSamePairsAs: { args: { other: b.any }, returns: b.bool }, repeatChange },
 });
 
 export const URLSearchParamsIterator = b.class({
@@ -98,6 +99,7 @@ export const URL = b.class({
   calledFromCpp: {
     href: { returns: b.any, rustName: "get_href", ...text },
     hasSameHrefAs: { args: { other: b.any }, returns: b.any, ...text },
+    repeatChange: { ...repeatChange, passThis: true },
   },
 });
 

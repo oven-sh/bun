@@ -1159,6 +1159,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             crate::cli::startup_options::reject_unusable_bunfig_settings(ctx, None);
         }
 
+        if let Some(directory) = super::static_tier::working_directory() {
+            ctx.args.absolute_working_dir = Some(directory.into());
+        }
         let options = bun_jsc::virtual_machine::Options {
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
@@ -1293,6 +1296,24 @@ enum Unchecked {
 // `on_unhandled_rejection_before_close` is a plain fn pointer stored on the
 // VM, so it has no way to reach the stack-local `Run`; the flag lives here.
 static ANY_UNHANDLED: AtomicBool = AtomicBool::new(false);
+
+/// What a static program has done by itself that decides how the run ends.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__noteEnding(
+    has_failed: bool,
+    has_printed_error: bool,
+    has_drained: bool,
+    is_commonjs: bool,
+) {
+    let vm = VirtualMachine::get();
+    if has_failed {
+        vm.count_unhandled_error();
+        vm.exit_handler.exit_code.set(1);
+    }
+    ANY_UNHANDLED.fetch_or(has_printed_error, Ordering::Relaxed);
+    vm.exit_on_uncaught_exception.update(|it| it | has_drained);
+    (vm.entry_point_result.evaluated_as_cjs).update(|it| it | is_commonjs);
+}
 
 impl Run<'_> {
     /// `onUnhandledRejectionBeforeClose` — record that *something* rejected so

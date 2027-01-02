@@ -683,6 +683,12 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) const_values: bun_ast::ast_result::ConstValuesMap,
     /// Variables that are assigned and constants of an earlier "case". A macro runs before either matters.
     pub(crate) build_time_values: bun_ast::ast_result::ConstValuesMap,
+    /// See `put_mode_constant`.
+    pub(crate) mode_constants: bun_ast::ast_result::ConstValuesMap,
+    /// How often the mode or one of those has been substituted, if `Define::has_static_tier_mode`.
+    pub(crate) mode_read_count: u32,
+    /// How many of them are outside of the current function declaration, which can run before they are initialized.
+    pub(crate) outer_mode_constants: usize,
     pub(crate) is_in_macro_args: bool,
     pub(crate) is_in_specifier: bool,
 
@@ -959,6 +965,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arg: Expr,
         leaf: &mut impl FnMut(&mut Self, Expr) -> Expr,
     ) -> Option<Expr> {
+        if let Some((read, path)) = self.split_read_of_mode_constant(arg) {
+            return Some(read.join_with_comma(self.transpose_each_branch(path, leaf)?));
+        }
         let js_ast::ExprData::EIf(first) = arg.data else {
             return Some(leaf(self, arg));
         };
@@ -972,7 +981,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             link.yes = self.transpose_each_branch(link.yes, leaf)?;
             let no = link.no;
             let js_ast::ExprData::EIf(next) = no.data else {
-                link.no = leaf(self, no);
+                link.no = self.transpose_each_branch(no, leaf)?;
                 return Some(root);
             };
             link.no = Expr::init(E::If { ..*next }, no.loc);
@@ -2205,6 +2214,68 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             })
     }
 
+    /// For packages/bun-static: "if (isDev)" is folded like a test of the mode itself, wherever
+    /// "const isDev" stands, so that the branch and what it loads stay out of the executable.
+    #[cold]
+    pub(crate) fn put_mode_constant(&mut self, ref_: Ref, value: Expr) {
+        let is_mode_or_test = match value.data {
+            js_ast::ExprData::EBoolean(_) => true,
+            js_ast::ExprData::EString(it) => it.next.is_none() && it.eql_comptime(b"production"),
+            _ => false,
+        };
+        if is_mode_or_test {
+            self.mode_constants.put(ref_, value);
+        }
+    }
+
+    #[cold]
+    fn inline_mode_constant(
+        &mut self,
+        loc: bun_ast::Loc,
+        ident: E::Identifier,
+        used_as: UsedAs,
+    ) -> Option<Expr> {
+        let index = self.mode_constants.get_index(&ident.ref_)?;
+        let data = self.mode_constants.values()[index].data;
+        if ident.must_keep_due_to_with_stmt()
+            || used_as.is_assigned_or_deleted()
+            || self.could_be_shadowed_by_direct_eval(ident.ref_)
+        {
+            return None;
+        }
+        // "isDev" => "(+isDev, false)" keeps the ReferenceError
+        if index < self.outer_mode_constants {
+            return matches!(data, js_ast::ExprData::EBoolean(_)).then(|| {
+                let read = E::Unary {
+                    op: js_ast::op::Code::UnPos,
+                    value: self.new_expr(ident, loc),
+                    flags: Default::default(),
+                };
+                self.new_expr(read, loc).join_with_comma(Expr { data, loc })
+            });
+        }
+        self.ignore_usage(ident.ref_);
+        self.mode_read_count += 1;
+        Some(match data {
+            // Later passes change nodes in place
+            js_ast::ExprData::EString(string) => self.new_expr(&*string, loc),
+            _ => Expr { data, loc },
+        })
+    }
+
+    /// "require(isDev ? 'a' : 'b')" has become "require((+isDev, 'b'))", which is only bundled as "+isDev, require('b')".
+    pub(crate) fn split_read_of_mode_constant(&self, mut path: Expr) -> Option<(Expr, Expr)> {
+        let mut reads: Option<Expr> = None;
+        while self.outer_mode_constants > 0
+            && let js_ast::ExprData::EBinary(it) = path.data
+            && it.op == js_ast::op::Code::BinComma
+        {
+            reads = Some(reads.map_or(it.left, |reads| reads.join_with_comma(it.left)));
+            path = it.right;
+        }
+        Some((reads?, path))
+    }
+
     /// This function is very very hot.
     pub(crate) fn handle_identifier(
         &mut self,
@@ -2213,6 +2284,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         used_as: UsedAs,
     ) -> Expr {
         let ref_ = ident.ref_;
+
+        if self.mode_read_count > 0
+            && let Some(value) = self.inline_mode_constant(loc, ident, used_as)
+        {
+            return value;
+        }
 
         if self.options.features.inlining
             && self.may_have_const_value.contains(ref_)
@@ -8774,6 +8851,9 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             after_arrow_body_loc: bun_ast::Loc::EMPTY,
             const_values: Default::default(),
             build_time_values: Default::default(),
+            mode_constants: Default::default(),
+            mode_read_count: 0,
+            outer_mode_constants: 0,
             is_in_macro_args: false,
             is_in_specifier: false,
             binary_expression_stack: BumpVec::new_in(arena),

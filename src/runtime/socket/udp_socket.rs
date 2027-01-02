@@ -1300,10 +1300,20 @@ impl UDPSocket {
     ) -> JsResult<bool> {
         let _ = self;
         let str = address_val.to_bun_string(global_this)?;
-        let address = str.to_owned_slice_z();
+        Ok(Self::parse_addr_text(
+            &str.to_owned_slice_z(),
+            port,
+            storage,
+        ))
+    }
 
+    fn parse_addr_text(
+        address: &bun_core::ZStr,
+        port: u16,
+        storage: &mut sockaddr_storage,
+    ) -> bool {
         let Some(ip) = ip_address::to_ip_address(address.as_bytes()) else {
-            return Ok(false);
+            return false;
         };
         let mut addr = Address::from_ip(ip, port);
         if ip.is_ipv6() {
@@ -1365,7 +1375,7 @@ impl UDPSocket {
         }
         *storage = addr.into_storage();
 
-        Ok(true)
+        true
     }
 
     pub(crate) fn r#ref(&self) {
@@ -1998,5 +2008,26 @@ pub(crate) fn get_us_error<const USE_WSA: bool>(
     #[cfg(not(windows))]
     {
         errno_sys(res, tag)
+    }
+}
+
+/// For `datagrams.js` of `packages/bun-static/runtime/system`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticUDP__parseAddress(
+    text: &bun_core::ffi::FfiSlice<'_>,
+    port: u16,
+    storage: &mut sockaddr_storage,
+) -> bool {
+    UDPSocket::parse_addr_text(&bun_core::ZBox::from_bytes(text.as_slice()), port, storage)
+}
+
+/// Keeps a descriptor of that file from being adopted a second time.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticUDP__noteDescriptor(fd: c_int, is_open: bool) {
+    let entry = AdoptedFd::created(fd);
+    if is_open {
+        let _ = core::mem::ManuallyDrop::new(entry);
     }
 }

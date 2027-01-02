@@ -111,6 +111,13 @@ public:
         return getLazyLoop();
     }
 
+    /* For a thread with a second loop: replaces what get() returns, and gives back the previous one. Either may be null. */
+    static Loop *exchange(Loop *loop) {
+        Loop *previous = getLazyLoop();
+        getLazyLoop() = loop;
+        return previous;
+    }
+
     static void freeLoopAtThreadExit() {
         if (getLazyLoop()) {
             getLazyLoop()->free();

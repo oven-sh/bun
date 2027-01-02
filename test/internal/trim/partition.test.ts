@@ -311,6 +311,22 @@ describe("the partition", () => {
     expect(alone.groupOfSet.has(alone.setOf[alone.node("sharedAB")]!)).toBe(false);
   });
 
+  test("a small set of operations gets the last group, unless another feature of programs shares it", () => {
+    const result = partitioned(
+      {
+        main: { root: true, to: ["guardA", "guardB"] },
+        guardA: { to: ["entryA"] },
+        guardB: { to: ["entryB"] },
+        entryA: { size: 16, to: ["sharedAB"] },
+        entryB: { to: ["sharedAB"] },
+        sharedAB: { size: 16 },
+      },
+      twoFeaturesGuards,
+      abcWith(A, { enteredFrom: "compiled-code" }),
+    );
+    expect(result.groups.map(({ set }) => result.sets[set])).toEqual([[B], [A]]);
+  });
+
   test("the small set of one feature joins no superset, so its functions leave with it", () => {
     const result = partitioned(
       {

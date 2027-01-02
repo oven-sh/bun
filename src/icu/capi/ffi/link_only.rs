@@ -12,4 +12,4 @@ macro_rules! link_only {
     )+};
 }
 
-link_only!(u_foldCase u_strFoldCase ubrk_isBoundary ubrk_setUText utext_close utext_setup);
+link_only!(u_strFoldCase ubrk_isBoundary ubrk_setUText utext_close utext_setup);

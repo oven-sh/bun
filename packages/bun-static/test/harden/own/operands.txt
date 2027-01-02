@@ -1,0 +1,81 @@
+# What operators and built-ins do with an operand, whose kind they often cannot know. cases.ts explains the notation.
+
+%int = «0¦1¦2¦-1¦n¦n¦m»
+%text = «u¦w¦w¦"a"¦","¦""¦"zzz"¦s + t¦´§{w}a´»
+%literal = «/a/¦/a/g¦/(.)(.*)/s¦/zzz/¦/zzz/g¦/(?<a>\w+)/g¦/[^]+/g¦/\s+/g¦/^\s+|\s+$/g¦/[,/]/¦/./yu¦/(?:)/¦/(a)|b/d¦/\p{L}/giu»
+%pattern = «%literal¦%literal¦re¦all¦%text¦v¦new RegExp("a", "g")»
+%callback = «spy¦x => x¦x => keep(x)¦(x, y) => keep(y)¦(x, y, z) => keep(z)¦(x, y, z, a) => keep(a)¦function () { keep(this); }¦() => X¦() => [X]¦() => s + t¦x => peek(x)¦x => { if (late) throw x; }¦Boolean¦String¦Object¦p»
+%keeper = «x => x¦x => keep(x)¦(x, y) => keep(y)¦(x, y, z) => keep(z)¦(x, y, z, a) => keep(a)¦function () { keep(this); }¦() => 1¦x => [x]¦() => ({ a: ++tick })¦%callback»
+%any = «p¦p¦q¦v¦v¦key¦%int¦%int¦%text¦%text¦%pattern¦(%callback)¦undefined¦X¦[X]¦[1, 2]¦({ a: 1 })»
+%string = «u¦w¦"a,b a"¦(s + t)»
+%array = «[1, 2]¦[u, w]¦[[1], , u]¦[p, q]¦[]¦u.split(",")¦_array¦_array¦p»
+%olds = const _array = [1, "a"], _map = new Map([["a", 1]]), _set = new Set(["a"]), _object = { a: 1 }, _pattern = %literal;
+
+[make]
+n > S: «s + t¦s + t¦´§{s}§{t}´¦´§{s}§{t}´¦u + X¦´§{X}:§{u}´¦s + t + w¦´§{u}´¦"" + u¦u + v¦[s, t].join("")¦String(X + 1000.5)¦JSON.stringify(«u¦{ a: u }»)»
+n > S: u.«slice(%int)¦substring(1, 30)¦trim()¦toLowerCase()¦toUpperCase()¦replace(%pattern, %text)¦replaceAll("a", w)¦charAt(0)»
+n > S: path.«join(u, w)¦normalize(u)¦dirname(u)¦basename(u)¦resolve("/", u)¦relative("/a", "/" + u)¦parse(u).name»
+n > A S: «u.split(«","¦""¦w¦re¦%literal»)¦u.match(%pattern)¦«re¦%literal».exec(u)¦[...u]¦Array.from(u)¦Object.keys({ [u]: 1, 1000: 2 })¦Reflect.ownKeys([1])»
+n > R: «%literal¦new RegExp(re)»
+n > ?: %olds @ «Object.«keys¦values¦entries¦fromEntries¦getOwnPropertySymbols»¦Array.from¦new Set¦new Map¦Reflect.ownKeys¦String¦Object»(«p¦p¦_array¦_map¦_object»)
+n > ?: %olds @ «[...p]¦{ ...p }¦p + w¦p.«slice()¦map(x => [x])¦filter(Boolean)¦flat()¦splice(0)¦keys()¦values()¦entries()¦join()¦next()¦split("")¦exec(u)»»
+
+[text]
+S > S: X.«slice(%int)¦slice(%int, %int)¦substring(%int, «%int¦999»)¦trim()¦toLowerCase()¦toUpperCase()¦charAt(%int)¦toString()¦padEnd(n)¦repeat(1)¦normalize()¦concat(w)¦at(0)»
+S > S: «X + «w¦w¦v¦p¦""¦n¦LONG[i % 9]»¦«w¦w¦v¦p¦""¦n¦LONG[i % 9]» + X¦´§{«w¦v¦""¦LONG[i % 9]»}§{X}´¦´§{X}§{«w¦v¦""¦LONG[i % 9]»}´¦´§{X}´»
+S > S: «X + w¦w + X¦X + ""¦"" + X¦X + X¦X + v¦´§{X}´¦´§{X}§{w}´¦´§{w}§{X}§{""}´¦X + w + X¦String(X)¦X[%int]¦[X] + ""¦´§{[X]}´¦String([[X]])¦JSON.stringify(X)¦[...X][0]»
+S > S: «[X]¦[X, w]¦[[X]]¦[X, ""]¦[null, X]¦[X, p]¦[X, X]».join(«¦""¦w»)
+S > S: «["", ""]¦[u, w]¦[, ,]».join(X)
+S > S: X.«replace¦replace¦replaceAll»(%pattern, «%text¦%text¦"$&"¦"$1"¦X¦%callback»)
+S > S: %string.«replace¦replaceAll»(«X, %text¦X, "$&"¦%pattern, X¦u, X¦%pattern, () => X¦X, %callback»)
+S > S: path.«join(X)¦join(X, w)¦join("", X)¦normalize(X)¦dirname(X)¦basename(X)¦basename(u, X)¦resolve("/", X)¦relative("/", "/" + X)¦parse(X).«base¦dir¦name¦ext¦root»»
+S > S: let Y = «X¦""¦w»; %loop { Y «+= X¦+= w¦+= _k¦= X + Y¦+= X + ","¦= ´§{Y}§{X}´¦+= X[0]»; «¦¦if (_k === 1) keep(Y);¦peek(Y);¦if (_k === 1) keep(Y + "!");¦keep(Y.slice(1));» }
+S > S: let _c = ""; @ if (_c.length > 3000) _c = ""; const Y = _c += X;
+S > S: JSON.stringify(«[X]¦{ a: X, b: w.repeat(99) }¦{ [X]: 1 }¦[1], null, X¦{ a: X, p }¦[{ a: [X] }], null, 2»)
+S > A S: «X.split(%pattern«¦¦, %int»)¦%string.split(X)¦X.match(%pattern)¦«re¦all¦%literal».exec(X)¦[...X]¦Array.from(X)¦Object.values(X)¦[...new Set(X)]¦Object.keys({ [X]: 1 })»
+S > S: «re¦%literal».exec(X)?.«input¦groups?.a¦[1]»
+S > S: let Y; «for (Y of X) break¦[Y] = X¦({ 0: Y } = { ...X })¦for (const _k in X) { Y = X[_k]; break; }»;
+S > S: «re.test(X)¦/./.test(X)¦X.match(/./g)¦X.replace(/./, "")¦X.split(/a/)»; const Y = «X¦X¦RegExp.input¦RegExp.lastMatch»;
+S > n: X.«includes¦startsWith¦endsWith¦indexOf¦lastIndexOf»(%text«¦, %int»)
+S > n: %string.«includes¦startsWith¦endsWith¦indexOf¦lastIndexOf»(X)
+S > n: «X.length¦X.codePointAt(n)¦X.isWellFormed()¦Buffer.byteLength(X«¦, "latin1"¦, v»)¦path.isAbsolute(X)¦X === u¦X < w¦+X»
+S > n: let Y = 0; switch (X) { case "ab": case "nothing": Y = 1; break; case "length": case "some/path/to a.file": case "12": Y = 2; }
+R > ?: «X.test(%string)¦X.exec(%string)¦%string.«match(X)¦split(X)¦replace(X, w)¦replace(X, %callback)¦replaceAll(X, "")»¦X.source»
+
+# The value itself gets something that a later step may call.
+%hook = «toString¦valueOf¦toJSON¦join¦exec¦m¦push¦map¦has¦get¦slice¦next¦call»
+%symbol = Symbol.«toPrimitive¦iterator¦isConcatSpreadable¦replace¦match¦hasInstance»
+[hook]
+AOMTFGR =: «¦¦if (late)» X«.%hook = «spy¦spy¦1¦undefined»¦[«key¦name»] = «spy¦spyIterator¦v¦parents[i & 3]»¦[%symbol] = «spy¦spyIterator¦true¦null»¦.__proto__ = «parents[i & 3]¦null»¦.constructor = «{ [Symbol.species]: Species }¦undefined»¦.z = «1¦X¦p»»;
+AOMTFR =: Object.«assign(X, { %hook: spy })¦setPrototypeOf(X, parents[i & 3])¦defineProperty(X, «0¦"a"», { get: spy })¦freeze(X)»;
+A =: «X.length = «0¦3¦40»¦delete X[0]¦X[«5¦n¦-1¦2000»] = «1¦X[0]»¦X.push(«p¦X¦0.5¦{{#, }}»)¦X.unshift(X[0]), X.shift()¦X.splice(1, 0, {{#, }})»;
+O =: «delete X.«b¦a»¦X.b = 1; delete X.b¦{{X.k# = #; }}¦for (let _k = 0; _k < %many; _k++) X[«_k¦"k" + _k»] = 1¦X[w] = 1¦X.b++»;
+MTK =: «X.delete("b")¦X.clear()¦for (let _k = 0; _k < %many; _k++) X.add ? X.add(_k) : X.set(_k, 1), X.delete(_k - 1)»;
+R =: X.lastIndex = «n¦v¦p¦s + t¦[1]¦{ valueOf: spy }»;
+> O: { a: X, «%hook: spy¦toString: spy¦valueOf: spy¦toJSON: spy¦«toString¦valueOf¦toJSON»() { return this.a; }¦[key]: «spy¦spyIterator»¦[%symbol]: «spy¦spyIterator»¦get b() { return keep(this); }¦set z(x) { keep(this); }¦__proto__: parents[i & 3]¦...{ %hook: spy }¦...{}, %hook: spy¦length: «1¦X¦{ valueOf: spy }», 0: X» }
+> O: class _C { a; constructor(x) { this.a = x; } «%hook¦toString¦toJSON¦[%symbol]¦get b¦get length¦get 0»() { keep(«this¦this.a»); } } @ new _C(X)
+
+[operate]
+> ?: X «+¦+¦-¦*¦|¦<¦>=¦==¦!=¦===¦in¦instanceof» (%any)
+> ?: (%any) «+¦+¦-¦<¦==¦===¦in¦instanceof» X
+> ?: «+X¦-X¦~X¦!X¦typeof X¦´§{X}´¦´§{X}:§{v}´¦X + ""¦[...X]¦{ ...X }¦{ [X]: 1 }¦X.b¦X.length¦X[«key¦name¦n¦v¦p»]¦X()¦X.m(%any)¦X.%hook(%any)¦X[name](%any)¦X.nothing()¦new X()¦X.prototype¦delete X[key]»
+> ?: %olds @ «_object¦_array¦p¦({ a: 1 })¦u¦v»[X]
+> ?: %olds @ const Y = «_object¦p¦{}¦[]¦new Uint8Array(1)¦/a/g¦function () {}»; «Y[X] = 1¦delete Y[X]¦X in Y¦Y[«key¦name¦0»] = X¦Y.«length¦lastIndex¦__proto__¦prototype¦caller» = X»;
+> ?: let Y; «[Y] = X¦[, ...Y] = X¦[] = X¦({ ...Y } = X)¦({ [X]: Y } = p)¦for (Y in X);¦for (Y of X) break¦for ([Y] of X) break¦Y = X; Y++¦for (const _e of X) throw _e»;
+> ?: class _C { «static [Symbol.hasInstance](x) { return keep(x); }¦» } @ X instanceof _C
+> ?: let Y; try { «X()¦X.b.c¦[...X]¦null[X]¦1 in X¦new Map([X])¦JSON.stringify([X, 1n])¦[1].map(X)¦path.join(X)¦Buffer.byteLength(X)¦u.includes(X)»; } catch (e) { Y = e; }
+> ?: «String¦Object¦Boolean¦Array.from¦Array.isArray¦Object.«keys¦values¦entries¦fromEntries¦getOwnPropertySymbols»¦Reflect.ownKeys¦JSON.stringify¦JSON.stringify¦new «Set¦Map¦Array»»(«X¦X¦X¦[X]¦[[X, X]]¦{ a: X }¦{ length: X }»)
+> ?: Object.«hasOwn¦is»(«X, %any¦%any, X»)
+> ?: JSON.stringify(«X, «v¦null¦spy¦["a"]», «v¦2»¦[p, X]¦[X, new Date(0)]¦[1], X»)
+> ?: %olds @ «_map¦new Map()¦p».«get(X)¦has(X)¦delete(X)¦set(X, 1)»
+> ?: %olds @ «_set¦new Set()¦p».«has¦delete¦add»(X)
+> ?: %olds @ %array.«includes(X)¦indexOf(X)¦at(X)¦slice(X)¦join(X)¦flat(X)¦%walk(X)¦%walk(%callback, X)¦reduce(%callback, X)¦flatMap(() => X)¦concat(X)»
+> ?: %olds @ «_pattern¦re¦%literal¦p».«test¦exec»(X)
+> ?: «[X, X]¦[X, 1]¦[[X], u]¦[X, p]».«join()¦join(v)¦sort()¦flat()¦indexOf(v)¦toString()»
+> ?: [2, 1].sort(() => X)
+A > ?: X.«%walk¦%walk¦reduce»(%callback«¦¦, %any»)
+A > ?: X.«at¦slice¦splice¦includes¦indexOf¦join¦flat¦push¦unshift»(«¦%any¦%any¦%any, %any¦%int, %int, %any»)
+A > ?: X.%walk((x, k) => («X.pop()¦X.shift()¦X.length = 0¦k || X.push({{#, }})¦X.z = 1¦delete X[1]¦X.reverse()», «x¦0»))
+ATGMS > ?: Array.from(X, %callback«¦, %any»)
+MKT > ?: X.«has(%any)¦delete(%any)¦forEach(%callback)¦keys()¦values()¦size»
+G > ?: X.«next()¦next(%any)¦return?.(1)¦map(x => x)¦toArray()»

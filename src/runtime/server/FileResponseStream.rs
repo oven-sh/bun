@@ -101,10 +101,23 @@ impl StreamFd {
     pub(crate) fn get(&self) -> Fd {
         self.0.fd()
     }
+
+    /// `None` if it is borrowed.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn into_file(mut self) -> Option<File> {
+        match core::mem::take(&mut self.0) {
+            MaybeOwnedFile::Owned(file) => Some(file),
+            _ => None,
+        }
+    }
 }
 
 impl From<File> for StreamFd {
     fn from(file: File) -> Self {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if bun_jsc::event_loop::Bun__StaticTier__isRunning() {
+            sys::uncollected::note(file.fd());
+        }
         Self(file.into())
     }
 }
@@ -115,6 +128,14 @@ impl Drop for StreamFd {
             Closer::close(file);
         }
     }
+}
+
+/// What is left to send once a route has written the head.
+pub(crate) struct FileBody {
+    pub fd: StreamFd,
+    pub file_type: FileType,
+    pub offset: u64,
+    pub length: Option<u64>,
 }
 
 pub(crate) struct StartOptions {

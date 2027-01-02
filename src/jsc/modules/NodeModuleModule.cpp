@@ -28,6 +28,7 @@
 #include "JSCommonJSExtensions.h"
 
 #include "PathInlines.h"
+#include "BunStaticTierLikeness.h"
 #include "ZigGlobalObject.h"
 #include "headers.h"
 #include "ErrorCode.h"
@@ -823,6 +824,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRunMain, (JSGlobalObject * globalObject, JSC:
 
     auto* promise = JSC::loadAndEvaluateModule(globalObject, key.string(), nullptr, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
+    promise = Bun__StaticTier__continueEntry(globalObject, key.string(), promise);
     Bun__VirtualMachine__setOverrideModuleRunMainPromise(defaultGlobalObject(globalObject)->bunVM(), promise);
 
     return JSC::JSValue::encode(JSC::jsUndefined());

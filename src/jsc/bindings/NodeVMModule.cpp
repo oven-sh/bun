@@ -1,4 +1,5 @@
 #include "NodeVMModule.h"
+#include "BunStaticTierLikeness.h"
 #include "BunClientData.h"
 #include "CodeGenerationFromStrings.h"
 #include "NodeVMSourceTextModule.h"
@@ -92,6 +93,11 @@ JSValue NodeVMModule::evaluate(JSGlobalObject* globalObject, uint32_t timeout, b
         else
             ERR::INVALID_ARG_VALUE(scope, globalObject, "options.breakOnSigint"_s, jsBoolean(true), reason);
         return {};
+    }
+
+    if (timeout || breakOnSigint) {
+        Bun__StaticTier__expectRealms(!!timeout);
+        RETURN_IF_EXCEPTION(scope, {});
     }
 
     std::optional<Seconds> timeoutSeconds = timeout ? std::optional { Seconds::fromMilliseconds(timeout) } : std::nullopt;

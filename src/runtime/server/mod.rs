@@ -49,6 +49,9 @@ use route_list::ServerRouteList;
 
 mod node_http_headers;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) mod static_tier;
+
 #[path = "RangeRequest.rs"]
 pub(crate) mod range_request;
 pub(crate) use range_request as RangeRequest;
@@ -417,11 +420,33 @@ impl<'a> DispatchedRequest<'a> {
             }
         };
         let this = Self(request.wrap_for_route(heap, params));
-        let response_value = (ServerRouteList::handler(list, heap, index).to_js())
-            .call(global, server_js, &[this.to_js(), server_js])
-            .unwrap_or_else(|err| global.take_exception(err));
+        let handler = ServerRouteList::handler(list, heap, index).to_js();
+        let response_value = this.call(handler, global, server_js);
         (this, response_value)
     }
+
+    /// The result is only good for `RequestContext::respond`, which passes it to [`take_result`].
+    fn call(&self, handler: JSValue, global: &jsc::JSGlobalObject, server_js: JSValue) -> JSValue {
+        Bun__StaticTier__expectHandler(handler);
+        let result = handler.call(global, server_js, &[self.to_js(), server_js]);
+        Bun__StaticTier__expectHandler(JSValue::UNDEFINED);
+        result.unwrap_or_else(|err| global.take_exception(err))
+    }
+}
+
+unsafe extern "C" {
+    safe fn Bun__StaticTier__expectHandler(handler: JSValue);
+    safe fn Bun__StaticTier__takeResult(given: JSValue, subscribes: bool) -> JSValue;
+}
+
+/// A handler of the static tier keeps its promise until the microtasks have run. See `results` in its runtime/host.js.
+/// `subscribes`: the caller is about to add its reactions if that is still pending.
+fn take_result(global: &jsc::JSGlobalObject, given: JSValue, subscribes: bool) -> JSValue {
+    if given.is_empty() {
+        return given;
+    }
+    jsc::from_js_host_call(global, || Bun__StaticTier__takeResult(given, subscribes))
+        .unwrap_or_else(|err| global.take_exception(err))
 }
 
 impl Drop for DispatchedRequest<'_> {
@@ -956,10 +981,12 @@ impl<const SSL: bool> NewServer<SSL> {
         });
     }
 
-    /// uWS filter. `+2`: accepted, before any TLS handshake. `-2`: closed, handed to another owner (a WebSocket, the socket of 'connect' / 'upgrade'), or only lingering. `-3`: a node:http connection becomes idle (it doesn't read and has nothing to send). `+3`: it has bytes to send or reads again. `-4`: it closes idle.
+    /// uWS filter. `+2`: accepted, before any TLS handshake. `-2`: closed, handed to another owner (a WebSocket, the socket of 'connect' / 'upgrade'), or only lingering. `-3`: a node:http connection becomes idle (it doesn't read and has nothing to send). `+3`: it has bytes to send or reads again. `-4`: it closes idle. `0`: a question of the static tier.
     fn on_connection_filter(&self, _socket: *mut uws_sys::us_socket_t, opened: i32) {
         let connections = &self.active_connection_count;
         match opened {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            0 => return static_tier::answer_is_held(self.poll_ref.is_active()),
             2 => {
                 connections.set(connections.get().saturating_add(1));
                 return;
@@ -1995,6 +2022,8 @@ impl<const SSL: bool> NewServer<SSL> {
                     Address::Unix(unix.as_zstr().as_bytes())
                 }
             };
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let addr = static_tier::lent_socket(addr).unwrap_or(addr);
             (addr, cfg.http1 || cfg.http2, cfg.get_usockets_options())
         };
         let listen = || {

@@ -1,0 +1,142 @@
+# The forms of kernels.ts. A capital is an expression, and "$i" a variable that stays the same in a form, of these types:
+# I an integer, D a number, X an index, S a string, B a test, R a record, L a list of integers, Q one of records, T a typed array, M a map, F a function, V any.
+# Z is a statement, H may change the operands, "#" tells nested variables apart, and «a|b» is a choice, in which "or" stands for a bar.
+# The profile sees one of the "usual" values, and "make" makes a record.
+
+[I constants]
+0 ¦ 0 ¦ 1 ¦ 1 ¦ 2 ¦ 3 ¦ -1 ¦ -2 ¦ 7 ¦ 31 ¦ 32 ¦ 97 ¦ 255 ¦ 65536 ¦ 2147483647 ¦ -2147483648 ¦ 4294967295 ¦ 4294967296 ¦ 9007199254740991
+[I usual]
+1 ¦ n & 1 ¦ n % 5 ¦ n + 1 ¦ (n & 7) - 3 ¦ n * 40503 >>> 0
+[I near]
+0 ¦ 1 ¦ -1 ¦ 2 ¦ 3 ¦ 4 ¦ -4 ¦ 31 ¦ 32 ¦ 128 ¦ 256 ¦ 65536 ¦ 94906267 ¦ 1073741824 ¦ 2147483647 ¦ -2147483648 ¦ ~zero >>> 0 ¦ (1 + zero) << 31 >>> 0
+[I odd]
+-0 ¦ -0 ¦ 0.5 ¦ -1.5 ¦ NaN ¦ Infinity ¦ 2147483648 ¦ -2147483649 ¦ 4294967296 ¦ 4294967297 ¦ 9007199254740991 ¦ -9007199254740992 ¦ 2 ** 63 ¦ -1e21 ¦ 5e-324
+[I forms]
+I «+|+|-|-|*|*|%|%» I ¦ I «+|-|*|%» I ¦ D «&|or|^|<<|>>|>>>» I ¦ I «&|or|^|<<|>>|>>>» I ¦ D «or|>>>» 0 ¦ «-|~|+|~~»I ¦ $i«++|--» ¦ «++|--»$i ¦ $i «=|+=|-=|*=|%=|>>>=|<<=» I ¦ +B ¦ I / I | 0 ¦ $i * $i ¦ $i - $i
+Math.«floor|ceil|round|trunc|sign|clz32»(D) ¦ Math.«abs|floor|sign»(I) ¦ Math.«min|max|imul»(I, I) ¦ Math.«min|max»(I, I, I) ¦ Math.«min|max»(...L) ¦ R.x ¦ R.x ¦ R?.x ¦ $r.x«++|--» ¦ $r.x «=|+=|*=» I ¦ $r.x + (H, $r.x) ¦ R.m(I) ¦ R.g
+L[X] ¦ L[I] ¦ L[X] ?? I ¦ $l[$l.length - «0|1|2»] ¦ $l[$x] + (H, $l[$x]) ¦ «L|S|Q|T».length ¦ $l.length - (H, $l.length) ¦ L.«pop|shift»() ¦ L.«push|unshift»(I) ¦ L.push(I, I) ¦ L.at(X) ¦ L.«indexOf|lastIndexOf»(I) ¦ $l[X] «=|+=» I
+T[X] ¦ T[I] ¦ $t[$x] + (H, $t[$x]) ¦ $t[X] «=|+=» D ¦ $t[X]++ ¦ S.«charCodeAt|codePointAt»(X) ¦ S.charCodeAt(I) ¦ S.indexOf(S«|, X») ¦ M.size ¦ M.get(«I|S») ¦ Object.«keys|values|entries»(R).length ¦ F(I) ¦ F(I, I) ¦ F() ¦ F.call(R, I) ¦ F(...L) ¦ F.apply(R, L)
+L.reduce((t#, i#) => t# + I«|, 0») ¦ L.«find|findIndex|findLast|findLastIndex»((i#, x#) => B) ¦ (i# => I)(I) ¦ ((i#, d# = D) => I)(I«|, D|, undefined») ¦ ((...l#) => I)(«|I|I, I|I, I, I, I, I») ¦ (function () { return arguments«.length|[0]|[1]|[4]»; })(I«|, I»)
+[D constants]
+0.5 ¦ -0 ¦ NaN ¦ -1.5 ¦ Infinity ¦ 1e21 ¦ 2147483647.5 ¦ 0 ¦ 1
+[D usual]
+n + 0.5 ¦ n / 4 ¦ n ¦ 1e12 + n
+[D near]
+0 ¦ -0 ¦ 1 ¦ 0.5 ¦ -0.5 ¦ 2.5 ¦ 0.49999999999999994 ¦ NaN ¦ -NaN ¦ zero / zero ¦ Infinity ¦ -Infinity ¦ 2147483648 ¦ -2147483648.5 ¦ 4294967296.5 ¦ 2 ** 52 + 1 ¦ 2 ** 53 ¦ 2 ** 63 ¦ -(2 ** 63) ¦ 2 ** 64 + 4096 ¦ 5e-324
+[D odd]
+"1" ¦ undefined ¦ null ¦ true ¦ new Float64Array(new Int32Array([-1, -1]).buffer)[0]
+[D forms]
+I ¦ I ¦ D «+|-|*|/|%» D ¦ I / I ¦ -D ¦ $d «=|+=|*=» D ¦ $d++ ¦ Math.«abs|sqrt|fround»(D) ¦ Math.«min|max»(D, D) ¦ R.y ¦ $r.y «=|+=» D ¦ +S ¦ Number(«D|S|B») ¦ T[X]
+[X constants]
+0 ¦ 0 ¦ 1 ¦ 2 ¦ 3 ¦ -1
+[X usual]
+0 ¦ 1 ¦ n & 1 ¦ n % 3 ¦ n % 5
+[X near]
+0 ¦ 1 ¦ 2 ¦ 3 ¦ 4 ¦ 5 ¦ 9 ¦ -1 ¦ -3 ¦ -4
+[X odd]
+-0 ¦ 0.5 ¦ 1.5 ¦ -0.5 ¦ NaN ¦ "1" ¦ undefined ¦ null ¦ true
+[X forms]
+$x ¦ X «+|-» 1 ¦ I & 3 ¦ I % 4 ¦ «L|S».length - 1 & 7
+[S constants]
+"" ¦ "a" ¦ "ab" ¦ "b" ¦ "x" ¦ "abc" ¦ "abcde" ¦ "\u0101"
+[S usual]
+"ab" ¦ "abc" + none ¦ n & 1 ? "a" : "ab" ¦ "ab" + (n & 3) ¦ "x" ¦ "a\u0101b"
+[S near]
+"" ¦ none ¦ "a" ¦ "ab" ¦ "-ab".slice(1 + zero) ¦ "\u0101ab".slice(1 + zero) ¦ "a" + none + "bcde" ¦ "abcdf" ¦ "x" ¦ "y" ¦ "1" ¦ " a " ¦ "\xe9" ¦ "\u0161" ¦ "\u{10061}b" ¦ "a\ud800" ¦ "ab".repeat(20) + none + "c".repeat(30) ¦ "a\0"
+[S odd]
+undefined ¦ null ¦ 1 ¦ Object("ab") ¦ ["a", "b"]
+[S forms]
+S + «S|I|D|B» ¦ «I|D» + S ¦ `${«I|D|S|B»}«|-»${S}` ¦ String(«I|D|B|S») ¦ typeof V ¦ R.s ¦ $r.s = S.slice(0, 9) ¦ $s = S.slice(0, 9) ¦ S[«X|I»] ¦ S.«at|charAt»(X) ¦ S.«slice|substring»(X«|, X») ¦ S.«trim|toUpperCase»() ¦ L.join(«|""») ¦ String.fromCharCode(I)
+JSON.stringify(«R|L») ¦ Object.keys(R).join() ¦ S.replace(/a/«|g», "c")
+[B constants]
+true ¦ false
+[B usual]
+true ¦ false ¦ n % 2 > 0 ¦ n % 50 > 0
+[B near]
+true ¦ false
+[B odd]
+undefined ¦ null ¦ 0 ¦ -0 ¦ 1 ¦ NaN ¦ "" ¦ none ¦ "a" ¦ {} ¦ 0n
+[B forms]
+I «<|<=|>|>=|===|!==|==» I ¦ I «<|<=|>|>=|===|!==» I ¦ D «<|<=|>|>=|===|!==» D ¦ !(D «<|>=» D) ¦ $i «>|>=» I && $i «<|<=» I ¦ $x >= 0 && $x «<|<=» L.length ¦ $d «===|!==» $d ¦ ($d | 0) === $d ¦ S «===|!==|==|<» S ¦ $s[X] === "«a|b|\u0101»"
+«!|!!»V ¦ «!|!!»V ¦ B «&&|oror» B ¦ V «===|!==» V ¦ V «==|!=|===» «null|undefined» ¦ V === «true|false|0|1|""|"ab"» ¦ typeof V «===|!==» "«number|string|object|function|undefined|boolean»" ¦ Object.is(«D, D|V, V») ¦ Array.isArray(V)
+Number.«isInteger|isSafeInteger|isFinite|isNaN»(«D|V») ¦ R.b ¦ $r.b = B ¦ R === R ¦ «"x"|"z"|"m"|S» in R ¦ X in L ¦ Object.hasOwn(R, «"x"|"z"|S») ¦ «R|V» instanceof «Base§|Heir§|Array|Object» ¦ S.«startsWith|endsWith|includes»(S) ¦ L.includes(D) ¦ M.«has|delete»(«I|S|D»)
+L.«some|every»((i#, x#) => B) ¦ Q.some(r# => B) ¦ [«I, I|S, S»].includes(V) ¦ /«a|^b»/.test(S) ¦ S.trim() === ""
+[R usual]
+make(n, 0.5, "a", true, null) ¦ make(1, n, "ab" + none, n % 2 > 0, make(2, 1, "", false, null)) ¦ make(n & 3, n + 0.5, "b", false, undefined) ¦ n & 1 ? make(1, 2, "a", true, null) : new Heir§(2, 1.5, "b", false, null) ¦ kept§
+[R near]
+make(~I, 0.5, "a", true, null) ¦ make(~I, ~D, ~S, ~B, null) ¦ make(1, ~D, "a", false, make(~I, 1, ~S, true, null)) ¦ make(~V, 1, "a", ~V, null) ¦ make(1, ~V, ~V, true, ~V) ¦ make() ¦ kept§
+[R odd]
+new «Base§|Heir§»(3, 4, "c", true, null) ¦ { y: 1, x: 2, s: "d", b: true, n: null } ¦ { x: 1 } ¦ Object.create(make(5, 6, "e", true, null)) ¦ { ...make(5, 6, "e", true, null) } ¦ new Proxy(make(5, 6, "e", true, null), {}) ¦ null ¦ undefined
+(o => (~CHANGE, o))(make(7, 8, "f", true, null)) ¦ (o => (~CHANGE, o))(make(7, 8, "f", true, null)) ¦ (o => (~CHANGE, o))(make(7, 8, "f", true, null)) ¦ { get x() { return hook§(), 9; }, set x(_) { hook§(); }, y: 1, s: "g" }
+[R changes]
+o.x = ~I ¦ o.«x|y|s|b|n|z» = ~V ¦ o["«x|y|s|b»" + none] = ~V ¦ delete o.«x|y|s|n» ¦ o.p = o.q = o.t = o.u = o.z = o.x = 3 ¦ Object.«freeze|seal|preventExtensions»(o) ¦ Object.assign(o, { x: ~V, b: ~V }) ¦ o[0] = 1 ¦ o.m = i => 77
+Object.defineProperty(o, "«x|y|z|g»", { «get: () => 11, set() {}|value: 12.5, writable: false», enumerable: true }) ¦ Object.setPrototypeOf(o, «null|{ z: 13, g: 14, m: () => 15 }|Heir§.prototype») ¦ Reflect.set(o, "x", ~V) ¦ Object.create(o).x ¦ new WeakSet().add(o)
+[R forms]
+$r ¦ make(I, D, S.slice(0, 9), B, null) ¦ make(I, D, "a", B, R) ¦ R.n ?? R ¦ $r = R ¦ Q[X] ?? R ¦ Q.«at(-1)|pop()|find(r# => B)» ?? R ¦ { ...R«|, x: I|, z: I|, ...R» } ¦ { x: I, ...R } ¦ { x: I, y: D } ¦ new «Base§|Heir§»(I, D, "a", B, null) ¦ kept§ ¦ (r# => R)(R) ¦ Object.assign(«{}|R», R)
+[L usual]
+[1, 2, 3] ¦ [n, 97, n & 3, 0] ¦ [0.5, n, 2] ¦ n & 1 ? [] : [n] ¦ Array(3).fill(n) ¦ [4, 5, 6, 7, 8].slice(n & 1)
+[L near]
+[] ¦ [~I] ¦ [~I, ~I] ¦ [~I, 2, ~I] ¦ [1, 2, 3, 4, 5, 6, 7, 8, 9] ¦ [1, , 3] ¦ Array(2) ¦ [1, ~V, 3]
+[L odd]
+(o => (~CHANGE, o))([1, 2, 3]) ¦ (o => (~CHANGE, o))([1, 2, 3]) ¦ (o => (~CHANGE, o))([1, , 3]) ¦ Uint8Array.of(1, 2) ¦ "ab" ¦ { 0: 1, length: 1 } ¦ (class extends Array {}).of(1, 2) ¦ new Proxy([1, 2], {}) ¦ new Set([1, 2]) ¦ null ¦ Object.assign([1, 2], { «push|pop|map|slice|at|includes|some»: () => 17 })
+[L changes]
+o.length = «0|1|5» ¦ o.«pop|shift|reverse»() ¦ o.push(4, 5, 6, 7, 8, 9, 10, 11, 12) ¦ o[«0|1|2|6»] = ~V ¦ delete o[«0|1|2»] ¦ Object.«freeze|preventExtensions»(o) ¦ Object.defineProperty(o, 1, { get: () => (hook§(), 16) })
+Object.setPrototypeOf(o, [18, 19, 20, 21, 22])
+[L forms]
+$l ¦ [I, I«|, I»] ¦ [...L, I].slice(-5) ¦ L.slice(«|X|X, X») ¦ L.map((i#, x#) => I) ¦ L.filter((i#, x#) => B) ¦ L.slice(0, 4).«concat(I)|flatMap(i# => B ? [I] : [])» ¦ Q.map(r# => I) ¦ $l = L ¦ [...M.values()] ¦ L.splice(X, 1) ¦ Array.from(T)
+[Q usual]
+[make(n, 0.5, "a", true, null), make(2, 1.5, "b", false, null)] ¦ [kept§]
+[Q near]
+[] ¦ [~R] ¦ [~R, ~R] ¦ [kept§, ~R, kept§]
+[Q odd]
+[, kept§] ¦ [kept§, ~V]
+[Q changes]
+o.length = 0 ¦ o[«0|1»] = ~R ¦ o[1].x = ~V ¦ delete o[0].x
+[Q forms]
+$q ¦ [R, R] ¦ Q.filter(r# => B) ¦ Q.map(r# => R) ¦ L.map(i# => R)
+[T usual]
+«Uint8|Uint8|Int8|Uint8Clamped|Uint16|Int16|Int32|Uint32|Float32|Float64»Array.of(n, 97, -3)
+[T near]
+new «Uint8|Int8|Uint8Clamped|Uint16|Int16|Int32|Uint32|Float32|Float64»Array([-1, 200, 2.5, 2 ** 31])«||.subarray(1)|.subarray(1, 3)|.subarray(4)»
+[T odd]
+[1, 2, 3] ¦ new Float«32|64»Array(new Int32Array(4).fill(-1).buffer) ¦ undefined
+[T changes]
+o.fill(9) ¦ new Uint8Array(o.buffer).fill(1)
+[T forms]
+$t ¦ $t ¦ $t = T ¦ T.subarray(X)
+[M usual]
+new Map([[1, n], ["ab", 2]]) ¦ new Map()
+[M near]
+new Map() ¦ new Map([[~I, ~I], [~S, 1], [~D, 2]])
+[M odd]
+new (class extends Map { get() { return 23; } get size() { return 24; } })() ¦ new Set([1]) ¦ Object.assign(new Map(), { «has|get»: () => 25 }) ¦ undefined
+[M changes]
+o.clear() ¦ o.delete(1) ¦ o.set(1, ~V).set(5, 5)
+[M forms]
+$m ¦ $m ¦ M.set(«X|"ab"», I) ¦ new Map(M)
+[F usual]
+first§ ¦ closure§(n) ¦ i => i + 1 ¦ n & 1 ? first§ : closure§(1) ¦ Math.abs
+[F near]
+first§ ¦ closure§(~I) ¦ (i, j) => j ¦ () => ~I ¦ i => (hook§(), i) ¦ (...l) => l.length ¦ function () { return this?.x; }
+[F odd]
+first§.bind(null, 3) ¦ Math.max ¦ () => { throw 1; } ¦ undefined ¦ class {} ¦ () => ~V
+[F forms]
+$f ¦ first§ ¦ closure§(I) ¦ i# => I ¦ $f = F
+[V near]
+undefined ¦ null ¦ true ¦ false ¦ 0 ¦ -0 ¦ 1 ¦ 1.5 ¦ NaN ¦ 2147483648 ¦ "" ¦ "1" ¦ "a" + none ¦ 1n ¦ [] ¦ {} ¦ { valueOf: () => (hook§(), 1), toString: () => (hook§(), "1") }
+
+[Z forms]
+say(V); ¦ say(V); ¦ say(V); ¦ say(«I|D|B|S»); ¦ say(I); ¦ H; ¦ $i = I; ¦ $d = D; ¦ $r.«x = I|y = D|b = B|z = I|s = S.slice(0, 9)»; ¦ $l[X] = I; ¦ $t[X] = D; ¦ $l.length = X; ¦ $r[«"x"|"y"|$s»] = I; ¦ kept§ = make(I | 0, +D, "k", !B, null); ¦ say($r[S]);
+# No hook does this: as the README says, such a method may be read after its arguments.
+if (late && B) «$l.push|$l.pop|$l.map|$l.at|$l.includes|$m.get» = () => 17;
+if (B) Z ¦ if («B|V») { Z } else { Z } ¦ if (B) return V; ¦ if (B) throw 1; ¦ { «let|const» «i# = I|d# = D|r# = R|l# = L|s# = S|b# = B|f# = F»; Z Z } ¦ { let i#; if (B) i# = I; Z } ¦ try { Z Z } «catch|finally» { Z }
+switch (I) { case «0|-1»: Z case 1: Z break; case «2|97|"1"»: case 3: say(3); break; default: Z } ¦ switch («S|typeof V») { case "a": case "number": Z break; case "ab": case "": Z case "x": say(1); break; default: Z }
+{ const { x: i#«| = I», y: d# } = R; Z } ¦ { const { «x|y»: i#, ...r# } = R; Z } ¦ { const [i#, d#«| = D»] = L; Z } ¦ [$i, $d] = [I, D]; ¦ { say($r.x); Z say($r.x); say($r.«y|s|b|z»); } ¦ { say($l[$x]); Z say($l[$x]); }
+{ $r.x = I; Z say($r.x); } ¦ { $l[$x] = I; Z say($l[$x]); } ¦ if ($x «<|<=» $l.length) { Z say($l[$x«| + 1| - 1»]); } ¦ if (typeof $i === "number") { Z say($i + 1); } ¦ if ($r«| != null| !== undefined| !== null») { Z say($r.x); }
+for (let x# = X, g = 0; x# «<|<|<=|!==» $l.length && g++ < 12; x#«++|++| += 2») { say($l[x#]); Z } ¦ for (let x# = $l.length - «0|1», g = 0; x# «>|>=» X && g++ < 12; x#--) { $i «+=|^=|*=» $l[x#]; Z }
+for (let x# = X; x# < $l.length; x#++) $i «+=|^=|-=» $l[x#«| + 1| - 1»]; ¦ for (let x# = X; x# «<|<=» $t.length; x#++) «$d += $t[x#]|$t[x#] = $d * x#|$i = ($i * 31 + $t[x#]) or 0»;
+{ let k = «X|I», g = 0; while (g++ < 12 && «$s.charCodeAt(k) !== 98|$s[k] !== "b"|$l[k] !== 3|$t[k] !== 97») k«++|--| += $x| += $i| *= 2»; say(k); } ¦ for (let x# = X; x# < $s.length && x# < 9; x#++) { const i# = $s.charCodeAt(x#); if (i# === 97) «continue|break|x#++»; Z }
+for (let i# = I, g = 0; i# «<|<=|>|!==» I && g++ < 5; i#«++|--| += I| *= I| += i#») { say(i#); Z } ¦ { $i = +$i; for (let g = 0; g < «3|40|70»; g++) $i «+= $i|*= 3|-= 2147483647|= $i * $i + 1|+= $i - 1»; } ¦ { let i# = I | 0; for (let g = 0; g < 70; g++) i# «+= i#|= i# + i# + 1|-= ~i#|*= -2»; say(i#); }
+{ let g = 0; for (const «i# of L|r# of Q|s# of S|d# of T|[, i#] of M|i# of M.values()|[x#, i#] of L.entries()|s# in R|s# of Object.keys(R)») { if (g++ > 8) break; Z } } ¦ for (const k in $r) { say($r[k]); H; } ¦ for (const [k, v] of Object.entries(R)) { say(v); H; }
+((first, g) => { let go; if (first) go = «true|false|1|null|B»; else go = «B|B|true»; while («go|go|go oror g < 1|go && g < 9|go ?? g < 1») { Z if (g++ > 2) go = «false|0»; else go = «B|true|null»; } })(«true|false|B», 0); ¦ { let g = 0, go = B «&&|oror» B; while (go«| oror g < 1») { Z go = g++ < 2 && B; } }
+L.slice(0, 5).forEach((i#, x#) => { Z }); ¦ for (let r# = R, g = 0; r# && g++ < 4; r# = r#.n) Z ¦ for (const i# of (function* () { let e = D; yield I; yield e + I; })()) Z ¦ (() => { Z Z })();

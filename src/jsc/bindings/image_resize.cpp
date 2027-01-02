@@ -483,14 +483,14 @@ constexpr size_t alignUp(size_t n, size_t a) { return (n + a - 1) & ~(a - 1); }
 struct ScratchLayout {
     size_t wsx, wsy;
     size_t off_xs, off_ys, off_xw, off_yw, total;
-    ScratchLayout(size_t src_w, size_t src_h, size_t dst_w, size_t dst_h, int kind)
+    ScratchLayout(size_t src_w, size_t src_h, size_t dst_w, size_t dst_h, int kind, bool in_place)
     {
         const double xs = static_cast<double>(dst_w) / src_w;
         const double ys = static_cast<double>(dst_h) / src_h;
         // 256 mirrors buildWeights' support cap (see comment there).
         wsx = std::min<size_t>(256, static_cast<size_t>(std::ceil(radius(kind) / (xs < 1.0 ? xs : 1.0))) * 2 + 2);
         wsy = std::min<size_t>(256, static_cast<size_t>(std::ceil(radius(kind) / (ys < 1.0 ? ys : 1.0))) * 2 + 2);
-        const size_t tmp_sz = dst_w * src_h * 4;
+        const size_t tmp_sz = dst_w * (in_place ? std::min(wsy, dst_h) : src_h) * 4;
         off_xs = alignUp(tmp_sz, alignof(Span));
         off_ys = off_xs + sizeof(Span) * dst_w;
         off_xw = alignUp(off_ys + sizeof(Span) * dst_h, alignof(int16_t));
@@ -505,20 +505,22 @@ extern "C" {
 
 // How many bytes of scratch the resize needs. The caller allocates this
 // alongside the output in ONE allocation — zero mallocs in this TU.
-size_t bun_image_resize_scratch_size(int32_t src_w, int32_t src_h, int32_t dst_w, int32_t dst_h, int32_t filter_kind)
+size_t bun_image_resize_scratch_size(int32_t src_w, int32_t src_h, int32_t dst_w, int32_t dst_h, int32_t filter_kind, bool in_place)
 {
     if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return 0;
-    return ScratchLayout(src_w, src_h, dst_w, dst_h, filter_kind).total;
+    return ScratchLayout(src_w, src_h, dst_w, dst_h, filter_kind, in_place).total;
 }
 
 // Resize RGBA8. `scratch` must be at least `bun_image_resize_scratch_size(...)`
 // bytes; partitioned into tmp | xspans | yspans | xw | yw. Returns 0 on
-// success, -1 on bad dimensions.
+// success, -1 on bad dimensions. dst may be src if neither side grows.
 int bun_image_resize_rgba8(const uint8_t* src, int32_t src_w, int32_t src_h,
     uint8_t* dst, int32_t dst_w, int32_t dst_h, int32_t filter_kind, uint8_t* scratch)
 {
     if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 || !scratch) return -1;
-    const ScratchLayout L(src_w, src_h, dst_w, dst_h, filter_kind);
+    const bool in_place = src == dst;
+    if (in_place && (dst_w > src_w || dst_h > src_h)) return -1;
+    const ScratchLayout L(src_w, src_h, dst_w, dst_h, filter_kind, in_place);
     auto* tmp = scratch;
     auto* xspans = reinterpret_cast<Span*>(scratch + L.off_xs);
     auto* yspans = reinterpret_cast<Span*>(scratch + L.off_ys);
@@ -527,6 +529,21 @@ int bun_image_resize_rgba8(const uint8_t* src, int32_t src_w, int32_t src_h,
 
     buildWeights(filter_kind, src_w, dst_w, xspans, xw, static_cast<int32_t>(L.wsx));
     buildWeights(filter_kind, src_h, dst_h, yspans, yw, static_cast<int32_t>(L.wsy));
+
+    if (in_place) {
+        const size_t row = static_cast<size_t>(dst_w) * 4, rows = dst_h;
+        for (size_t y = 0; y < static_cast<size_t>(src_h); y++) {
+            BUN_HWY_DISPATCH(HorizPass)(src + y * src_w * 4, src_w, 1, tmp, dst_w, xspans, xw, L.wsx);
+            std::memcpy(dst + y * row, tmp, row);
+        }
+        // The span of row y starts after row y - wsy, so each result waits that long in a ring.
+        for (size_t y = 0; y < rows + L.wsy; y++) {
+            const size_t slot = y % L.wsy * row;
+            if (y >= L.wsy) std::memcpy(dst + (y - L.wsy) * row, tmp + slot, row);
+            if (y < rows) BUN_HWY_DISPATCH(VertPass)(dst, src_h, dst_w, tmp + slot, 1, yspans + y, yw + y * L.wsy, L.wsy);
+        }
+        return 0;
+    }
 
     BUN_HWY_DISPATCH(HorizPass)(src, src_w, src_h, tmp, dst_w, xspans, xw, L.wsx);
     BUN_HWY_DISPATCH(VertPass)(tmp, src_h, dst_w, dst, dst_h, yspans, yw, L.wsy);

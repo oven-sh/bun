@@ -1,0 +1,1000 @@
+aot-order v1
+E bun-static-engine/main.js
+M 0 bun-static-engine/main.js
+M 1 bun:sqlite
+M 2 node:timers/promises
+M 3 internal:validators
+M 4 internal:shared
+M 5 node:events
+M 6 internal:abort_listener
+M 7 internal:fixed_queue
+M 8 node:async_hooks
+M 9 internal:process/next_tick_queue
+M 10 node:fs/promises
+M 11 internal:fs/binding
+M 12 internal:fs/file_handles
+M 13 node:fs
+M 14 node:crypto
+M 15 internal:streams/lazy_transform
+M 16 internal:streams/transform
+M 17 internal:streams/duplex
+M 18 internal:streams/legacy
+M 19 internal:streams/readable
+M 20 internal:streams/add-abort-signal
+M 21 internal:streams/utils
+M 22 internal:streams/state
+M 23 internal:streams/end-of-stream
+M 24 internal:streams/destroy
+M 25 internal:errors
+M 26 internal:primordials
+M 27 internal:streams/from
+M 28 internal:streams/load_all
+M 29 internal:streams/writable
+M 30 internal:promisify
+M 31 internal:util/deprecate
+M 32 node:net
+M 33 internal:timers
+M 34 internal:net/isIP
+M 35 internal:net/symbols
+M 36 internal:net/server_abort_signal
+M 37 internal:async_context_frame
+M 38 internal:async_hooks
+M 39 internal:cluster/isPrimary
+M 40 internal:process/tick_ring
+M 41 internal:async_hooks_tick
+M 42 node:zlib
+M 43 node:stream
+M 44 internal:stream
+M 45 internal:streams/operators
+M 46 internal:streams/compose
+M 47 internal:streams/pipeline
+M 48 internal:streams/passthrough
+M 49 internal:streams/duplexpair
+M 50 node:child_process
+M 51 node:os
+M 52 internal:fs/streams
+M 53 internal:streams/native-readable
+M 54 node:path
+M 55 node:readline
+M 56 internal:repl/node-primordials
+M 57 internal:readline/callbacks
+M 58 internal:repl/node-errors
+M 59 internal:readline/utils
+M 60 internal:readline/emitKeypressEvents
+M 61 internal:readline/interface
+M 62 internal:repl/node-inspect
+M 63 node:timers
+M 64 internal:repl/history
+M 65 internal:trace_event_recorder
+M 66 node:tls
+M 67 internal:url
+M 68 internal:tls
+M 69 node:dgram
+M 70 internal:dgram
+M 71 ws
+M 72 node:http
+M 73 node:_http_agent
+M 74 internal:http
+M 75 node:_http_client
+M 76 node:_http_common
+M 77 internal:freelist
+M 78 node:_http_incoming
+M 79 node:_http_outgoing
+M 80 node:_http_server
+M 81 internal:http/FakeSocket
+M 82 node:http2
+M 83 internal:quic/http2util
+F 0 6 b0 - 64:1 __list
+F - 0 b0 - 0:0 openIterator
+F - 0 b0 - 0:0 stepIterator
+F - 0 b0 - 0:0 closeIterator
+F - 0 b0 - 0:0 map
+F - 1 b0 - 0:0 forEach
+F 0 14 b0 - 78:44 start
+F 0 3 b0 - 72:1 __numberAt
+F 0 1 b0 - 5:1 __page
+F 0 2 b0 - 58:1 __text
+F 0 5 b0 - 82:1 __root
+F - 0 e0 - 0:0 Promise
+F - 0 b0 - 0:0 Promise
+F 0 0 b0 357485330 1:1 
+F 0 0 o0 357485330 1:1 
+F - 1 b0 - 0:0 apply
+F - 0 b0 - 0:0 filter
+F - 50 b0 - 0:0 
+F 3 0 b0 524753986 1:1 
+F 4 2 e0 - 30:1 hideFromStack
+F 4 2 b0 - 30:1 hideFromStack
+F 6 0 b0 549966195 1:1 
+F 9 12 e0 - 170:1 install
+F 9 12 b0 - 170:1 install
+F 5 20 b0 - 194:1 EventEmitter
+F 5 8 b0 - 562:1 _addListener
+F 5 29 e0 - 372:14 emit
+F 5 29 b0 - 372:14 emit
+F 17 0 b0 590533044 1:1 
+F 18 0 b0 895467748 1:1 
+F 20 0 b0 499414256 1:1 
+F 21 0 b0 855685425 1:1 
+F 23 0 b0 534408612 1:1 
+F 25 0 b0 287827693 1:1 
+F 26 0 b0 277432254 1:1 
+F 26 3 b0 - 41:28 createSafeIterator
+F 26 2 b0 - 34:19 sealClass
+F 26 4 b0 - 58:31 wrapMakersOfIterators
+F 27 0 b0 939351022 1:1 
+F 28 0 b0 - 1:1 
+F 29 0 b0 867345767 1:1 
+F 17 3 b0 - 179:1 areWritableMethods
+F 22 8 b0 - 1167:1 WritableState
+F 0 10 b0 - 289:20 
+F 0 7 b0 - 278:1 __open
+F 0 22 b0 - 377:1 bridge
+F 0 114 b0 - 855:87 
+F 0 165 e0 - 1246:51 
+F 0 165 b0 - 1246:51 
+F 0 167 b0 - 1258:24 addInspector
+F 0 28 b0 - 462:3 nameMarked
+F 0 39 b0 - 573:3 builtin
+F 0 38 b0 - 560:3 loaded
+F 0 265 b0 - 1667:56 
+F 0 308 e0 - 1998:152 
+F 0 308 b0 - 1998:152 
+F 0 27 b0 - 450:3 builtinAt
+F 0 43 e0 - 682:3 lend
+F 0 43 b0 - 682:3 lend
+F 0 41 b0 - 619:3 copy
+F 0 89 e0 - 1958:3 serve
+F 0 89 b0 - 1958:3 serve
+F 0 92 b0 - 1984:3 owe
+F 0 309 b0 - 2002:37 
+F 0 305 b0 - 1980:18 runJob
+F - 0 b0 - 0:0 takeFromIterable
+F 5 33 b0 - 615:21 addListener
+F 16 0 b0 112146357 1:1 
+F - 0 e0 - 0:0 nextTick
+F - 0 b0 - 0:0 nextTick
+F 9 2 b0 - 34:1 setUp
+F 41 0 b0 - 1:1 
+F - 0 b0 - 0:0 startRing
+F 40 9 e0 - 212:1 start
+F 40 9 b0 - 212:1 start
+F 40 11 b0 - 35:14 Tick
+F 9 3 b0 - 43:1 takeTick
+F 40 4 b0 - 61:1 growRing
+F 5 35 b0 - 691:20 once
+F - 0 b0 - 0:0 processTicksAndRejections
+F 5 55 e0 - 672:19 onceWrapper
+F 5 55 b0 - 672:19 onceWrapper
+F 5 38 b0 - 742:24 removeListener
+F 22 5 b0 - 386:1 ReadableState
+F 22 23 b0 - 89:34 getHighWaterMark
+F 22 24 b0 - 105:34 getHighWaterMark
+F 19 75 b0 - 1400:25 
+F 19 70 b0 - 777:50 
+F 19 23 b0 - 826:1 read
+F 19 71 b0 - 794:5 read
+F 5 42 b0 - 871:29 listenerCount
+F 22 13 b0 - 1262:1 isReadableState
+F 19 78 b0 - 1520:53 
+F 19 32 b0 - 1549:1 resume
+F 9 10 b0 - 145:1 queueTick2
+F 9 4 b0 - 86:1 enqueueTick
+F 19 33 b0 - 1556:1 resume_
+F 19 34 b0 - 1568:1 finishResume
+F 19 16 b0 - 604:1 emitsToListeners
+F 19 35 b0 - 1611:1 flow
+F 19 66 b0 - 368:50 
+F 19 9 b0 - 450:1 readableAddChunkPushByteMode
+F 19 24 b0 - 1041:1 onEofChunk
+F 19 26 b0 - 1083:1 emitReadable_
+F 19 48 b0 - 2159:1 endReadable
+F 19 49 b0 - 2169:1 endReadableNT
+F 19 101 b0 - 2181:19 endReadableNT
+F 22 14 b0 - 1288:1 isWritableState
+F 24 17 b0 - 88:17 destroy
+F 24 2 b0 - 128:1 _destroy
+F 24 18 b0 - 131:3 onDestroy
+F 24 6 b0 - 212:1 emitCloseNT
+F 0 51 b0 - 786:3 pace
+F 0 260 e0 - 1612:12 watch
+F 0 260 b0 - 1612:12 watch
+F 0 366 b0 - 1614:9 
+F - 59 b0 - 0:0 
+F 19 18 b0 - 647:1 addChunk
+F 19 17 b0 - 628:1 emitData
+F 19 27 b0 - 1108:1 maybeReadMore
+F 19 11 b0 - 577:1 canPushMore
+F 19 28 o1 - 1115:1 maybeReadMore_
+F 19 28 b0 - 1115:1 maybeReadMore_
+F 29 47 b0 - 961:30 
+F 44 0 b0 158785894 1:1 
+F 45 0 b0 64621391 1:1 
+F 46 0 b0 530878332 1:1 
+F 47 0 b0 928934204 1:1 
+F 48 0 b0 798055297 1:1 
+F 49 0 b0 936835246 1:1 
+F 19 76 b0 - 1440:37 
+F 0 127 b0 - 939:5 get
+F 0 121 b0 - 895:5 isImplicit
+F 0 231 e0 - 1512:11 call
+F 0 231 b0 - 1512:11 call
+F 0 74 b0 - 1346:3 call
+F 5 0 b0 760744250 1:1 
+F 37 0 b0 530724236 1:1 
+F 38 0 b0 295458918 1:1 
+F 4 17 e0 - 466:1 builtinChannel
+F 4 17 b0 - 466:1 builtinChannel
+F 37 1 b0 - 18:3 current
+F 17 2 b0 - 96:1 Duplex
+F 17 1 b0 - 76:1 preallocatedEvents
+F 17 6 b0 - 227:5 get
+F 29 4 b0 - 227:1 _write
+F 29 25 b0 - 249:20 _write
+F 29 6 b0 - 337:1 writeOrBuffer
+F 29 20 b0 - 423:1 onwrite
+F 29 35 b0 - 843:5 get
+F 29 31 b0 - 631:26 
+F 29 17 b0 - 756:1 finishMaybe
+F 29 14 b0 - 697:1 needFinish
+F 29 16 b0 - 734:1 prefinish
+F 29 18 b0 - 781:1 finish
+F 29 19 b0 - 806:1 callFinishedCallbacks
+F 5 37 o1 - 710:24 removeListener
+F 5 37 b0 - 710:24 removeListener
+F 0 25 b0 - 435:3 symbolOf
+F 0 107 b0 - 449:21 newTarget
+F 9 0 b0 578985612 1:1 
+F 32 0 b0 670271570 1:1 
+F 4 0 b0 478579447 1:1 
+F 33 0 b0 381982266 1:1 
+F 34 0 b0 193739698 1:1 
+F 35 0 b0 - 1:1 
+F 36 0 b0 192406822 1:1 
+F 39 0 b0 499254857 1:1 
+F 36 1 b0 - 6:1 addServerAbortSignalOption
+F 32 129 b0 - 1554:3 open
+F 32 68 b0 - 1855:1 onconnection
+F 32 76 b0 - 2101:1 Socket
+F 32 140 o1 - 2444:29 
+F 32 157 b0 - 2868:25 read
+F 32 158 b0 - 2874:26 _read
+F 32 79 b0 - 2763:1 drainOnreadTail
+F 32 48 b0 - 1234:1 readStart
+F 32 152 b0 - 2791:24 resume
+F 32 40 b0 - 1045:1 startPsk
+F 32 173 b0 - 3102:32 _unrefTimer
+F 29 26 b0 - 288:51 
+F 9 9 b0 - 133:1 queueTick1
+F 29 55 b0 - 744:21 
+F 29 15 b0 - 714:1 onFinish
+F 43 0 b0 - 1:1 
+F 29 11 b0 - 517:1 afterWrite
+F 5 30 o1 - 439:23 emit
+F 5 30 b0 - 439:23 emit
+F 0 242 e0 - 1562:5 new
+F 0 242 b0 - 1562:5 new
+F - 112 b0 - 0:0 
+F 19 0 b0 220134342 1:1 
+F 22 0 b0 372110729 1:1 
+F 24 0 b0 852372565 1:1 
+F 34 3 b0 - 25:1 isIP
+F 32 76 e1 - 2101:1 Socket
+F 32 140 b0 - 2444:29 
+F 32 120 b0 - 1400:3 data
+F 32 54 b0 - 1289:1 onReadEnd
+F 32 51 b0 - 1252:1 finishSocketEnd
+F 32 38 o1 - 1012:1 onSocketEnd
+F 32 38 b0 - 1012:1 onSocketEnd
+F 32 144 b0 - 2626:24 end
+F 32 146 b0 - 2707:27 _final
+F 32 11 b0 - 783:1 endNT
+F 32 31 b0 - 963:1 unadoptedTransport
+F 32 145 b0 - 2632:29 _destroy
+F 32 109 b0 - 4662:1 closeSocketHandle
+F 32 123 b0 - 1432:3 close
+F 32 56 b0 - 1327:1 onHandleClose
+F 32 35 b0 - 984:1 closeWithTLSSocket
+F 32 15 b0 - 810:1 detachSocket
+F 32 14 b0 - 806:1 handleBytesRead
+F 32 36 b0 - 994:1 closeOwedRaw
+F 32 110 b0 - 4681:1 emitClose
+F 22 6 b0 - 782:1 nop
+F - 113 b0 - 0:0 
+F 65 0 b0 873946388 1:1 
+F 19 85 b0 - 1864:5 get
+F 0 266 e0 - 1671:7 construct
+F 0 266 b0 - 1671:7 construct
+F 0 49 b0 - 746:3 collectBoth
+F 0 48 b0 - 717:3 mirror
+F 0 322 b0 - 721:20 nodeAt
+F 0 68 e0 - 1262:3 addGivers
+F 0 68 b0 - 1262:3 addGivers
+F 0 69 b0 - 1267:3 findGivers
+F 0 120 b0 - 892:5 length
+F 0 125 b0 - 913:5 describe
+F 0 122 b0 - 898:5 flags
+F 0 113 b0 - 853:17 keyOf
+F 0 66 b0 - 1217:3 optionOf
+F 0 168 b0 - 1285:16 give
+F 0 134 b0 - 1032:5 ownKeys
+F 0 31 b0 - 492:3 identify
+F 0 314 e0 - 497:50 
+F 0 314 b0 - 497:50 
+F 0 10 b0 - 302:20 
+F 0 7 b0 - 291:1 __open
+F 31 0 b0 667016991 1:1 
+F 31 2 b0 - 33:1 deprecate
+F 32 97 b0 - 3841:1 Server
+F 32 188 e0 - 4030:27 listen
+F 32 188 b0 - 4030:27 listen
+F 32 98 b0 - 4070:1 listenWithOptions
+F 32 104 b0 - 4358:1 listenInCluster
+F 32 189 b0 - 4247:33 
+F 32 186 b0 - 4004:28 address
+F 32 101 b0 - 4241:1 announceListening
+F 40 0 b0 974778559 1:1 
+F 32 103 b0 - 4350:1 emitListeningNextTick
+F 32 177 b0 - 3134:27 _write
+F 32 178 b0 - 3159:34 _writeGeneric
+F 24 5 b0 - 192:1 emitsToListeners
+F 19 79 b0 - 1594:28 
+F 19 45 b0 - 2047:1 fromList
+F 19 47 o1 - 2075:1 bytesFromList
+F 19 47 b0 - 2075:1 bytesFromList
+F 19 46 b0 - 2063:1 advanceBuffer
+F 32 106 b0 - 4602:1 normalizeArgs
+F 32 142 b0 - 2470:28 connect
+F 32 107 b0 - 4634:1 initSocketHandle
+F 24 14 b0 - 262:1 undestroy
+F 22 34 b0 - 530:5 set
+F 22 48 b0 - 608:5 set
+F 22 50 b0 - 619:5 set
+F 22 46 b0 - 597:5 set
+F 22 56 b0 - 657:5 set
+F 22 40 b0 - 566:5 set
+F 22 32 b0 - 519:5 set
+F 22 28 b0 - 499:5 set
+F 22 30 b0 - 509:5 set
+F 22 87 b0 - 979:5 set
+F 22 81 b0 - 937:5 set
+F 22 97 b0 - 1039:5 set
+F 22 99 b0 - 1051:5 set
+F 22 101 b0 - 1067:5 set
+F 22 91 b0 - 1003:5 set
+F 22 71 b0 - 877:5 set
+F 22 89 b0 - 991:5 set
+F 22 102 b0 - 1080:5 get
+F 22 77 b0 - 913:5 set
+F 22 75 b0 - 901:5 set
+F 22 79 b0 - 925:5 set
+F 32 85 b0 - 3251:1 lookupAndConnect
+F 3 5 b0 - 81:1 validateStringWithoutNullBytes
+F 32 77 o1 - 2466:1 startReadingNT
+F 32 200 b0 - 3294:22 
+F 32 89 b0 - 3481:1 internalConnect
+F 32 88 b0 - 3461:1 clientTLSOptions
+F 32 72 b0 - 2023:1 kConnectTcp
+F 32 70 b0 - 1999:1 traceConnectStart
+F 32 75 b0 - 2072:1 kConnectDispatch
+F 32 41 b0 - 1053:1 startNameCheckInHandshake
+F 32 94 e0 - 3692:1 afterConnect
+F 32 94 b0 - 3692:1 afterConnect
+F 32 71 b0 - 2016:1 traceConnectEnd
+F 32 92 b0 - 3667:1 applySocketOptions
+F 19 68 b0 - 682:31 
+F 19 100 b0 - 2029:5 get
+F 19 44 b0 - 1854:1 hasStateEmittedEnd
+F 32 207 b0 - 2877:26 
+F 9 0 b0 457709391 1:1 
+F 5 0 b0 108342080 1:1 
+F 19 0 b0 562544397 1:1 
+F 22 0 b0 45048499 1:1 
+F 24 0 b0 658367321 1:1 
+F 67 0 b0 494114810 1:1 
+F 40 0 b0 532788671 1:1 
+F 37 6 b0 - 49:3 run
+F 0 26 b0 - 440:3 keyOfSymbol
+F - 0 b0 - 0:0 next
+F 0 178 b0 - 1336:18 asBody
+F 0 126 b0 - 932:5 has
+F 0 262 b0 - 1624:17 iteratorOf
+F 0 272 b0 - 1696:7 step
+F 0 22 b0 - 390:1 bridge
+F 0 114 b0 - 868:87 
+F 0 165 e0 - 1259:51 
+F 0 165 b0 - 1259:51 
+F 0 167 b0 - 1271:24 addInspector
+F 0 28 b0 - 475:3 nameMarked
+F 0 39 b0 - 586:3 builtin
+F 0 38 b0 - 573:3 loaded
+F 0 265 b0 - 1680:56 
+F 0 308 e0 - 2011:152 
+F 0 308 b0 - 2011:152 
+F 0 27 b0 - 463:3 builtinAt
+F 0 89 e0 - 1971:3 serve
+F 0 89 b0 - 1971:3 serve
+F 0 31 b0 - 505:3 identify
+F 0 314 e0 - 510:50 
+F 0 314 b0 - 510:50 
+F 0 231 e0 - 1525:11 call
+F 0 231 b0 - 1525:11 call
+F 0 74 b0 - 1359:3 call
+F 0 107 b0 - 462:21 newTarget
+F 4 0 b0 667859079 1:1 
+F 11 0 b0 - 1:1 
+F 12 0 b0 - 1:1 
+F 13 0 b0 175301259 1:1 
+F 32 122 b0 - 1426:3 end
+F 29 40 b0 - 896:5 get
+F 19 73 b0 - 1161:27 
+F 18 1 b0 - 158:1 prependListener
+F 5 34 b0 - 623:41 prependListener
+F 29 41 b0 - 904:5 get
+F 19 116 b0 - 1259:3 ondata
+F 19 113 b0 - 1200:3 onend
+F 19 25 b0 - 1072:1 emitReadable
+F 19 119 b0 - 1317:3 onfinish
+F 19 120 b0 - 1324:3 unpipe
+F 19 74 b0 - 1368:29 
+F 19 112 b0 - 1190:3 onunpipe
+F 19 114 b0 - 1208:3 cleanup
+F 19 5 b0 - 258:1 Readable
+F 29 13 b0 - 562:1 clearBuffer
+F 19 98 b0 - 2004:5 get
+F 19 42 b0 - 1845:1 isStateDestroyed
+F 32 116 e0 - 3232:1 createConnection
+F 32 116 b0 - 3232:1 createConnection
+F 32 172 b0 - 3076:3 setTimeout
+F 33 1 b0 - 10:1 getTimerDuration
+F 32 77 b0 - 2466:1 startReadingNT
+F 32 210 b0 - 3178:26 connect
+F 32 69 b0 - 1971:1 serverHandlersFor
+F 74 0 b0 626875118 1:1 
+F 0 73 b0 - 1342:3 withBody
+F 0 316 b0 - 521:7 f
+F 0 235 b0 - 1534:5 startTimer
+F 0 229 b0 - 1446:20 runTimer
+F 0 43 e0 - 695:3 lend
+F 0 43 b0 - 695:3 lend
+F 0 41 b0 - 632:3 copy
+F 0 233 b0 - 1518:5 prepareTicks
+F - 58 b0 - 0:0 
+F 29 23 b0 - 214:10 value
+F 29 3 b0 - 172:1 Writable
+F 29 22 b0 - 205:20 value
+F 29 1 b0 - 152:1 preallocatedEvents
+F 32 117 b0 - 4595:1 createServer
+F 19 81 b0 - 1677:43 
+F 19 36 b0 - 1747:1 streamToAsyncIterator
+F 19 40 b0 - 1785:1 createAsyncIterator
+F 19 40 o0 - 1785:1 createAsyncIterator
+F 23 8 b0 - 167:1 eos
+F 21 8 b0 - 175:1 isNodeStream
+F 17 5 b0 - 252:1 plainStreamSides
+F 21 13 b0 - 218:1 isDestroyed
+F 21 12 b0 - 212:1 isPlainStreamDestroyed
+F 23 3 b0 - 91:1 hasAsyncContext
+F 0 309 b0 - 2015:37 
+F 29 44 b0 - 928:5 get
+F 19 109 b0 - 1788:3 next
+F 23 19 b0 - 360:17 onend
+F 23 13 e0 - 148:10 
+F 23 13 b0 - 148:10 
+F 19 110 b0 - 1803:5 
+F 23 21 b0 - 382:19 onclose
+F 23 5 b0 - 109:1 getEosOnCloseError
+F 23 4 b0 - 100:1 getEosErrored
+F 21 31 b0 - 379:1 isWritableErrored
+F 21 32 b0 - 394:1 isReadableErrored
+F 19 37 b0 - 1757:1 destroysItself
+F 24 16 b0 - 426:1 destroyer
+F 0 92 b0 - 1997:3 owe
+F 0 305 b0 - 1993:18 runJob
+F 4 16 b0 - 362:1 isStoppedModuleGraphRunning
+F 24 1 o1 - 71:1 checkError
+F 24 1 b0 - 71:1 checkError
+F 29 7 b0 - 375:1 bufferWrite
+F 29 8 b0 - 390:1 doWrite
+F 22 12 b0 - 1218:1 resetBuffer
+F 0 10 b0 - 306:20 
+F 0 7 b0 - 295:1 __open
+F 32 189 e0 - 4247:33 
+F 5 21 b0 - 921:1 once
+F 5 21 o0 - 921:1 once
+F 5 62 e0 - 936:20 resolver
+F 5 62 b0 - 936:20 resolver
+F 72 0 b0 515208733 1:1 
+F 73 0 b0 471286952 1:1 
+F 73 14 b0 - 746:1 shouldUseEnvProxy
+F 73 3 b0 - 120:1 Agent
+F 76 0 b0 911020070 1:1 
+F 77 0 b0 233497650 1:1 
+F 78 0 b0 672455266 1:1 
+F 77 1 e0 - 8:14 FreeList
+F 77 1 b0 - 8:14 FreeList
+F 76 13 b0 - 100:28 validateHeaderName
+F 79 86 b0 - 992:14 HeaderShape
+F 80 0 b0 967027897 1:1 
+F 81 0 b0 830548052 1:1 
+F 79 61 o1 - 937:1 parseUniqueHeadersOption
+F 79 61 b0 - 937:1 parseUniqueHeadersOption
+F 76 12 b0 - 343:1 calculateLenientFlags
+F 76 9 b0 - 331:1 isLenient
+F 78 58 b0 - 1406:1 resumeRequestBody
+F 78 5 b0 - 238:1 IncomingMessage
+F 78 73 b0 - 466:8 get
+F 78 59 b0 - 1720:1 destroyEndedRequest
+F 0 46 b0 - 700:3 reclaim
+F 0 44 b0 - 690:3 stateOf
+F 0 9 e0 - 286:58 
+F 0 9 b0 - 286:58 
+F - 0 b0 - 0:0 reduce
+F 0 21 e0 - 286:89 
+F 0 21 b0 - 286:89 
+F - 1 b0 - 0:0 next
+F 0 123 b0 - 903:5 parent
+F 0 52 b0 - 801:3 follow
+F 0 263 b0 - 1628:5 settle
+F 0 356 e0 - 1338:9 
+F 0 356 b0 - 1338:9 
+F 0 356 o0 - 1338:9 
+F 0 68 e0 - 1275:3 addGivers
+F 0 68 b0 - 1275:3 addGivers
+F 0 69 b0 - 1280:3 findGivers
+F 0 126 b0 - 945:5 has
+F 0 121 b0 - 908:5 isImplicit
+F 0 122 b0 - 911:5 flags
+F 0 113 b0 - 866:17 keyOf
+F 0 127 b0 - 952:5 get
+F 0 125 b0 - 926:5 describe
+F 0 168 b0 - 1298:16 give
+F 0 25 b0 - 448:3 symbolOf
+F 0 51 b0 - 799:3 pace
+F 0 49 b0 - 759:3 collectBoth
+F 0 48 b0 - 730:3 mirror
+F 0 322 b0 - 734:20 nodeAt
+F 5 22 b0 - 987:1 on
+F 7 0 b0 730984420 1:1 
+F 7 6 b0 - 99:14 FixedQueue
+F 7 1 b0 - 63:14 FixedCircularBuffer
+F 5 16 b0 - 1226:1 eventTargetAgnosticAddListener
+F 8 0 b0 329405909 1:1 
+F 5 67 b0 - 1011:7 next
+F 7 8 b0 - 107:3 push
+F 7 3 b0 - 76:3 isFull
+F 7 4 b0 - 80:3 push
+F 5 64 b0 - 1104:3 eventHandler
+F 7 9 b0 - 116:3 shift
+F 7 5 b0 - 85:3 shift
+F 10 0 b0 538801322 1:1 
+F 10 12 b0 - 471:1 asyncWrap
+F 13 2 b0 - 49:1 ensureCallback
+F 4 41 e0 - 167:10 guarded
+F 4 41 b0 - 167:10 guarded
+F 30 0 b0 341970470 1:1 
+F 0 0 b0 52328450 1:1 
+F 0 0 o0 52328450 1:1 
+F 19 50 b0 - 2222:1 endWritableNT
+F 0 233 b0 - 1531:5 prepareTicks
+F 21 4 b0 - 125:1 isReadableNodeStream
+F 21 3 b0 - 118:1 hasWritableSide
+F 21 28 b0 - 275:1 isReadableStateFinished
+F 19 31 b0 - 1513:1 nReadingNextTick
+F 3 2 b0 - 77:1 validateString
+F 52 9 b0 - 531:1 WriteStream
+F 52 4 b0 - 211:1 getStreamOptions
+F 52 3 b0 - 204:1 copyObject
+F 24 15 b0 - 348:1 construct
+F 24 9 b0 - 373:1 constructNT
+F 52 24 b0 - 383:1 streamConstruct
+F 24 20 b0 - 404:24 
+F 24 19 b0 - 376:3 onConstruct
+F 29 53 b0 - 167:33 
+F 29 21 b0 - 142:43 onConstructed
+F 52 35 b0 - 998:33 
+F 52 7 b0 - 502:1 close
+F 13 93 b0 - 1454:3 WriteStream
+F 32 153 b0 - 2807:26 pause
+F 0 22 b0 - 394:1 bridge
+F 0 114 b0 - 872:87 
+F 0 165 e0 - 1263:51 
+F 0 165 b0 - 1263:51 
+F 0 167 b0 - 1275:24 addInspector
+F 0 28 b0 - 479:3 nameMarked
+F 0 39 b0 - 590:3 builtin
+F 0 38 b0 - 577:3 loaded
+F 0 265 b0 - 1684:56 
+F 0 308 e0 - 2015:152 
+F 0 308 b0 - 2015:152 
+F 0 89 e0 - 1975:3 serve
+F 0 89 b0 - 1975:3 serve
+F 0 233 b0 - 1535:5 prepareTicks
+F 0 27 b0 - 467:3 builtinAt
+F 66 0 b0 202511182 1:1 
+F 0 107 b0 - 466:21 newTarget
+F 0 231 e0 - 1529:11 call
+F 0 231 b0 - 1529:11 call
+F 0 74 b0 - 1363:3 call
+F 0 127 b0 - 956:5 get
+F 0 121 b0 - 912:5 isImplicit
+F 0 134 b0 - 1049:5 ownKeys
+F 0 125 b0 - 930:5 describe
+F 0 122 b0 - 915:5 flags
+F 0 113 b0 - 870:17 keyOf
+F 0 31 b0 - 509:3 identify
+F 0 314 e0 - 514:50 
+F 0 314 b0 - 514:50 
+F 0 260 e0 - 1629:12 watch
+F 0 260 b0 - 1629:12 watch
+F 0 309 b0 - 2019:37 
+F 0 366 b0 - 1631:9 
+F 5 10 o1 - 635:1 copyWithInserted
+F 5 10 b0 - 635:1 copyWithInserted
+F 0 43 e0 - 699:3 lend
+F 0 43 b0 - 699:3 lend
+F 0 41 b0 - 636:3 copy
+F 32 185 b0 - 3995:40 _emitCloseIfDrained
+F 32 183 b0 - 3947:26 close
+F 0 92 b0 - 2001:3 owe
+F 0 305 b0 - 1997:18 runJob
+F 32 213 b0 - 3999:20 
+F 32 7 b0 - 728:1 noop
+F 0 10 b0 - 322:20 
+F 0 7 b0 - 311:1 __open
+F 0 22 b0 - 410:1 bridge
+F 0 114 b0 - 888:87 
+F 0 165 e0 - 1279:51 
+F 0 165 b0 - 1279:51 
+F 0 167 b0 - 1291:24 addInspector
+F 0 28 b0 - 495:3 nameMarked
+F 0 39 b0 - 606:3 builtin
+F 0 38 b0 - 593:3 loaded
+F 4 0 b0 865792120 1:1 
+F 0 265 b0 - 1700:56 
+F 0 308 e0 - 2031:152 
+F 0 308 b0 - 2031:152 
+F 0 27 b0 - 483:3 builtinAt
+F 0 89 e0 - 1991:3 serve
+F 0 89 b0 - 1991:3 serve
+F 0 134 b0 - 1065:5 ownKeys
+F 0 125 b0 - 946:5 describe
+F 0 121 b0 - 928:5 isImplicit
+F 0 122 b0 - 931:5 flags
+F 0 113 b0 - 886:17 keyOf
+F 0 127 b0 - 972:5 get
+F 72 3 b0 - 21:1 createServer
+F 80 34 b0 - 875:1 initHttpServer
+F 80 63 b0 - 2328:1 defineMaxHeadersCount
+F 80 59 b0 - 2299:1 defineHttpAllowHalfOpen
+F 80 236 b0 - 6580:1 storeHTTPOptions
+F 80 277 e0 - 1289:27 
+F 80 277 b0 - 1289:27 
+F 80 44 b0 - 1487:1 listenHere
+F 80 278 b0 - 1629:33 
+F 80 110 b0 - 3485:1 loadNet
+F 80 48 b0 - 1622:1 isHeirOfServer
+F 80 52 b0 - 2218:1 applyServerCustomOptions
+F 80 56 b0 - 2278:1 serverLenientFlags
+F 80 57 b0 - 2284:1 httpAllowHalfOpenGet
+F 80 61 b0 - 2316:1 maxHeadersCountGet
+F 32 180 e0 - 3924:38 
+F 32 180 b0 - 3924:38 
+F 80 262 b0 - 1000:5 get
+F 80 260 b0 - 991:5 get
+F 80 22 b0 - 512:1 announceListening
+F 0 31 b0 - 525:3 identify
+F 0 314 e0 - 530:50 
+F 0 314 b0 - 530:50 
+F 0 107 b0 - 482:21 newTarget
+F 0 231 e0 - 1545:11 call
+F 0 231 b0 - 1545:11 call
+F 0 74 b0 - 1379:3 call
+F 0 260 e0 - 1645:12 watch
+F 0 260 b0 - 1645:12 watch
+F 0 309 b0 - 2035:37 
+F 80 21 b0 - 495:1 emitListeningNextTick
+F 5 31 o1 - 455:20 emit
+F 5 31 b0 - 455:20 emit
+F 80 37 b0 - 1044:1 setupConnectionsTracking
+F 80 54 b0 - 2264:1 lostListener
+F 0 366 b0 - 1647:9 
+F 80 276 b0 - 1284:28 
+F 80 111 b0 - 3504:1 attachConnection
+F 80 117 b0 - 3559:1 nativeConnectionListener
+F 80 27 b0 - 551:1 connectionListener
+F 80 29 b0 - 565:1 staysWithNativeParser
+F 80 124 b0 - 3642:1 tookReadsFromParser
+F 80 126 o1 - 3659:1 nativeSocketOnResume
+F 80 126 b0 - 3659:1 nativeSocketOnResume
+F 19 93 b0 - 1948:5 get
+F 19 89 b0 - 1912:10 get
+F 80 371 e0 - 1958:7 onNodeHTTPRequest
+F 80 371 b0 - 1958:7 onNodeHTTPRequest
+F 80 195 b0 - 5579:1 readsHighWaterMarksUnseen
+F 18 2 b0 - 61:1 Stream
+F 80 19 b0 - 470:1 releaseServerParserShim
+F 80 15 b0 - 453:1 serverParserShimFree
+F 78 8 b0 - 439:1 readsRawHeadersThroughAccessor
+F 0 92 b0 - 2017:3 owe
+F 0 305 b0 - 2013:18 runJob
+F 0 43 e0 - 715:3 lend
+F 0 43 b0 - 715:3 lend
+F 0 41 b0 - 652:3 copy
+F 32 53 b0 - 1282:1 deferEndForOnreadTail
+F 32 32 b0 - 969:1 transportToDestroy
+F 80 270 b0 - 1141:40 
+F 0 51 b0 - 819:3 pace
+F 75 0 b0 266463467 1:1 
+F 79 0 b0 98843406 1:1 
+F 79 90 b0 - 1872:39 getHeader
+F 79 87 b0 - 1753:27 setHeader
+F 79 2 b0 - 116:1 validatedLowercaseHeaderName
+F 79 5 b0 - 357:1 computeLenientHeaderValidation
+F 76 1 b0 - 70:1 checkInvalidHeaderChar
+F 29 27 b0 - 305:27 
+F 29 28 b0 - 312:29 
+F 22 114 b0 - 276:5 get
+F 78 52 b0 - 356:1 isPlainRequest
+F 21 23 b0 - 464:1 willNodeStreamEmitClose
+F 21 17 b0 - 312:1 isReadableSideFinished
+F 21 20 b0 - 417:1 isNodeStreamClosed
+F 19 97 b0 - 1989:5 get
+F 21 19 b0 - 343:1 isWritable
+F 5 9 b0 - 599:1 canSkipNewListenerEvent
+F 29 37 b0 - 872:5 get
+F 0 267 e0 - 1679:7 reflect
+F 0 267 b0 - 1679:7 reflect
+F 0 300 b0 - 1805:15 keysOf
+F 0 378 e0 - 1809:15 
+F 0 378 b0 - 1809:15 
+F - 40 b0 - 0:0 
+F - 0 b0 - 0:0 iter
+F - 0 o0 - 0:0 iter
+F - 41 b0 - 0:0 
+F - 1 b0 - 0:0 iter
+F - 1 o0 - 0:0 iter
+F 0 50 b0 - 761:3 relieve
+F 0 75 e0 - 1360:3 callWithCopies
+F 0 75 b0 - 1360:3 callWithCopies
+F 0 65 b0 - 1211:3 likenessOf
+F 0 64 b0 - 1190:3 renewed
+F 0 164 b0 - 1169:20 isCutOff
+F 0 160 b0 - 1117:22 copyAtOnce
+F 0 256 e0 - 1608:11 take
+F 0 256 b0 - 1608:11 take
+F 0 76 b0 - 1370:3 followTransfer
+F 1 0 b0 25716840 1:1 
+F 1 37 e0 - 369:14 Database
+F 1 37 b0 - 369:14 Database
+F 1 61 b0 - 599:3 query
+F 1 59 b0 - 587:3 [prepareOwned]
+F 1 8 b0 - 173:14 Statement
+F 1 47 b0 - 501:3 close
+F 0 266 e0 - 1684:7 construct
+F 0 266 b0 - 1684:7 construct
+F 0 242 e0 - 1575:5 new
+F 0 242 b0 - 1575:5 new
+F 0 123 b0 - 916:5 parent
+F 1 49 e0 - 512:3 run
+F 1 49 b0 - 512:3 run
+F 1 58 b0 - 577:3 prepare
+F 1 62 b0 - 632:3 transaction
+F 1 64 b0 - 666:23 getController
+F 1 70 e0 - 703:3 transaction
+F 1 70 b0 - 703:3 transaction
+F 1 14 b0 - 251:3 #runNoArgs
+F 1 20 e0 - 303:3 #run
+F 1 20 b0 - 303:3 #run
+F 1 15 e0 - 276:3 #get
+F 1 15 b0 - 276:3 #get
+F 1 16 e0 - 280:3 #all
+F 1 16 b0 - 280:3 #all
+F 1 12 b0 - 243:3 #valuesNoArgs
+F 1 27 b0 - 269:3 as
+F 1 10 b0 - 235:3 #allNoArgs
+F 1 11 b0 - 239:3 #iterateNoArgs
+F 1 17 b0 - 284:3 #iterate
+F 1 17 o0 - 284:3 #iterate
+F 0 262 b0 - 1637:17 iteratorOf
+F 0 272 b0 - 1709:7 step
+F 1 9 b0 - 231:3 #getNoArgs
+F 2 0 b0 332371829 1:1 
+F 0 128 b0 - 961:5 set
+F 8 25 e0 - 236:14 AsyncLocalStorage
+F 8 25 b0 - 236:14 AsyncLocalStorage
+F 8 5 b0 - 113:1 constructorRunsForFirstTime
+F 0 259 b0 - 1611:16 enterWith
+F 8 28 b0 - 277:3 enterWith
+F 8 6 b0 - 119:1 set
+F - 0 e0 - 0:0 call
+F - 0 b0 - 0:0 call
+F 5 76 e0 - 1082:9 
+F 5 76 b0 - 1082:9 
+F 2 3 b0 - 94:1 setImmediate
+F 2 9 b0 - 115:35 
+F 2 23 b0 - 116:60 
+F 2 10 b0 - 129:27 
+F 10 17 b0 - 384:9 open
+F 10 17 o0 - 384:9 open
+F 10 24 e0 - 503:16 FileHandle
+F 10 24 b0 - 503:16 FileHandle
+F 10 33 b0 - 601:5 read
+F 10 33 o0 - 601:5 read
+F 10 5 b0 - 1648:1 throwEBADFIfNecessary
+F 10 55 b0 - 1626:5 [kRef]
+F 10 64 e0 - 472:19 wrapped
+F 10 64 b0 - 472:19 wrapped
+F 10 64 o0 - 472:19 wrapped
+F 10 56 b0 - 1630:5 [kUnref]
+F 10 40 b0 - 718:5 write
+F 10 40 o0 - 718:5 write
+F 10 43 b0 - 795:5 close
+F 10 43 o0 - 795:5 close
+F 10 67 b0 - 809:72 
+F 10 19 e0 - 398:14 writeFile
+F 10 19 b0 - 398:14 writeFile
+F 10 19 o0 - 398:14 writeFile
+F 10 4 b0 - 316:1 writeFileTo
+F 10 18 e0 - 394:13 readFile
+F 10 18 b0 - 394:13 readFile
+F 10 18 o0 - 394:13 readFile
+F 13 55 b0 - 401:11 lstat
+F 13 50 b0 - 364:13 readdir
+F 13 51 b0 - 374:14 readFile
+F 13 56 b0 - 411:10 stat
+F 13 52 b0 - 380:15 writeFile
+F 14 0 b0 569233239 1:1 
+F 15 0 b0 99804033 1:1 
+F 30 2 e0 - 14:1 defineCustomPromisifyArgs
+F 30 2 b0 - 14:1 defineCustomPromisifyArgs
+F 31 1 e0 - 5:1 getDeprecationWarningEmitter
+F 31 1 b0 - 5:1 getDeprecationWarningEmitter
+F 14 47 b0 - 763:35 createCipheriv
+F 14 44 b0 - 709:13 update
+F 14 45 o1 - 719:12 final
+F 14 45 b0 - 719:12 final
+F 14 48 b0 - 771:37 createDecipheriv
+F 14 40 b0 - 685:17 getAuthTag
+F 14 46 b0 - 750:17 setAuthTag
+F 14 36 b0 - 647:3 getDecoder
+F 14 12 b0 - 345:1 createSign
+F 14 19 b0 - 333:11 update
+F 14 20 b0 - 337:9 sign
+F 0 24 b0 - 390:1 bridge
+F 0 116 b0 - 868:87 
+F 0 167 e0 - 1259:51 
+F 0 167 b0 - 1259:51 
+F 0 169 b0 - 1271:24 addInspector
+F 0 70 e0 - 1275:3 addGivers
+F 0 70 b0 - 1275:3 addGivers
+F 0 30 b0 - 475:3 nameMarked
+F 0 41 b0 - 586:3 builtin
+F 0 40 b0 - 573:3 loaded
+F 0 71 b0 - 1280:3 findGivers
+F 0 267 b0 - 1680:56 
+F 0 310 e0 - 2011:152 
+F 0 310 b0 - 2011:152 
+F 0 91 e0 - 1971:3 serve
+F 0 91 b0 - 1971:3 serve
+F 0 235 b0 - 1531:5 prepareTicks
+F 0 29 b0 - 463:3 builtinAt
+F 0 109 b0 - 462:21 newTarget
+F 0 233 e0 - 1525:11 call
+F 0 233 b0 - 1525:11 call
+F 0 76 b0 - 1359:3 call
+F 0 33 b0 - 505:3 identify
+F 0 316 e0 - 510:50 
+F 0 316 b0 - 510:50 
+F 0 311 b0 - 2015:37 
+F 0 94 b0 - 1997:3 owe
+F 0 307 b0 - 1993:18 runJob
+F 0 75 b0 - 1355:3 withBody
+F 0 262 e0 - 1625:12 watch
+F 0 262 b0 - 1625:12 watch
+F 0 368 b0 - 1627:9 
+F 0 170 b0 - 1298:16 give
+F 0 45 e0 - 695:3 lend
+F 0 45 b0 - 695:3 lend
+F 0 43 b0 - 632:3 copy
+F 0 127 b0 - 926:5 describe
+F 0 123 b0 - 908:5 isImplicit
+F 0 124 b0 - 911:5 flags
+F 0 115 b0 - 866:17 keyOf
+F 0 68 b0 - 1230:3 optionOf
+F 0 244 e0 - 1575:5 new
+F 0 244 b0 - 1575:5 new
+F 0 129 b0 - 952:5 get
+F 0 28 b0 - 453:3 keyOfSymbol
+F 0 136 b0 - 1045:5 ownKeys
+F 0 48 b0 - 713:3 reclaim
+F 0 46 b0 - 703:3 stateOf
+F 0 268 e0 - 1684:7 construct
+F 0 268 b0 - 1684:7 construct
+F 0 27 b0 - 448:3 symbolOf
+F 0 53 b0 - 799:3 pace
+F 0 51 b0 - 759:3 collectBoth
+F 0 50 b0 - 730:3 mirror
+F 0 324 b0 - 734:20 nodeAt
+F 42 0 b0 913168878 1:1 
+F 42 54 e0 - 1071:61 
+F 42 54 b0 - 1071:61 
+F - 0 b0 - 0:0 maxOfList
+F 42 55 e0 - 1073:61 
+F 42 55 b0 - 1073:61 
+F 42 40 b0 - 971:1 createAsyncMethod
+F 42 65 b0 - 1198:15 createGzip
+F 42 22 b0 - 806:1 initZlib
+F 42 11 b0 - 319:1 ZlibBase
+F 16 1 b0 - 90:1 Transform
+F 22 10 b0 - 74:1 getHighWaterMark
+F 16 6 b0 - 185:30 
+F 42 51 b0 - 482:33 
+F 42 16 b0 - 631:1 processChunk
+F 42 66 b0 - 1201:17 createGunzip
+F 21 27 b0 - 268:1 isWritableStateFinished
+F 21 18 b0 - 327:1 isReadable
+F 16 7 b0 - 229:29 
+F 0 260 e0 - 1625:12 watch
+F 0 260 b0 - 1625:12 watch
+F 42 19 b0 - 676:1 processCallback
+F 42 14 b0 - 531:1 takeOutput
+F 16 9 b0 - 195:36 
+F 42 47 b0 - 421:29 
+F 16 3 b0 - 163:1 prefinish
+F 16 2 b0 - 135:1 final
+F 42 46 b0 - 416:29 
+F 16 8 b0 - 137:17 
+F 42 50 b0 - 477:31 
+F 42 20 b0 - 789:1 _close
+F 23 18 b0 - 342:20 onfinish
+F 0 366 b0 - 1627:9 
+F 42 85 b0 - 976:14 fn
+F 42 27 e1 - 920:1 Gzip
+F 42 27 b0 - 920:1 Gzip
+F 42 21 b0 - 795:1 validateDictionary
+F 42 2 b0 - 101:1 zlibBuffer
+F 42 1 b0 - 75:1 isForHandleAlone
+F 42 13 b0 - 510:1 addsNoInput
+F 42 17 b0 - 654:1 processAll
+F 42 18 b0 - 665:1 processAllCallback
+F 42 5 b0 - 133:1 zlibBufferOnData
+F 42 7 b0 - 150:1 zlibBufferOnEnd
+F 42 49 b0 - 472:28 
+F 42 4 b0 - 125:1 takeCallback
+F 50 0 b0 550447782 1:1 
+F 50 95 b0 - 1736:3 
+F 50 3 b0 - 237:1 execFile
+F 50 9 b0 - 911:1 normalizeExecFileArgs
+F 0 120 b0 - 905:5 length
+F 0 134 b0 - 1045:5 ownKeys
+F 50 28 b0 - 2032:1 validateTimeout
+F 50 25 b0 - 2011:1 validateMaxBuffer
+F 50 7 b0 - 890:1 sanitizeKillSignal
+F 50 6 b0 - 879:1 convertToValidSignal
+F 51 0 b0 176711788 1:1 
+F 51 2 b0 - 133:1 bound
+F 50 2 b0 - 155:1 spawn
+F 50 11 b0 - 973:1 normalizeSpawnArguments
+F 50 26 b0 - 2017:1 validateArgumentNullCheck
+F 50 27 b0 - 2023:1 validateArgumentsNullCheck
+F 50 8 b0 - 899:1 getSignalsToNamesMapping
+F 50 1 b0 - 23:1 getSignals
+F 50 42 b0 - 1199:14 ChildProcess
+F 50 58 b0 - 1454:3 spawn
+F 50 22 b0 - 1931:1 getBunStdioFromOptions
+F 50 23 b0 - 1960:1 normalizeStdio
+F 50 75 o1 - 1933:30 
+F 50 75 b0 - 1933:30 
+F 50 18 b0 - 1864:1 nodeToBun
+F 4 16 e0 - 362:1 isStoppedModuleGraphRunning
+F 50 17 b0 - 1853:1 stopReadingSharedStdio
+F 50 105 b0 - 1787:14 get
+F 50 45 b0 - 1398:3 #createStdioObject
+F 50 102 b0 - 1739:14 get
+F 50 44 b0 - 1280:3 #getBunSpawnIo
+F 52 0 b0 432092778 1:1 
+F 52 25 b0 - 1068:1 writableFromFileSink
+F 50 103 b0 - 1755:14 get
+F 53 0 b0 96516292 1:1 
+F 53 14 e0 - 61:1 constructNativeReadable

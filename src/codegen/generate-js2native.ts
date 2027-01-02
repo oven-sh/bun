@@ -243,6 +243,7 @@ export function getJS2NativeCPP(guards: Guards) {
     `  }`,
     `}`,
     `#define JS2NATIVE_COUNT ${nativeCalls.length}`,
+    `#define JS2NATIVE_NAMES "${nativeCalls.map(x => path.basename(x.written_file) + ":" + x.written_symbol).join(" ")}"`,
     "}",
     `extern "C" const uint8_t Bun__js2nativeList_${nativeCallListStamp()} = 0;`,
   ].join("\n");

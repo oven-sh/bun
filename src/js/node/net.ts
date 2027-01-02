@@ -293,6 +293,7 @@ const upgradeDuplexToTLS = $bindgen("socket_body.bind.ts", "upgradeDuplexToTLS")
 // tls.connect({ socket }) upgrade: hostname policy stays with this JS layer.
 const upgradeTLSDeferred = $bindgen("socket_body.bind.ts", "upgradeTLSDeferred");
 const checkServerIdentityInHandshake = $bindgen("socket_body.bind.ts", "checkServerIdentityInHandshake");
+const hangupClosesUnsent = $bindgen("socket_body.bind.ts", "hangupClosesUnsent");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
 const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
@@ -334,8 +335,14 @@ const kCloseRawConnection = Symbol("kCloseRawConnection");
 const kOnUpgradedClose = Symbol("kOnUpgradedClose");
 const kupgraded = Symbol("kupgraded");
 // On the raw handle of an adopted fd: the TLS socket that adopted it.
-const kAdoptedTLSRaw = Symbol("kAdoptedTLSRaw");
-// On that TLS socket: the fd closed, and the socket it wraps waits to be closed with it.
+// The static tier's own node:net reads it too.
+const kAdoptedTLSRaw = Symbol.for("::bunAdoptedTLSRaw::");
+// On a socket of the static tier's own node:net: what this module can't do to it by itself. See FOR_TLS in network.build.ts.
+const kStaticNet = Symbol.for("::bunStaticNet::");
+const isStaticTierRunning: boolean = $newCppFunction("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning", 0)();
+// On both native halves of an fd adopted from such a socket: it has no timeout to refresh. Each look at it would be a call into that tier.
+const kStaticIsUntimed = Symbol("kStaticIsUntimed");
+// On the TLS socket that adopted an fd: the fd closed, and the socket it wraps waits to be closed with it.
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
 const kReadError = Symbol("kReadError");
@@ -421,7 +428,7 @@ function endNT(self, socket, callback) {
   const current = self._handle;
   // A destroy() at 'finish' drops what a stream under TLS still holds. Read before the close_notify joins it, which a peer that left never takes.
   const transport = unadoptedTransport(self);
-  const holdsData = transport !== undefined && !(transport instanceof Socket) && transport.writableLength > 0;
+  const holdsData = transport !== undefined && !isNetSocket(transport) && transport.writableLength > 0;
   (!socket || current?.[kAdoptedTLSRaw] ? current : socket)?.shutdown();
   if (holdsData && transport.writableEnded && !transport.writableFinished) transport.once("finish", callback);
   else callback();
@@ -493,9 +500,26 @@ function isWrappableStream(stream) {
 function isNotConnected(socket) {
   return socket.pending || socket.destroyed;
 }
+let knownStaticNet;
+// A Proxy around a stream may have an answer for every key. So other programs are not asked, and the real answer names its key.
+function staticNetOf(stream) {
+  const found = isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+  if (found === undefined || found === knownStaticNet) return found;
+  return found?.key === kStaticNet ? (knownStaticNet = found) : staticNetOf(Object.getPrototypeOf(stream));
+}
+// Of this module or of the static tier.
+function isNetSocket(stream) {
+  return staticNetOf(stream) !== undefined || stream instanceof Socket;
+}
+function hasClosed(connection) {
+  return connection[staticNetOf(connection)?.kclosed ?? kclosed];
+}
+function readErrorEventOf(connection) {
+  return staticNetOf(connection)?.kReadError ?? kReadError;
+}
 // Whatever state the wrapped stream is in: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L739-L741
 function linkUpgraded(self, connection: SocketInstance) {
-  const isSocket = connection instanceof Socket;
+  const isSocket = isNetSocket(connection);
   self[kupgraded] = connection;
   self._parent = isSocket ? connection : null;
   destroyWhenUpgradedCloses(self, connection);
@@ -514,15 +538,52 @@ function onUpgradedEnd(connection, eof) {
 }
 function attachTLSEngine(self, connection, options) {
   // Unlike Node, not over a Duplex with allowHalfOpen, which is its default: programs count on the close there.
-  const halfOpen = connection instanceof Socket || !self.allowHalfOpen;
+  const halfOpen = isNetSocket(connection) || !self.allowHalfOpen;
   const [handle, events] = upgradeDuplexToTLS(connection, options, halfOpen);
   connection.on("data", events[0]);
   connection.on("end", onUpgradedEnd.bind(null, connection, events[1]));
   connection.on("close", events[2]);
-  connection.once(kReadError, onUpgradedReadError.bind(null, self));
+  connection.once(readErrorEventOf(connection), onUpgradedReadError.bind(null, self));
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/js_stream_socket.js#L117-L120
   connection.resume();
   self._handle = handle;
+}
+// What the static tier's node:net needs of this one once TLS adopts the fd of one of its sockets. See adoption.js.
+const forStaticTier = {
+  closeWithTLSSocket,
+  getBytesRead,
+  hangupClosesUnsent,
+  kStaticIsUntimed,
+  releaseHeldFlight,
+  writeRaw: (handle, bytes) => handle.$write(bytes, "buffer"),
+  openDescriptor(handle, fd, raw) {
+    doConnect(handle, { fd, data: raw, socket: StaticRawHandlers, allowHalfOpen: true })?.catch(noop);
+    return handle.fd === fd;
+  },
+};
+const StaticRawHandlers = {
+  data: handle => void (handle[kStaticIsUntimed] || handle.data?.onRecords()),
+  writeComplete: (handle, status) => void handle.data?.onWritten(status),
+  close: (handle, err?: NativeSocketError) => void handle.data?.onClose(err?.errno ?? 0),
+};
+function upgradeServerHandle(handle, options) {
+  return handle.upgradeTLS(options);
+}
+// Like `upgrade(connection._handle, options)`. The raw half is the static tier's, and passes its calls on to the native one.
+function adoptStaticHandle(connection, upgrade, options) {
+  const own = newDetachedSocket(false);
+  const raw = staticNetOf(connection).give(connection, own, forStaticTier);
+  if (raw === undefined) return;
+  try {
+    const pair = upgrade(own, options);
+    pair[0][kStaticIsUntimed] = pair[1][kStaticIsUntimed] = !raw.onUpgraded(pair[0], pair[1]);
+    return [raw, pair[1]];
+  } catch (error) {
+    // The TLS socket destroys `connection` for this error.
+    own.data = undefined;
+    own.close();
+    throw error;
+  }
 }
 function adoptTLSPair(self, connection, pair) {
   if (!pair) throw new Error("Invalid socket");
@@ -539,6 +600,10 @@ function attachClientTLS(self, connection, tls, upgradeDuplex) {
   try {
     if (upgradeDuplex || isNamedPipeSocket(handle) || hasUnflushedWrites(connection)) {
       attachTLSEngine(self, connection, options);
+    } else if (staticNetOf(connection) !== undefined) {
+      // A client does not hear of an end that came before it. A new handle would read that once more.
+      if (staticNetOf(connection).hasEnded(connection)) attachTLSEngine(self, connection, options);
+      else adoptTLSPair(self, connection, adoptStaticHandle(connection, upgradeTLSDeferred, options));
     } else {
       adoptTLSPair(self, connection, upgradeTLSDeferred(handle, options));
     }
@@ -551,7 +616,7 @@ let adoptedByUpgrade;
 function adoptServerTLS(self, connection, options) {
   if (self.destroyed) return;
   const handle = connection._handle;
-  if (connection.destroyed || connection[kclosed] || !handle) {
+  if (connection.destroyed || hasClosed(connection) || !handle) {
     self.destroy();
     return;
   }
@@ -569,7 +634,10 @@ function adoptServerTLS(self, connection, options) {
       adoptedByUpgrade = self;
       let pair;
       try {
-        pair = handle.upgradeTLS(options);
+        pair =
+          staticNetOf(connection) === undefined
+            ? handle.upgradeTLS(options)
+            : adoptStaticHandle(connection, upgradeServerHandle, options);
       } finally {
         adoptedByUpgrade = outer;
       }
@@ -596,13 +664,14 @@ function transportToDestroy(self): SocketInstance | undefined {
 // Sessions below one that was never accepted, or is reset, carried nothing else of the application's: they go with it.
 function abortTransport(transport: SocketInstance) {
   if (transport instanceof Socket) transport[kSessionAccepted] = false;
+  else if (isNetSocket(transport)) transport[staticNetOf(transport).kSessionAccepted] = false;
   transport.destroy();
 }
 function releaseTransport(transport: SocketInstance) {
-  if (!(transport instanceof Socket)) return void transport.destroy();
+  if (!isNetSocket(transport)) return void transport.destroy();
   // What leaves a socket at 'finish' is still the kernel's to send, and a close over unread input drops that. So it only gets the
   // end() of the engine, closes at the FIN of its peer and reports its own errors until then.
-  transport.removeAllListeners(kReadError);
+  transport.removeAllListeners(readErrorEventOf(transport));
 }
 // The wrapped socket reports nothing and closes with the TLS socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L676-L688
 function closeWithTLSSocket(self, raw) {
@@ -831,7 +900,7 @@ function readStop(self, handle) {
   // Without onread only _read() starts the handle again, and a read in progress keeps read() from calling it.
   if (self[kOnreadBuffer] === undefined) self._readableState.reading = false;
   // A socket over a generic duplex has no fd and never held the loop.
-  if (self[kupgraded] && !(self[kupgraded] instanceof Socket)) return;
+  if (self[kupgraded] && !isNetSocket(self[kupgraded])) return;
   self[kPausedUnref] = true;
   if (!self[kWriteReq]) handle?.unref?.();
 }
@@ -1264,7 +1333,7 @@ const SocketHandlers = {
     }
     // Not under attachTLSEngine, which listens for kReadError: a destroyed stream still delivers what it had buffered.
     const upgraded = self[kupgraded];
-    if (upgraded?.destroyed && upgraded.listenerCount(kReadError) === 0) return void self.destroy();
+    if (upgraded?.destroyed && upgraded.listenerCount(readErrorEventOf(upgraded)) === 0) return void self.destroy();
     self._securePending = false;
     self.secureConnecting = false;
     self._secureEstablished = !!success;
@@ -2052,7 +2121,7 @@ Socket.prototype[kCloseRawConnection] = function () {
   // Only a destroy the connection's owner started counts as it closing under this socket.
   if (!connection.destroyed) connection.removeListener("close", this[kOnUpgradedClose]);
   connection.connecting = false;
-  detachSocket(connection);
+  (staticNetOf(connection)?.detach ?? detachSocket)(connection);
   connection.unref();
   connection.destroy();
 };
@@ -2133,11 +2202,7 @@ Socket.prototype.connect = function connect(...args) {
       if (connection) {
         // An http 'connect' or 'upgrade' socket is connected but has no fd to adopt.
         const connectedWithoutHandle = !connection._handle && !isNotConnected(connection);
-        if (
-          !(connection instanceof Socket) ||
-          typeof connection[bunTlsSymbol] === "function" ||
-          connectedWithoutHandle
-        ) {
+        if (!isNetSocket(connection) || typeof connection[bunTlsSymbol] === "function" || connectedWithoutHandle) {
           if (isWrappableStream(connection)) {
             upgradeDuplex = true;
           } else {
@@ -2279,7 +2344,8 @@ Socket.prototype._destroy = function _destroy(err, callback, scheduleClose = set
     closeOwedRaw(this, upgraded);
     const transport = transportToDestroy(this);
     if (transport !== undefined) abortTransport(transport);
-    if (transport instanceof Socket) transport.once("close", emitCloseNT.bind(null, this, err ? true : false));
+    if (transport !== undefined && isNetSocket(transport))
+      transport.once("close", emitCloseNT.bind(null, this, err ? true : false));
     else process.nextTick(emitCloseNT, this, err ? true : false);
   }
 
@@ -2342,6 +2408,8 @@ Object.defineProperty(Socket.prototype, "pending", {
 // ciphertext queues behind the pending writes (order + callbacks preserved).
 // So does a connection on which node:http still has responses to send.
 function hasUnflushedWrites(connection) {
+  const staticNet = staticNetOf(connection);
+  if (staticNet !== undefined) return staticNet.isBusy(connection) === true;
   return (
     connection.writableLength > 0 ||
     connection[kWriteReq] !== undefined ||
@@ -2419,11 +2487,12 @@ Socket.prototype[Symbol.for("::bunUpgradeServerTLS::")] = function (
   const socket = connection._handle;
   if (
     !socket ||
-    (connection[kclosed] && connection.allowHalfOpen) ||
-    !(connection instanceof Socket) ||
+    (hasClosed(connection) && connection.allowHalfOpen) ||
+    !isNetSocket(connection) ||
     connection.encrypted ||
     isNamedPipeSocket(socket) ||
-    hasUnflushedWrites(connection)
+    // To ask the static tier ends HTTP on its socket. That waits a tick, for the response that the caller may be about to send.
+    (staticNetOf(connection) === undefined ? hasUnflushedWrites(connection) : connection.writableLength > 0)
   ) {
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.
@@ -2682,8 +2751,10 @@ Socket.prototype.setTimeout = {
 }.setTimeout;
 
 Socket.prototype._unrefTimer = function _unrefTimer() {
-  for (let s = this; s !== null; s = s._parent) {
+  for (let s = this, parent; s !== null; s = parent) {
     if (s[kTimeout]) s[kTimeout].refresh();
+    parent = s._parent;
+    if (parent !== null && s._handle?.[kStaticIsUntimed]) break;
   }
 };
 

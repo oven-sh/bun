@@ -414,6 +414,10 @@ void us_socket_set_owner_holds_tail(struct us_socket_t *s) {
     s->owner_holds_tail = 1;
 }
 
+void us_socket_set_hangup_closes_unsent(struct us_socket_t *s) {
+    s->hangup_closes_unsent = 1;
+}
+
 struct us_socket_t *us_socket_close_lingering(struct us_socket_t *s) {
     /* After the peer's FIN there is nothing to wait for. */
     if ((s->read_eof && !s->ssl) || us_socket_is_closed(s) || !us_socket_is_established(s)) {

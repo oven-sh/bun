@@ -1,0 +1,183 @@
+// The productions of programs.ts, separated by a line break or by " ¦ ". One that begins with [flag] needs that of its place.
+// @kind is an expression and @v.kind a variable. @w.kind can be assigned. @cb.result.param... is a function.
+// $1 is a new name, which @const.1.kind or @let.1.kind lets later code use. After @arrow, @func or @loop, the place is inside one.
+// The keys of an object mostly have these kinds: a and g a number, b a string, c an array, d an object, m a method.
+
+= int0
+0 ¦ 1 ¦ 2 ¦ 3 ¦ 0 ¦ 1 ¦ 5 ¦ -1 ¦ 7
+= num0
+@int0 ¦ @int0 ¦ 0.5 ¦ -0 ¦ NaN ¦ 31 ¦ 32 ¦ 64 ¦ 65 ¦ 255 ¦ 2147483647 ¦ -2147483648 ¦ 2147483648 ¦ 4294967295 ¦ 4294967296 ¦ 9007199254740991 ¦ -1.5 ¦ 1e21 ¦ Infinity
+= str0
+"a" ¦ "b" ¦ "abc" ¦ "" ¦ "," ¦ "1" ¦ "\xe9" ¦ "\u3042" ¦ "hello world" ¦ "e"
+= bool0
+true ¦ false ¦ !0 ¦ !1
+= arr0
+[] ¦ [] ¦ [1, 2, 3] ¦ ["a", "b"] ¦ [0] ¦ [1, , 2] ¦ [1.5, null, "abc", true, undefined, 6]
+= obj0
+{} ¦ { a: 1 } ¦ { a: 1, b: "b" } ¦ { a: 2, b: "abc", c: [1], d: { a: 3 }, g: 0, m: method } ¦ new Base(1) ¦ new Derived()
+= fn0
+log ¦ x => x ¦ (...x) => x ¦ String ¦ method
+= map0
+new Map() ¦ new Map([[1, 2], ["a", 3]])
+= set0
+new Set() ¦ new Set([1, 2, "a"])
+= typed0
+new Uint8Array(4) ¦ new Int32Array([1, 2, 3])
+= iter0
+@arr0 ¦ counter(2)
+= class0
+Base ¦ Derived
+= promise0
+Promise.resolve(1) ¦ 1
+= any0
+@num0 ¦ @str0 ¦ null ¦ undefined ¦ void 0 ¦ @bool0 ¦ @arr0 ¦ @obj0 ¦ 1n ¦ 0n ¦ mark
+
+= KEY
+a ¦ b ¦ c ¦ d ¦ e ¦ g ¦ m ¦ a ¦ e ¦ k1 ¦ k39 ¦ @RARE
+= RARE
+length ¦ size ¦ lastIndex ¦ value ¦ then ¦ NaN ¦ undefined ¦ index ¦ valueOf ¦ toString ¦ push ¦ get
+= INDEX
+@int ¦ @int ¦ @int0 ¦ @v.int ¦ "@KEY" ¦ @str ¦ @any ¦ mark ¦ @num
+= NAME
+@KEY ¦ @KEY ¦ @KEY ¦ @KEY ¦ "@KEY" ¦ [@INDEX] ¦ @DIGIT
+= DIGIT
+0 ¦ 1 ¦ 2 ¦ 0 ¦ 1 ¦ 3 ¦ 4 ¦ 5
+= MATH
++ ¦ - ¦ * ¦ / ¦ % ¦ + ¦ - ¦ @BITS
+= BITS
+& ¦ | ¦ ^ ¦ << ¦ >> ¦ >>>
+= COMPARE
+< ¦ <= ¦ > ¦ >= ¦ @EQUAL
+= EQUAL
+=== ¦ !== ¦ === ¦ == ¦ !=
+= LOGIC
+&& ¦ || ¦ ??
+= STEP
+++ ¦ --
+= TYPE
+"number" ¦ "string" ¦ "object" ¦ "function" ¦ "undefined" ¦ "boolean" ¦ "symbol" ¦ "bigint"
+= ARGS
+@nothing ¦ @any ¦ @num ¦ @num, @any ¦ @any, @v.any, @any0 ¦ @v.any, @v.any, 3, @any ¦ 1, @v.any, 3, @any, @any ¦ 1, 2, 3, 4, 5, 6 ¦ ...@arr ¦ @any, ...@iter ¦ ...@arr, @any ¦ @v.any, 2, 3, ...@v.arr
+= MEMBER
+a: @num ¦ b: @str ¦ c: @arr ¦ d: @obj ¦ @NAME: @any ¦ e: @any0 ¦ m@method.num.num ¦ m: @cb.num.num ¦ get g@getter ¦ get @NAME@getter ¦ set @NAME@setter ¦ valueOf@method.num ¦ toString@method.str
+...@obj ¦ ...@any ¦ ...(@bool && { @MEMBERS }) ¦ ...(@any ? { @MEMBER } : @obj) ¦ ...{ @MEMBERS } ¦ ...(@any && @obj) ¦ ...(@bool ? {} : { @MEMBERS })
+= MEMBERS
+@MEMBER ¦ @MEMBER, @MEMBER ¦ @MEMBER, @MEMBER, @MEMBER, @MEMBER ¦ a: @num, b: @str, @MEMBER
+= PATTERN
+/a/ ¦ /b/g ¦ /(a)|,/g ¦ /\w/y ¦ /^a.*c$/i ¦ /,/ ¦ /(?:)/gu
+
+// For each kind, which is @same.
+= every
+@bool ? @same : @same ¦ @any ? @same : @same ¦ @same @LOGIC @same ¦ @any, @same ¦ log(@same) ¦ @w.same = @same ¦ @w.same @LOGIC= @same
+@cb.same() ¦ @cb.same.same(@same) ¦ @cb.same.same .call(@any, @same) ¦ (0, [@same, @any][0]) ¦ ({ e: @same }).e ¦ note("n", @same) ¦ [heavy] churn(@same)
+[await] await @same ¦ [await] await Promise.resolve(@same) ¦ [yield] (yield @any) ?? @same ¦ [await] await @asyncFn.same()
+= int
+@num @BITS @num ¦ @int & 3 ¦ @int + @int ¦ @int - @int0 ¦ @int % 3 ¦ ~@num ¦ @arr.length ¦ @str.length ¦ @typed.length ¦ @map.size ¦ @v.arr.length - 1 ¦ @typed[@int]
+@w.int@STEP ¦ @STEP@w.int ¦ @arr.indexOf(@any) ¦ @arr.push(@ARGS) ¦ @arr.unshift(@any) ¦ @arr.findIndex(@cb.bool.num.int) ¦ @arr.findLastIndex(@cb.any.num) ¦ @str.indexOf(@str) ¦ @str.lastIndexOf(@str, @int)
+Math.floor(@num) ¦ Object.keys(@obj).length ¦ [arguments] arguments.length ¦ @fn.length
+= num
+@int ¦ @int ¦ @num @MATH @num ¦ @num @MATH @num ¦ @any @MATH @any ¦ -@num ¦ +@any ¦ @int ** 2 ¦ @w.num @MATH= @num ¦ @w.any@STEP ¦ (@num >>> 0) @MATH (@num | 0) ¦ (@num | 0) + (@num >>> 0) - 64
+@obj.a ¦ @obj.a ¦ @obj.g ¦ @obj?.a ¦ @obj.d?.a ¦ @obj.m(@ARGS) ¦ @obj.m(@num) ¦ @obj?.m?.(@num) ¦ (@obj?.m)(@num) ¦ @obj.m.call(@obj, @num) ¦ @arr[@int] ¦ @arr[@int] ¦ @arr.at(@int) ¦ @arr.pop() ¦ @arr.shift()
+@str.charCodeAt(@int) ¦ @str.codePointAt(@num) ¦ Math.max(@num, @num) ¦ Math.min(@any, @num) ¦ Math.max(@ARGS) ¦ Math.abs(@num) ¦ Math.round(@num) ¦ Math.ceil(@any) ¦ Math.imul(@num, @num) ¦ Number(@any)
+@arr.reduce(@cb.num.num.num, @num) ¦ @arr.reduce(@cb.num.num.num.int.arr) ¦ @fn(@num) ¦ [this] this.a ¦ [this] this.g ¦ [super] super.m(@ARGS) ¦ [super] super.g ¦ [private] this.#a ¦ [private] @obj.#a ¦ [private] this.#m(@num) ¦ [private] @obj?.#g
+= str
+@str + @str ¦ @str + @any ¦ @any + @str + @any ¦ `${@any}` ¦ `a${@str}b${@num}${@any}${@v.any}` ¦ typeof @any ¦ @w.str += @str ¦ @w.str += @any ¦ @obj.b ¦ String(@any) ¦ @str[@int] ¦ @str.charAt(@int) ¦ @str.at(@int)
+@str.slice(@int) ¦ @str.slice(@int, @int) ¦ @str.substring(@int, @num) ¦ @str.trim() ¦ @str.toLowerCase() ¦ @str.toUpperCase() ¦ @str.padEnd(@int0, @str) ¦ @str.repeat(@int0) ¦ @arr.join(@str) ¦ @arr.join() ¦ @any.toString()
+@str.replace(@PATTERN, @str) ¦ @str.replaceAll(@PATTERN, "<$&>") ¦ @str.replace(@PATTERN, @cb.str.str) ¦ @str.replace(@str, @str) ¦ JSON.stringify(@any) ¦ String.fromCharCode(@num) ¦ Object.prototype.toString.call(@any) ¦ [this] this.b
+= bool
+@num @COMPARE @num ¦ @int @COMPARE @int ¦ @any @COMPARE @any ¦ @str @COMPARE @str ¦ @any @EQUAL @any0 ¦ @v.any @EQUAL @v.any ¦ @obj === @obj ¦ @arr === @arr ¦ @str === @str0 ¦ @any == null ¦ !@any ¦ !!@any
+typeof @any @EQUAL @TYPE ¦ typeof @v.any > "u" ¦ typeof @any < "u" ¦ (@INDEX) in @obj ¦ @int in @arr ¦ @obj instanceof @class ¦ @any instanceof Array ¦ @any instanceof @any ¦ Array.isArray(@any) ¦ Object.is(@any, @any) ¦ Number.isInteger(@any)
+Object.hasOwn(@obj, @INDEX) ¦ Object.prototype.hasOwnProperty.call(@any, @INDEX) ¦ delete @obj.@KEY ¦ delete @arr[@INDEX] ¦ [strict] delete @any?.[@INDEX] ¦ @arr.includes(@any) ¦ @arr.some(@cb.bool.num.int.arr) ¦ @arr.every(@cb.any.num)
+@map.has(@any) ¦ @map.delete(@any) ¦ @set.has(@any) ¦ @set.delete(@num) ¦ @str.startsWith(@str) ¦ @str.endsWith(@str) ¦ @str.includes(@str) ¦ @PATTERN.test(@str) ¦ [private] #a in @obj ¦ [target] !new.target
+= arr
+[@ARGS] ¦ [@num, @num] ¦ [@any, , @any] ¦ [...@iter] ¦ @obj.c ¦ @obj.e ?? [] ¦ @bool ? [] : @arr ¦ @arr.map(@cb.any.num.int.arr) ¦ @arr.map(@cb.num.num) ¦ @arr.map(@fn, @any) ¦ @arr.filter(@cb.bool.num.int) ¦ @arr.filter(Boolean)
+@arr.flatMap(@cb.arr.num.int.arr) ¦ @arr.flatMap(@cb.any.num) ¦ @arr.flatMap($1 => @arrow@const.1.num @bool ? [@ARGS] : []) ¦ @arr.flatMap($1 => { @arrow@const.1.num try { return [@any, $1]; } finally { @s } })
+@arr.slice(@int) ¦ @arr.slice() ¦ @arr.concat(@ARGS) ¦ @arr.splice(@int, @int, @ARGS) ¦ @arr.reverse() ¦ @arr.flat() ¦ @arr.fill(@any, @int) ¦ Array.from(@iter) ¦ Array.from(@arr, @cb.any.num) ¦ new Array(@int0)
+Object.keys(@obj) ¦ Object.keys(@any) ¦ Object.values(@obj) ¦ Object.entries(@obj) ¦ @str.split(@str) ¦ @str.split(@PATTERN) ¦ @str.match(@PATTERN) ?? [] ¦ Object.freeze(@arr) ¦ ((...x) => x)`a${@any}\n`
+[arguments] [...arguments] ¦ [arguments] Array.prototype.slice.call(arguments, @DIGIT) ¦ [].slice.call(@v.arr) ¦ [this] this.c
+= obj
+{ @MEMBERS } ¦ { @MEMBERS } ¦ { a: @num, b: @str, c: @arr0, d: @v.obj, g: 1, m: method } ¦ { ...@obj } ¦ { ...@obj, @MEMBERS } ¦ { __proto__: @any, @MEMBER } ¦ { __proto__: @obj, @MEMBERS } ¦ { @wide, @MEMBER } ¦ @obj.d ¦ @obj.e ?? {}
+new @class(@ARGS) ¦ new @v.class(@any) ¦ new @v.class(@any) ¦ new @fn(@ARGS) ¦ Reflect.construct(@class, [@ARGS], @class) ¦ Object.create(@obj) ¦ Object.assign(@obj, @obj) ¦ Object.assign({}, @any, @obj) ¦ Object(@any) ¦ Object.fromEntries(@map)
+Object.freeze(@obj) ¦ Object.preventExtensions(@obj) ¦ Object.setPrototypeOf(@obj, @obj) ¦ Object.defineProperty(@obj, "@KEY", { value: @any, writable: @bool }) ¦ Object.defineProperty(@obj, "@KEY", { get: @cb.num, configurable: true })
+@own.prototype ¦ [this] this ¦ [this] this
+= fn
+@cb.any.any ¦ @cb.num.num ¦ @cb.any ¦ @forwarder ¦ @forwarder ¦ @fn.bind(@ARGS) ¦ @obj.m
+= class
+@classOf ¦ @classOf ¦ function ($1) { @func@const.1.any this.a = @num; this.b = @str; @s }
+= map
+new Map(@map) ¦ @map.set(@any, @any) ¦ new Map([[@any, @any], [@int, @obj]]) ¦ new Map(Object.entries(@obj)) ¦ new Map(@arr.entries())
+= set
+new Set(@iter) ¦ @set.add(@any) ¦ new Set(@set)
+= typed
+@typed.subarray(@int) ¦ new Uint8Array([@num, @num]) ¦ @typed.slice()
+= iter
+@arr ¦ @arr ¦ @str ¦ @set ¦ @map ¦ @typed ¦ @map.keys() ¦ @map.values() ¦ @arr.values() ¦ @arr.entries() ¦ @generator(@any) ¦ @generator(@ARGS) ¦ { [Symbol.iterator]: @generator } ¦ Object.keys(@obj)
+= promise
+@asyncFn.any(@ARGS) ¦ @asyncFn.any(@any) ¦ Promise.resolve(@any) ¦ Promise.reject(@any) ¦ @promise.then(@cb.any.any) ¦ @promise.then(log, e => log(caught(e))) ¦ @promise.finally(@cb.any) ¦ Promise.all([@promise, @promise]) ¦ Promise.race([@promise, @any])
+new Promise($1 => @arrow $1(@promise)) ¦ @asyncGenerator(@any).next() ¦ @any
+= any
+@num ¦ @num ¦ @str ¦ @bool ¦ @arr ¦ @obj ¦ @obj ¦ @fn ¦ @obj.@KEY ¦ @obj.e ¦ @any?.@KEY ¦ @obj[@INDEX] ¦ @any?.[@INDEX] ¦ @arr[@INDEX] ¦ @typed[@INDEX] ¦ @any + @any ¦ void @any ¦ @map ¦ @v.class.@KEY ¦ @v.class.s(@any)
+@fn(@ARGS) ¦ @fn(@ARGS) ¦ @fn.call(@ARGS) ¦ @fn.apply(@any, @arr) ¦ @any?.(@ARGS) ¦ @obj[@INDEX]?.(@ARGS) ¦ Reflect.apply(@fn, @any, @arr) ¦ @obj.m`a${@any}` ¦ @map.get(@any) ¦ @arr.find(@cb.bool.num.int) ¦ @arr.findLast(@cb.any.any.int.arr)
+@v.iter.next?.(@any) ¦ @v.iter.return?.(@any) ¦ @v.iter.throw?.(@any) ¦ [@TARGET, @TARGET = @any] = @iter ¦ { @NAME: @TARGET = @any, ...@TARGET } = @obj ¦ [, @TARGET, ...@TARGET] = @arr
+[arguments] arguments[@DIGIT] ¦ [arguments] arguments[@INDEX] ¦ [arguments] @fn.apply(this, arguments) ¦ [arguments] @fn(@any, ...arguments) ¦ [arguments] arguments ¦ [super] super[@INDEX] ¦ [target] new.target
+[await] await @promise ¦ [await] await @promise ¦ [yield] yield @any ¦ [yield] yield* @iter ¦ [jobs] @promise
+= TARGET
+@w.any ¦ @w.any ¦ @v.obj.@KEY ¦ @v.arr[@int]
+
+// What can be assigned, besides variables.
+= PLACE
+@obj.a ¦ @v.obj.a ¦ @v.obj.@KEY ¦ @v.obj.g ¦ @v.obj.e ¦ @v.obj[@INDEX] ¦ @v.arr[@int] ¦ @v.arr[@int0] ¦ @v.typed[@int] ¦ @v.any.@KEY ¦ @own.@KEY
+[this] this.a ¦ [this] this.@KEY ¦ [private] this.#a ¦ [private] this.#g ¦ [super] super.g ¦ [super] super.e ¦ [arguments] arguments[@DIGIT]
+
+// The uses of a list of arguments that need not make it.
+= FORWARD
+@fn(...@list) ¦ @v.fn(@any, ...@list) ¦ @obj.m(@any, @any, ...@list) ¦ @v.fn(1, 2, @any, ...@list) ¦ @v.fn.apply(@any, @list) ¦ @obj.m.apply(@obj, @list) ¦ @list.length ¦ @list[@INDEX] ¦ @list[@DIGIT] ¦ Array.prototype.slice.call(@list, @DIGIT)
+@v.arr.push(...@list) ¦ Math.max(@num, ...@list) ¦ new @class(...@list) ¦ @v.fn(@list[@INDEX], ...@list) ¦ @v.fn?.(...@list) ¦ @v.fn.call(@any, ...@list) ¦ typeof @list[["a", -1, "length", "0", 1.5][@int]]
+
+= ELEMENT
+a = @field.num; ¦ b = @field.str; ¦ c = []; ¦ d = @field.obj; ¦ e; ¦ @NAME = @field.any; ¦ m = @field.fn; ¦ m@method.num.num ¦ m@method.num.num ¦ @NAME@method.any.any ¦ get g@getter ¦ get @NAME@getter ¦ set g@setter ¦ set @NAME@setter
+static s@method.any.any ¦ static get @KEY@getter ¦ [inner] static @KEY = @field.any; ¦ [inner] static { @initializer @s } ¦ static [Symbol.hasInstance]@method.bool.any ¦ [Symbol.toPrimitive]@method.num.str
+= BINDING
+$1@let.1.any ¦ $1@let.1.num ¦ $1 = @num@let.1.num ¦ [@BINDING] = @arr ¦ { @NAME: @BINDING } = @obj
+= CATCH
+catch (e) { log(caught(e)); } ¦ catch (e) { const $1 = caught(e); @const.1.any @body } ¦ catch { @body }
+= PAIRS
+@map ¦ @v.map ¦ @map.entries() ¦ @arr.entries() ¦ Object.entries(@obj) ¦ @set.entries() ¦ @v.iter
+
+= s
+log(@any); ¦ log(@num); ¦ log(@str); ¦ log(@bool); ¦ log(@arr); ¦ log(@obj); ¦ @any; ¦ @assign; ¦ @assign; ¦ @PLACE = @any; ¦ @PLACE @MATH= @num; ¦ @v.arr.length = @int; ¦ @v.arr.push(@any); ¦ @v.map .set(@int, @any); ¦ @v.map.clear();
+@declare ¦ @declare ¦ @declare ¦ @helper ¦ let [@BINDING, @BINDING] = @hidden.iter; ¦ let [, @BINDING, ...$1] = @hidden.arr; @let.1.arr ¦ let { a: @BINDING, @NAME: @BINDING } = @hidden.obj; ¦ const { @NAME: $1, ...$2 } = @obj; @const.1.any @const.2.obj
+let $1; @let.1.any ¦ const $1 = @classOf; @const.1.class ¦ const $1 = @generator(@any); @const.1.iter log($1.next());
+{ @let.1.num @s let $1 = @num; @s } ¦ { @const.1.num const $2 = @cb.num; @const.2.fn @guarded const $1 = @num; @s } ¦ { @let.1.num @s var $1 = @num; @s } ¦ { @shadow @body }
+if (@bool) { @body } ¦ if (@any) { @body } else { @body } ¦ if (@bool) @exit ¦ if (@any) @exit ¦ { @label { @body } }
+for (let $1 = 0; $1 < @DIGIT; $1++) { @loop@const.1.int @body } ¦ for (var $1 = @int & 3; $1 >= 0; $1--) { @loop@const.1.int @body } ¦ @outer for (let $1 = 0; $1 < @v.arr.length; ++$1) { @loop@const.1.int @body }
+for (let $1 = 0, $2 = @const.1.int@fn; @let.2.fn @any, $1 < 2; $1++, @any) { @loop @body } ¦ { let $1 = 3; while ($1-- && @any) { @loop@const.1.int @body } } ¦ { let $1 = 0; @outer do { @loop@const.1.int @body } while (++$1 < 2); }
+for (let $1 = 2147483646; $1 < 2147483649; $1++) { @loop@const.1.num @body } ¦ for (let $1 = 0; $1 < 20; $1++) { @loop@const.1.int @assign; }
+for (const $1 of @arr) { @loop@const.1.num @body } ¦ @outer for (let $1 of @iter) { @loop@let.1.any @body } ¦ for (@TARGET of @iter) { @loop @body } ¦ for (const [$1, $2] of @PAIRS) { @loop@const.1.any@const.2.any @body }
+for (let [, $1, $2] of @PAIRS) { @loop@let.1.any@let.2.any @body } ¦ for (const $1 in @obj) { @loop@const.1.str @body } ¦ { const $1 = @obj; @const.1.obj for (const $2 of Object.keys($1)) { @loop@const.2.str log($1[$2]); @s } }
+{ const $1 = @typed, $2 = @typed, $3 = @int, $4 = @int; for (let i = @DIGIT; i < $3; i++) $1[$4 + i] = $2[i]; log($1); } ¦ for (let i = 0; i < @v.int; i++) @v.typed[i] = @v.typed[i + @v.int];
+{ const $1 = []; for (let $2 = 0; $2 < 2; $2++) { @loop@const.2.int @declare $1.push(@cb.any); @s } for (const f of $1) log(f()); } ¦ { const $1 = @cb.num.num; log($1(@num) + $1(@num)); }
+switch (@int) { @breakable case 0: @s case 1: @s break; default: @s case @num: @s } ¦ switch (@str) { @breakable case "a": case "abc": { @body } break; case "": @exit case @any: { @body } } ¦ switch (typeof @any) { @breakable case @TYPE: @s case @TYPE: @exit }
+try { @body } @CATCH ¦ try { @body } finally { @body } ¦ try { @body @exit } @CATCH finally { @s } ¦ try { @assign; @any; @assign; @any; } catch { log(@v.any); }
+@arr.forEach(@cb.any.num.int.arr); ¦ @map.forEach(@cb.any.any.any.map); ¦ @set.forEach(@cb.any.any); ¦ setHook(() => { @arrow @s }); ¦ setHook(() => { @arrow @assign; @v.arr.length = 0; }); ¦ @pressure
+{ using $1 = { [Symbol.dispose]@method.any }; @body } ¦ [heavy] churn(); ¦ [heavy] setHook(() => { @arrow @assign; delete @v.obj.@KEY; @v.arr.length = 0; churn(); }); ¦ [sloppy] with (@v.obj) { log(typeof a); @body }
+[await] log(await @promise); ¦ [await] await @any; ¦ [await] for await (const $1 of @asyncGenerator(@any)) { @loop@const.1.any @body } ¦ [await] for await (const $1 of @iter) { @loop@const.1.any @body } ¦ [await] { await using $1 = { [Symbol.asyncDispose]: @asyncFn.any }; @body }
+[yield] log(yield @any); ¦ [yield] yield @any; ¦ [yield] yield* @generator(@any); ¦ [both] yield* @asyncGenerator(@any); ¦ [both] yield @promise; ¦ [jobs] queueMicrotask(() => log("job")); ¦ [jobs] Promise.resolve(@promise).then(log, e => log(caught(e)));
+[jobs] { const $1 = @asyncGenerator(@any); for (const p of [$1.next(), $1.@RESUME(@promise), $1.@RESUME(@any)]) p.then(log, e => log(caught(e))); }
+{ const $1 = @generator(@any); @const.1.iter log($1.next()); @s log($1.@RESUME(@any)); log($1.@RESUME(@any)); }
+= RESUME
+next ¦ next ¦ return ¦ throw
+
+// For tiny cases: the operations that have fast paths for what a profile has seen.
+= GUESSED
+@any @EQUAL @any ¦ @str === @str ¦ @bool === @any ¦ @num === @any ¦ @obj === @any ¦ @num @COMPARE @num ¦ @num @MATH @num ¦ @int @MATH @num0 ¦ !@any ¦ typeof @any === @TYPE ¦ Array.isArray(@any) ¦ `${@str}` ¦ @str === @str0
+@arr[@num] ¦ @typed[@num] ¦ @str[@num] ¦ @arr.length ¦ @any.length ¦ @typed[@int] = @num ¦ @arr[@int] = @any ¦ @typed[@int] @MATH= @int ¦ @str.codePointAt(@int) ¦ @str.charCodeAt(@num) ¦ Math.max(@num, @num) ¦ Math.min(@num, @num) ¦ Object.is(@any, @any)
+@obj.@KEY ¦ @obj.g ¦ @obj.@KEY = @any ¦ @obj.m(@any) ¦ @arr.push(log(@any)) ¦ @map.get(log(@any)) ¦ @str.includes(log(@str)) ¦ @arr.@WALK((x, n, list) => (n === @v.int && @RESIZE, log(x))) ¦ @arr.@WALK(x => x === @v.any)
+(list => { for (const x of list) log(x) === @v.int && @RESIZE; })(@arr) ¦ (([x, y]) => [y, x])(@arr) ¦ @arr.flatMap(x => x > @v.int ? [x, @any] : @arr) ¦ (x => x ? [] : ["a", 1])(@bool).@WALK(log) ¦ [...(x => x ? [] : @arr)(@bool)]
+(m => { for (const [k, v] of m) log([k, v]), k === @v.int && (m.delete(@int), m.set(9, k)); })(@map) ¦ (list => { for (const [n, x] of list.entries()) log(x), n === @v.int && @RESIZE; })(@arr)
+= WALK
+forEach ¦ some ¦ every ¦ find ¦ findIndex ¦ findLast ¦ findLastIndex ¦ map ¦ filter ¦ flatMap ¦ reduce
+= RESIZE
+list.pop() ¦ list.shift() ¦ (list.length = 0) ¦ (list.length = 6) ¦ list.push(@any, 2, 3, 4, 5, 6, 7, 8) ¦ delete list[2] ¦ Object.defineProperty(list, 2, { get: () => 8 }) ¦ Object.setPrototypeOf(list, [4, 5, 6, 7]) ¦ Object.freeze(list) ¦ (list.length = 0, churn())
+= MEDDLING
+setHook(() => { @arrow @v.arr.length = 0; }); ¦ setHook(() => { @arrow delete @v.obj.@KEY; }); ¦ setHook(() => { @arrow @v.typed.buffer.transfer(); }); ¦ setHook(churn);

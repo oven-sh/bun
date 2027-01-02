@@ -52,6 +52,13 @@ fn u_toupper(c: UChar32) -> UChar32 {
     ucase::to_upper(c as u32) as UChar32
 }
 
+/// Accepts only `U_FOLD_CASE_DEFAULT`.
+#[capi]
+fn u_foldCase(c: UChar32, options: u32) -> UChar32 {
+    debug_assert_eq!(options, 0);
+    ucase::fold(c as u32) as UChar32
+}
+
 #[capi]
 fn u_charDirection(c: UChar32) -> UCharDirection {
     ubidi_props::ubidi_get_class(c as u32)

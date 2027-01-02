@@ -99,6 +99,10 @@ bun_output::declare_scope!(DNSResolver, visible);
 #[path = "dns_sd.rs"]
 pub(crate) mod dns_sd;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "static_dns.rs"]
+mod static_dns;
+
 // ──────────────────────────────────────────────────────────────────────────
 // normalizeDNSName
 // ──────────────────────────────────────────────────────────────────────────

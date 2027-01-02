@@ -30,6 +30,8 @@ mod dom_exception;
 pub use dom_exception::DOMException;
 #[path = "webcore/DOMURL.rs"]
 pub(crate) mod dom_url;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use dom_url::static_tier as static_url;
 pub use dom_url::{DOMURL, ToFileSystemPathError};
 #[path = "webcore/envelope.rs"]
 mod envelope;
@@ -86,7 +88,7 @@ pub use performance_observer::{
 pub mod structured_clone;
 #[path = "webcore/subtle_crypto.rs"]
 pub(crate) mod subtle_crypto;
-pub use subtle_crypto::{CryptoKey, SubtleCrypto};
+pub use subtle_crypto::{CryptoKey, SubtleCrypto, stringify_jwk, usage_names};
 
 #[path = "webcore/transfer_list.rs"]
 mod transfer_list;

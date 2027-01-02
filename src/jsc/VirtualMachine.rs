@@ -356,7 +356,7 @@ pub struct VirtualMachine {
     /// formatter. Installed by `bun test --reporter=junit`.
     pub on_print_error_zig_exception: Cell<Option<fn(&ZigException<'_>)>>,
     pub(crate) is_handling_uncaught_exception: Cell<bool>,
-    pub(crate) exit_on_uncaught_exception: Cell<bool>,
+    pub exit_on_uncaught_exception: Cell<bool>,
     /// An earlier `--hot` run ended with an unhandled error. Its `beforeExit` listeners are still registered.
     hot_run_failed: Cell<bool>,
     /// The watcher's loop turned after an unhandled error, so that error did not stop the timers.
@@ -502,6 +502,9 @@ unsafe extern "C" {
     safe fn Process__dispatchOnExit(global: &JSGlobalObject, code: u8);
     safe fn Bun__closeAllSQLiteDatabasesForTermination(global: &JSGlobalObject);
     safe fn Bun__closeAllNodeSqliteDatabasesForTermination(global: &JSGlobalObject);
+    safe fn Bun__hasSQLiteTransaction(global: &JSGlobalObject) -> bool;
+    safe fn Bun__StaticTier__hooks() -> JSValue;
+    safe fn Bun__StaticTier__nanoseconds() -> u64;
     safe fn Bun__WebView__closeAllForTermination();
     safe fn Zig__GlobalObject__prepareForDestruction(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__forbidExecution(global: &JSGlobalObject);
@@ -753,6 +756,8 @@ pub struct ExitHandler {
     pub exit_code: Cell<u8>,
     /// `bun test` sets this at the end of a run unless `node:test` APIs were used: jest and vitest never fire a test file's `process.on('exit')` listeners.
     pub skip_exit_listeners: Cell<bool>,
+    /// A static program has started this VM in a listener of that 'beforeExit'.
+    pub(crate) skip_next_before_exit: Cell<bool>,
     /// `process.exit()`, a fatal error or the end of a `bun test` run, as opposed to the event loop running dry.
     /// See `VirtualMachine::exit_tears_down_napi_envs`.
     pub requested: Cell<bool>,
@@ -816,6 +821,12 @@ impl ExitHandler {
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: u8) {
         vm.exit_handler.exit_code.set(code);
+    }
+
+    /// For the static tier, whose listener of 'uncaughtException' may start the engine.
+    #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn Bun__setIsHandlingUncaughtException(vm: &VirtualMachine, value: bool) {
+        vm.is_handling_uncaught_exception.set(value);
     }
 
     pub(crate) fn dispatch_on_exit(vm: &VirtualMachine) {
@@ -1511,7 +1522,7 @@ impl VirtualMachine {
         self.has_queued_work_excluding_immediates() || self.has_immediates()
     }
 
-    fn count_unhandled_error(&self) {
+    pub fn count_unhandled_error(&self) {
         self.unhandled_error_counter.update(|n| n + 1);
         // The run loop polls once more before it checks `is_event_loop_alive`.
         self.uws_loop.wakeup();
@@ -1542,6 +1553,7 @@ impl VirtualMachine {
             return true;
         }
         let timers = (runtime_hooks().timers_left)();
+        let refs = refs + u32::from(timers.has_static_poll);
         timers.armed
             || self.has_handles(timers.holds_loop_ref, refs)
             || self.has_handles_off_the_loop()
@@ -1874,7 +1886,9 @@ impl VirtualMachine {
             self.exit_on_uncaught_exception.set(true);
             return false;
         }
-        ExitHandler::dispatch_on_before_exit(self);
+        if !self.exit_handler.skip_next_before_exit.take() {
+            ExitHandler::dispatch_on_before_exit(self);
+        }
         true
     }
 
@@ -2080,6 +2094,35 @@ impl VirtualMachine {
         }
         VM.set(None);
         exit_code
+    }
+
+    /// One of `nativeHooks` in the `engine.js` of the static tier, if this thread has that.
+    pub fn static_tier_hook(&self, name: &str) -> JsResult<Option<JSValue>> {
+        let hooks = Bun__StaticTier__hooks();
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        hooks.get(self.global(), name)
+    }
+
+    /// Lets the static tier drop what it no longer uses, before the timer of the collector collects.
+    pub(crate) fn tick_static_tier(&self) {
+        let Ok(Some(tick)) = self.static_tier_hook("tick") else {
+            return;
+        };
+        let has_lock = bun_removable_features::call_removable!(
+            Sqlite,
+            ReturnDefault,
+            Bun__hasSQLiteTransaction,
+            self.global()
+        );
+        self.event_loop().run_callback(
+            crate::ContextId::NONE,
+            tick,
+            self.global(),
+            JSValue::UNDEFINED,
+            &[JSValue::js_boolean(has_lock)],
+        );
     }
 
     /// Checkpoint + close the sqlite connections *this* VM opened, while it is
@@ -2446,6 +2489,8 @@ pub struct TimersLeft {
     pub armed: bool,
     /// All ref'd JS timers share one loop ref, including fake ones that nothing fires.
     pub holds_loop_ref: bool,
+    /// The loop polls that of a static program, even when it is empty. `armed` covers what is in it.
+    pub has_static_poll: bool,
 }
 
 /// Which of its timers a `--hot` run takes with it.
@@ -2715,6 +2760,21 @@ fn get_origin_timestamp() -> u64 {
     (now - ORIGIN_RELATIVE_EPOCH).max(0) as u64
 }
 
+/// The engine of a static program may start at any time, and continues the program's clock.
+#[cold]
+fn origin_of_static_tier() -> (std::time::Instant, u64) {
+    use std::time::{Duration, Instant};
+    // A reading is early by the time between its two calls, so the latest is the best.
+    let read = || {
+        let now = Instant::now();
+        now.checked_sub(Duration::from_nanos(Bun__StaticTier__nanoseconds()))
+            .unwrap_or(now)
+    };
+    let timer = read().max(read()).max(read());
+    let timestamp = get_origin_timestamp().saturating_sub(Bun__StaticTier__nanoseconds());
+    (timer, timestamp)
+}
+
 impl VirtualMachine {
     /// `VirtualMachine.init(opts)` — allocate + wire the per-thread VM.
     ///
@@ -2728,8 +2788,13 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&'static VirtualMachine> {
         jsc::mark_binding();
 
-        let origin_timer = std::time::Instant::now();
-        let origin_timestamp = get_origin_timestamp();
+        let is_main_thread = matches!(opts.thread, VmThread::Main);
+        let (origin_timer, origin_timestamp) =
+            if is_main_thread && crate::event_loop::Bun__StaticTier__isRunning() {
+                origin_of_static_tier()
+            } else {
+                (std::time::Instant::now(), get_origin_timestamp())
+            };
 
         let console = crate::console_object::ConsoleObject::new(
             bun_core::Output::raw_error_writer(),
@@ -2737,7 +2802,6 @@ impl VirtualMachine {
             (opts.cli_args.as_deref().unwrap_or(&opts.transform_options)).console_depth,
         );
 
-        let is_main_thread = matches!(opts.thread, VmThread::Main);
         let (context_id, worker_kind) = match opts.thread {
             VmThread::Main => (1, 0),
             VmThread::Worker { kind, context_id } => (context_id, kind as u8),
@@ -5472,6 +5536,10 @@ impl VirtualMachine {
         // once the AggregateError branch is taken).
         let global_ref = self.global();
 
+        let value = value.likeness(global_ref).unwrap_or_else(|_| {
+            global_ref.clear_exception();
+            value
+        });
         let errors = if value.is_aggregate_error(global_ref) {
             match value.fast_get(global_ref, jsc::BuiltinName::errors) {
                 Ok(errors) => errors,
@@ -5680,12 +5748,22 @@ impl VirtualMachine {
         trace: &crate::ZigStackTrace<'_>,
         allow_ansi_colors: bool,
     ) -> crate::CrateResult<()> {
-        use crate::zig_stack_frame::LineColumn;
         let stack = trace.frames();
         if stack.is_empty() {
             return Ok(());
         }
         let dir = VirtualMachine::get().top_level_dir();
+        Self::print_stack_frames(writer, stack, dir, allow_ansi_colors)
+    }
+
+    /// Needs no VM. With colors, `dir` is dimmed where a path starts with it.
+    pub fn print_stack_frames(
+        writer: &mut dyn bun_io::Write,
+        stack: &[crate::ZigStackFrame<'_>],
+        dir: &[u8],
+        allow_ansi_colors: bool,
+    ) -> crate::CrateResult<()> {
+        use crate::zig_stack_frame::LineColumn;
         let mut has_frame_of_throw = false;
 
         for frame in stack {
@@ -7024,6 +7102,30 @@ impl Drop for OnResolveScope<'_> {
             t.resolver.resolves_for_code_from_disk = self.resolves_for_code_from_disk;
         });
     }
+}
+
+/// For packages/bun-static/runtime/loader.js, whose files the resolver does not know.
+#[unsafe(no_mangle)]
+pub extern "C" fn Bun__StaticTier__askPlugins(
+    global: &JSGlobalObject,
+    name: &bun_core::String,
+    importer: &bun_core::String,
+    kind: i32,
+) -> JSValue {
+    use crate::StringJsc as _;
+    crate::host_fn::to_js_host_call(global, || {
+        let mode = match kind {
+            0 => ResolveMode::Esm,
+            1 => ResolveMode::Require,
+            2 => ResolveMode::RequireResolve,
+            _ => return Ok(JSValue::from(global.has_on_load(&name.to_utf8())?)),
+        };
+        match run_on_resolve(global, name, importer, true, mode)? {
+            None => Ok(JSValue::UNDEFINED),
+            Some(Ok(key)) => key.to_js(global),
+            Some(Err(error)) => Err(global.throw_value(error)),
+        }
+    })
 }
 
 /// `None` when no `Bun.plugin()` `onResolve` callback claimed the specifier.

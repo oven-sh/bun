@@ -52,6 +52,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include "DOMIsoSubspaces.h"
 #include "DOMClientIsoSubspaces.h"
 #include "BunClientData.h"
+#include "ZeroStack.h"
 
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSCast.h>
@@ -744,6 +745,29 @@ extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC:
         db->closeInternal(false);
     }
 }
+
+#if !LAZY_LOAD_SQLITE
+// A collection follows, which would keep each database whose address is still in a register or on the stack.
+#if OS(LINUX)
+[[gnu::zero_call_used_regs("all-gpr")]]
+#endif
+static NEVER_INLINE bool hasTransaction(JSC::VM* vm)
+{
+    WTF::Locker locker { openDatabasesLock };
+    for (auto& entry : openDatabases()) {
+        if (entry.value.vm == vm && entry.key->connection() && sqlite3_txn_state(entry.key->connection(), nullptr) != SQLITE_TXN_NONE)
+            return true;
+    }
+    return false;
+}
+
+extern "C" bool Bun__hasNodeSqliteTransaction(JSC::VM* vm)
+{
+    bool result = hasTransaction(vm);
+    Bun__zeroStackBelow();
+    return result;
+}
+#endif
 
 // The databases script of a Bun.ModuleGraph opened, when that graph is disposed.
 extern "C" void Bun__closeNodeSqliteDatabasesOfGraphContext(WebCore::ScriptExecutionContextIdentifier graphContext)

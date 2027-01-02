@@ -1460,6 +1460,13 @@ static std::optional<WTF::String> sliceAnsiImpl(std::span<const Char> input, dou
 // JavaScript Binding
 // ============================================================================
 
+std::optional<WTF::String> sliceAnsiText(StringView text, double start, double end, StringView ellipsis, size_t ellipsisWidth, bool ambiguousIsWide)
+{
+    if (text.is8Bit())
+        return sliceAnsiImpl<Latin1Character>(text.span8(), start, end, ellipsis, ellipsisWidth, ambiguousIsWide);
+    return sliceAnsiImpl<UChar>(text.span16(), start, end, ellipsis, ellipsisWidth, ambiguousIsWide);
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionBunSliceAnsi, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = globalObject->vm();

@@ -1,4 +1,8 @@
-use bun_core::strings;
+use std::borrow::Cow;
+
+use bun_alloc::AllocError;
+use bun_base64::DecodeAllocError;
+use bun_core::{handle_oom, strings};
 
 struct PercentEncoding;
 
@@ -91,7 +95,10 @@ impl PercentEncoding {
         let mut ret: Option<Vec<u8>> = None;
         // errdefer: `ret` is a Vec — drops automatically on `?` error path
         let mut ret_index: usize = 0;
-        let mut i: usize = 0;
+        let mut i = match strict {
+            true => 0,
+            false => strings::index_of_char_usize(path, b'%').unwrap_or(path.len()),
+        };
 
         while i < path.len() {
             if path[i] == b'%'
@@ -99,12 +106,16 @@ impl PercentEncoding {
                 && path[i + 1].is_ascii_hexdigit()
                 && path[i + 2].is_ascii_hexdigit()
             {
-                let buf = ret.get_or_insert_with(|| {
-                    let mut buf = vec![0u8; path.len()];
-                    buf[..i].copy_from_slice(&path[0..i]);
-                    ret_index = i;
-                    buf
-                });
+                let buf = match &mut ret {
+                    Some(buf) => buf,
+                    None => {
+                        let mut buf = bun_core::vec::try_zeroed(path.len())
+                            .map_err(|_| EncodeError::OutOfMemory)?;
+                        buf[..i].copy_from_slice(&path[0..i]);
+                        ret_index = i;
+                        ret.insert(buf)
+                    }
+                };
 
                 // charToDigit can't fail because the chars are validated earlier
                 buf[ret_index] = bun_core::fmt::hex_pair_value(path[i + 1], path[i + 2]).unwrap();
@@ -189,46 +200,59 @@ impl<'a> DataURL<'a> {
 
     /// Decodes the data from the data URL. Always returns an owned slice.
     pub fn decode_data(&self) -> Result<Vec<u8>, DecodeDataError> {
+        let data = handle_oom(self.percent_decoded());
+        if !self.is_base64 {
+            return Ok(data.to_vec());
+        }
         // `import` and the bundler also take the URL-safe alphabet.
-        self.decode_data_with(|base64| {
-            let decoded = bun_base64::decode_alloc(base64).ok()?;
-            (decoded.len() == bun_base64::decode_len(base64)).then_some(decoded)
-        })
+        (bun_base64::decode_alloc(&data).ok())
+            .filter(|decoded| decoded.len() == bun_base64::decode_len(&data))
+            .ok_or(DecodeDataError::Base64DecodeError)
     }
 
-    fn decode_data_with(
-        &self,
-        decode_base64: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
-    ) -> Result<Vec<u8>, DecodeDataError> {
-        let percent_decoded_owned: Option<Vec<u8>> = PercentEncoding::decode_unstrict(self.data)?;
-        let percent_decoded: &[u8] = percent_decoded_owned.as_deref().unwrap_or(self.data);
-
-        if self.is_base64 {
-            return decode_base64(percent_decoded).ok_or(DecodeDataError::Base64DecodeError);
-        }
-
-        Ok(percent_decoded.to_vec())
+    fn percent_decoded(&self) -> Result<Cow<'a, [u8]>, AllocError> {
+        let decoded = PercentEncoding::decode_unstrict(self.data).map_err(|_| AllocError)?;
+        Ok(decoded.map_or(Cow::Borrowed(self.data), Cow::Owned))
     }
 
     /// https://fetch.spec.whatwg.org/#data-url-processor; `input` is the serialized URL without its fragment.
     pub fn process_for_fetch(input: &[u8]) -> Option<FetchDataURL> {
         let parsed = DataURL::parse(input).ok()??;
-        let body = parsed
-            .decode_data_with(|base64| bun_base64::decode_forgiving_alloc(base64).ok())
-            .ok()?;
+        let body = match handle_oom(parsed.body_for_fetch())? {
+            Cow::Owned(body) if parsed.is_base64 => body,
+            body => body.to_vec(),
+        };
+        let mime_type = handle_oom(parsed.mime_type_for_fetch());
+        Some(FetchDataURL { mime_type, body })
+    }
 
-        let mut mime_type = parsed.mime_type;
-        let mime_type_buf;
-        if mime_type.first() == Some(&b';') {
-            mime_type_buf = [b"text/plain".as_slice(), mime_type].concat();
-            mime_type = &mime_type_buf;
+    /// `None` if it is not valid.
+    pub fn body_for_fetch(&self) -> Result<Option<Cow<'a, [u8]>>, AllocError> {
+        let data = self.percent_decoded()?;
+        if !self.is_base64 {
+            return Ok(Some(data));
         }
+        match bun_base64::decode_forgiving_alloc(&data) {
+            Ok(body) => Ok(Some(Cow::Owned(body))),
+            Err(DecodeAllocError::DecodingFailed) => Ok(None),
+            Err(DecodeAllocError::OutOfMemory) => Err(AllocError),
+        }
+    }
 
-        Some(FetchDataURL {
-            mime_type: bun_http_types::MimeType::serialize_mime_type(mime_type)
-                .unwrap_or_else(|| b"text/plain;charset=US-ASCII".to_vec()),
-            body,
-        })
+    pub fn mime_type_for_fetch(&self) -> Result<Vec<u8>, AllocError> {
+        const DEFAULT: &[u8] = b"text/plain";
+        let mut mime_type = self.mime_type;
+        let mut completed = Vec::new();
+        if mime_type.first() == Some(&b';') {
+            completed
+                .try_reserve_exact(DEFAULT.len() + mime_type.len())
+                .map_err(|_| AllocError)?;
+            completed.extend_from_slice(DEFAULT);
+            completed.extend_from_slice(mime_type);
+            mime_type = &completed;
+        }
+        Ok(bun_http_types::MimeType::serialize_mime_type(mime_type)?
+            .unwrap_or_else(|| b"text/plain;charset=US-ASCII".to_vec()))
     }
 
     /// Returns the shorter of either a base64-encoded or percent-escaped data URL

@@ -604,6 +604,9 @@ void materializeNativeSource(JSC::JSGlobalObject*, JSReadableStream*); // userJS
 // process.stdin pauses the file source it shares with Bun.stdin.stream(); the next reader makes it read again.
 void resumeNativeSource(JSReadableStream*); // userJS: no (a paused source reads at once; a pull that settles reacts in a microtask, as in nativeSourcePull) — BunStreamSource.cpp
 void nativeSourceReaderReleased(JSC::JSObject* handle); // userJS: no — BunStreamSource.cpp
+// For a stream with m_isStaticInput.
+void staticInputReleased(JSReadableStream*); // userJS: no — BunStreamSource.cpp
+void setStaticInputAwaited(JSReadableStream*, bool); // userJS: no — BunStreamSource.cpp
 
 // The SourceKind::Native algorithm ARMS. The pull/cancel dispatch is a TOTAL
 // `switch (m_algorithms.kind)` in JSReadableStreamDefaultController.cpp (a Native source is
@@ -632,7 +635,9 @@ void directStreamControllerClearSource(JSDirectStreamController*); // userJS: no
 // BunStreamConsumers.h.
 
 JSC::JSValue readableStreamToText(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
-JSC::JSValue readableStreamToArray(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
+enum class ChunkArrayUse : bool { Returned,
+    Concatenated };
+JSC::JSValue readableStreamToArray(JSC::JSGlobalObject*, JSReadableStream*, ChunkArrayUse); // userJS: yes — BunStreamConsumers.cpp
 JSC::JSValue readableStreamToArrayBuffer(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
 JSC::JSValue readableStreamToBytes(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
 JSC::JSValue readableStreamToJSON(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
@@ -650,7 +655,7 @@ JSC::JSValue tryUseReadableStreamBufferedFastPath(JSC::JSGlobalObject*, JSReadab
 // conversion (BunStreamConsumers.cpp convertChunksToText); BOM-strips its result.
 JSC::JSValue readableStreamIntoText(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
 // toArray's generic path (getReader + readMany until done).
-JSC::JSValue readableStreamIntoArray(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
+JSC::JSValue readableStreamIntoArray(JSC::JSGlobalObject*, JSReadableStream*, ChunkArrayUse); // userJS: yes — BunStreamConsumers.cpp
 // Drops one leading U+FEFF.
 WTF::String withoutUTF8BOM(const WTF::String&); // userJS: no — BunStreamConsumers.cpp
 // UTF-8 size / write via the simdutf-backed Buffer encoders. Lone surrogates count (and write) as

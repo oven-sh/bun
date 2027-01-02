@@ -1,0 +1,160 @@
+# The ways into, through and out of a holder. cases.ts explains the notation.
+
+%let = «const¦const¦let¦var»
+%zero = «0¦0¦0¦"0"¦i & 0¦-0¦"" + (i & 0)»
+%a = «.a¦.a¦.a¦?.a¦["a"]¦[NAMES[0]]¦[KEYS[0]]»
+%test = «yes¦yes¦!late¦i >= 0¦tick & 1»
+%walk = «forEach¦some¦every¦find¦findLast¦findIndex¦findLastIndex¦map¦filter¦flatMap»
+%many = «1¦2¦3¦5¦9¦17¦33¦70»
+%other = «0¦null¦undefined¦u¦p¦[tick]¦({ a: tick })¦s + t»
+
+[plain]
+n > A: [X«, 1¦, 1¦»]
+n > O: { a: X«¦¦, b: 1» }
+n > F: () => X
+n > S: «s + t¦´§{s}§{t}´»
+
+[string]
+# Each site has a proof of its own, so one case can try several.
+%spelled = «(s + t)¦´§{s}§{t}´¦´§{s}§{t}, and then some more of a text´¦(s + t + 1).slice(0, -1)¦u¦«(LONG[«0¦i % 5»] + s)¦[s, t].join("")¦JSON.stringify(u)¦u.toUpperCase()¦u.replace("a", w)¦path.join(s, t)»»
+%cut = «¦¦.slice(1)¦.slice(1)¦.«trim()¦substring(1, 40)¦split("/")[0]¦match(/[^]*/)[0]¦replace(/^./, "")¦toLowerCase()»»
+n > S: «s + t¦´§{s}§{t}´¦%spelled%cut¦%spelled%cut¦%strings¦%strings¦%strings¦%strings¦%strings¦%strings»
+%strings = below(2) ? below(2) ? s + t : (s + t + 1).slice(0, -1) : below(2) ? %spelled%cut : %spelled%cut
+n > R: %literal
+
+[hold]
+> A: «[X]¦[X]¦[X, X]»
+> O: { a: X«¦¦, b: 1» }
+> M: new Map().set("a", X)
+> K: «new Map().set(X, 1)¦new Map([[X, 1]])¦new Map([{ 0: X }])¦new Map(new Map().set(X, 1))»
+> T: new Set().add(X)
+> F: () => X
+
+[wrap]
+> A: «[X]¦[X]¦[X, X]¦[X, tick]¦[X, , X]¦[X, ...[X]]¦[...[], X]¦[X, {{X, }}]»
+> A: «Array.of(X)¦new Array(X, X)¦Array(2).fill(X)¦[].concat([X])¦[0].with(0, X)¦[].toSpliced(0, 0, X)»
+> A: %let Y = «[]¦[]¦new Array()¦[0].slice(1)¦Array.from([])¦[0].filter(Boolean)»; «Y.push(X)¦Y.push(X, X)¦Y.unshift(X)¦Y[%zero] = X¦Y[Y.length] = X¦Y.splice(0, 0, X)¦Y.push(...[X])¦Y[0] ??= X¦[Y[0]] = [X]¦Array.prototype.push.call(Y, X)¦Y.push.apply(Y, [X])»;
+> A: const Y = «[]¦new Array(3)¦[0.5]»; for (let _k = 0; _k < %many; _k++) Y[_k] = X;
+> A: function _f(«¦¦_a, »..._r) { return _r; } @ _f(«X, X¦...[X, X]¦X, {{X, }}»)
+> A: function _f() { return «[...arguments]¦Array.from(arguments)¦[arguments[0]]¦[arguments[i & 0]]¦Array.prototype.slice.call(arguments)»; } @ _f(X)
+> A: «[1, 2].map(() => X)¦[1].flatMap(() => [X])¦Array.from(«[1]¦{ length: 2 }¦"ab"¦new Set([1])», () => X)¦[1].map(function () { return this; }, X)¦Array.from([1], function () { return this; }, X)»
+> A: [1, 2].reduce(_a => «(_a.push(X), _a)¦[..._a, X]», [])
+> O: «{ a: X }¦{ a: X }¦{ b: tick, a: X }¦{ a: X, b: X }¦{ a: 0, a: X }¦{ [NAMES[0]]: X }¦{ a: X, 0: X }¦{ __proto__: null, a: X }¦{ ...p, a: X }¦{ {{k#: #, }} a: X }¦{ a: X, m() { return this.a; } }»
+> O: «{ get a() { return X; } }¦{ __proto__: { a: X } }¦Object.create({ a: X })¦Object.defineProperty({}, "a", { value: X, enumerable: true })»
+> O: %let Y = «{}¦{ a: null }¦{ b: 1 }¦{ ...{ b: 1 } }¦Object()¦Object.fromEntries([])¦[]¦new Map()¦() => 1¦/a/»; «Y.a = X¦Y.a = X¦Y[NAMES[0]] = X¦Y.a ??= X¦({ b: Y.a } = { b: X })¦for (Y.a of [X]);¦{{Y.k# = #; }} Y.a = X¦Object.assign(Y, { a: X })»;
+> O: class _C { «¦a;¦a = null;¦b = [];» constructor(x) { this.a = x; «¦¦if (late) keep(this);¦if (late) return p;¦this.f = () => this;» } m() { return this.a; } } @ new _C(X)
+> O: class _C { #a; constructor(x) { this.#a = x; } get a() { return this.#a; } set a(x) { «this.#a = x¦keep(x)¦keep(this)»; } } @ new _C(X)
+> O: class _B { constructor(x) { this.a = x; «¦¦if (late) keep(this);¦if (late) return { a: x };» } } class _C extends _B { «¦b = 1;¦b = keep(this);¦constructor(x) { super(x); this.b = x; }» } @ new _C(X)
+> O: class _C { constructor(x) { this.a = x; } } @ if (late) Object.«defineProperty(_C.prototype, "«a¦b»", { get: spy, set: spy })¦setPrototypeOf(_C.prototype, parents[i & 3])»; const Y = new _C(X);
+> O: function _C(x) { this.a = x; } @ new _C(X)
+> O: new (class { a = X; })()
+> E: ["a", X]
+> M: const Y = new Map(); «¦¦for (let _k = 0; _k < %many; _k++) Y.set(_k, X);» Y.«set("a", X)¦set("b", X).set("a", X)¦getOrInsert("a", X)»;
+> K: «new Map().set(X, 1)¦new Map([[X, 1]])»
+> T: const Y = new Set(); Y.add(X); «¦¦for (let _k = 0; _k < %many; _k++) Y.add(_k);»
+> F: «() => X¦function () { return X; }¦(_a = X) => _a¦(() => () => X)()¦(x => x).bind(null, X)¦function _g(k) { return k ? X : _g(1); }»
+> F: let _c«¦ = 0», _d = 0; const Y = () => (_d++, _c); «_c = X¦(() => { _c = X; })()¦[X].forEach(x => { _c = x; })»;
+> F: function _f(x) { «¦if (late) x = 0;» return () => x; } @ _f(X)
+> F: let Y; for (let _c = X, _k = 0; _k < 2; _k++) Y «??=¦=» () => («_k++¦_k», _c);
+> G: function* _g(x) { «yield x; yield x¦yield* [x]¦try { yield x; } finally { peek(x); }»; } @ _g(X)
+> G: (function* () { yield X; })()
+> O A: const Y = { a: [] }; «Y.a.push(X)¦Y.a[0] = X¦const { a: _a } = Y; _a.push(X)¦(o => o.a)(Y).push(X)»;
+> A O: const Y = [{}]; «Y[0].a = X¦for (const _o of Y) _o.a = X¦Y.forEach(o => { o.a = X; })¦Y.at(0).a = X»;
+
+[unwrap]
+A >: «X[%zero]¦X[0]¦X.at(0)¦X.at(-1)¦X[X.length - 1]¦X.pop()¦X.shift()¦X.find(() => true)¦X.findLast(x => x)¦Reflect.get(X, 0)»
+A >: «const [Y] = X¦const [Y = 0, _b] = X¦const { 0: Y } = X¦const [Y, ..._r] = X¦let Y; [Y] = X»;
+A >: X.«reduce¦reduce¦reduceRight»(«a => a¦(a, x) => x¦(a, x) => x, 0¦(a, x, k, all) => all[0], 0¦(a, x) => a ?? x, undefined»)
+A >: let Y; X.%walk(«x => { Y = x; }¦(x, k, all) => { Y = all[0]; }¦(...r) => { Y = r[0]; }¦function () { Y = arguments[2][0]; }»);
+A >: let Y = 0; «[0, ...X]¦[...X, 0]¦X».sort((a, b) => ((Y ||= «a¦b»), 0));
+A >: let Y; «for (const _k in X)¦for (let _k = 0; _k < X.length; _k++)¦for (const _k of X.keys())» Y ??= X[_k];
+A >: function _f(a, b) { return «a¦b ?? a¦arguments[0]»; } @ «_f(...X)¦_f(...X, 0)¦_f.apply(null, X)¦_f.call(null, ...X)¦_f.call(...[0, ...X])¦Reflect.apply(_f, null, X)»
+ATG >: let Y; for (const _x of X) { Y ??= _x; «¦break;¦if (yes) continue;» }
+ATG >: «const [Y] = X¦let Y; for (Y of X) break¦let Y; Array.from(X, x => { Y ??= x; })¦let Y; X.forEach(x => { Y ??= x; })¦const Y = (x => x)(...X)»;
+O >: X%a
+O >: «const { a: Y } = X¦const { a: Y = 0, ..._r } = X¦const { [NAMES[0]]: Y } = X¦const Y = (({ a }) => a)(X)¦const Y = X.m ? X.m() : X.a¦const Y = X.a ||= 0»;
+O >: let Y; for (const _k in X) «¦if (Object.hasOwn(X, _k))» Y = X[_k];
+O >: function _f() { return this.a; } @ «const Y = _f.call(X)¦X.m = _f; const Y = X.m()¦const Y = [0].map(_f, X)[0]»;
+E >: «const Y = X[1]¦const [, Y] = X¦const [_k, Y] = X¦const Y = X.pop()¦const Y = X.reverse()[0]¦X.shift(); const [Y] = X»;
+M >: X.get("a")
+M >: let Y; «for (const [_k, _x] of X) Y = _x¦for (const _e of X) Y = _e[1]¦X.forEach(x => { Y = x; })¦for ([, Y] of X.entries());»;
+K >: let Y; «for (const [_k] of X) Y = _k¦X.forEach((x, k) => { Y = k; })¦[[Y]] = X»;
+F >: «X()¦X()¦X?.()¦X.call(null)¦X.apply(null, [])¦X(...[])¦[undefined].map(X)[0]¦Array.from([undefined], X)[0]¦({ m: X }).m()¦[0].reduce(X, undefined)»
+G >: X.next().value
+
+[convert]
+A > A: X.«slice()¦slice(0, 1)¦splice(0)¦splice(0, 1, 0)¦filter(() => true)¦filter(Boolean)¦map(x => x)¦map(Object)¦flatMap(x => [x])¦reverse()¦sort(() => 0)¦sort()¦concat()¦toReversed()¦copyWithin(0, 0)¦valueOf()»
+A > ?: X.«flat()¦flat(n)¦flatMap(x => x)»
+A A > A: X.«flat()¦flatMap(x => x)¦reduce((a, x) => a.concat(x), [])»
+ATG > A: «[...X]¦[...X, ...X]¦Array.from(X)¦Array.from(X, x => x)¦((...r) => r)(...X)»
+ATG > A: «const [...Y] = X¦const Y = []; Y.push(...X)¦const Y = []; for (const _x of X) Y.push(_x)»;
+ATG > T: new Set(X)
+ATM > G: X.values()
+TK > G: X.keys()
+ATG > G: X[Symbol.iterator]()
+ATM > G E: X.entries()
+AO > A: Object.values(X)
+AO > A E: Object.entries(X)
+A > A: Array.from({ «...X¦0: X[0]», length: 1 })
+M > A E: «[...X]¦Array.from(X)¦Array.from(X, e => e)¦((...r) => r)(...X)¦[...new Set(X)]»
+M > E: let Y; for (const _e of X) Y ??= _e;
+K > A A: «[...X]¦Array.from(X)»
+M > M: new Map(X)
+K > K: new Map(X)
+M > O: Object.fromEntries(X)
+ATG E > M: new Map(X)
+ATG E > O: Object.fromEntries(X)
+ATG E >: let Y; for (const [_k, _x] of X) Y = _x;
+ATG A > K: new Map(X)
+> M: new Map([«["a", X]¦{ 0: "a", 1: X }»])
+O > O: «{ ...X }¦{ ...X, b: 1 }¦{ b: 1, ...X }¦{ ...p, ...X }¦{ ...X, ...X }¦{ ...(yes && X) }¦Object.assign({}, X)¦Object(X)¦Object.freeze(X)¦X.valueOf()»
+O > O: const { «b: _b¦[name + 1]: _b», ...Y } = X;
+O > O: const Y = {}; «for (const _k in X) Y[_k] = X[_k]¦for (const _k of Object.keys(X)) Y[_k] = X[_k]¦for (const [_k, _x] of Object.entries(X)) Y[_k] = _x»;
+O > O: Object.fromEntries(Object.entries(X).«map(([k, x]) => [k, x])¦filter(([k]) => k !== "b")¦map(e => e)¦filter(e => keep(e))»)
+T > T: X.add(1)
+M > M: X.set("b", 1)
+
+[pass]
+>: «%test ? X : %other¦late ? %other : X¦X ?? 0¦X || 0¦X && X¦(peek(X), X)»
+>: let Y = 0; if (%is) «Y = X;¦peek(X); else Y = X;¦peek(X); else keep(X);¦keep(X); else Y = X;»
+%is = «¦!»(«X¦typeof X «===¦!==¦==» "«object¦string¦function¦undefined¦number»"¦X «===¦!==¦==¦!=» «null¦undefined¦""¦"ab"¦0¦u¦X¦true»¦Array.isArray(«X¦X¦p, X¦...[X]»)¦X instanceof «Array¦Object¦Map»¦Object(X) === X¦X?.length»)
+>: let _a = «X¦0», _b = X, Y; for (let _k = 0; _k < 3; _k++) { if («!_a¦typeof _a === "number"») Y = _b; else Y = _a; [_a, _b] = [_b, _a]; }
+>: let Y; try { throw X; } catch (e) { Y = e; }
+>: let Y = X; try { if (yes) null.a; Y = 0; } catch { «¦keep(Y);» }
+>: function _f(x) { try { return «x¦0»; } finally { «churn(1)¦if (yes) return x»; } } @ _f(X)
+>: function _f(a, b, c, k) { return k ? «_f¦_g»(c, a, b, k - 1) : «c¦c¦(keep(c), 0)»; } function _g(a, b, c, k) { return _f(a, b, c, k); } @ «¦peek(_g([1], 0, 0, 0));¦peek(_f([1], 0, 0, 0));» const Y = «_f¦_g»(X, 0, 0, «2¦5»);
+>: function _f(x, k) { return k ? _f(«[x], k - 1)[0]¦{ a: x }, k - 1).a¦() => x, k - 1)()¦[{ a: x }], k - 1)[0].a» : x; } @ _f(X, «1¦3¦9»)
+>: let _l = { a: X, next: null }; for (let _k = 0; _k < %many; _k++) _l = { a: 0, next: _l }; while (_l.next) _l = _l.next; const Y = _l.a;
+>: const _h = { next: null }; let _l = _h; for (let _k = 0; _k < 3; _k++) _l = _l.next = { a: X, next: null }; const Y = _h.next.next.a;
+>: const _o = { a: X, o: null }; _o.o = «_o¦{ o: _o }»; const Y = _o.o.o.a;
+>: {{[}}X{{]}}{{[0]}}
+>: {{function _f#(x) { return _f##(x); } }} function _f###(x) { return «x¦keep(x)»; } @ _f0(X)
+>: function _f({{a#, }}x) { return x; } @ _f({{#, }}X)
+>: function _f() { return arguments[arguments.length - 1]; } function _g(...r) { return «_f(...r)¦r[r.length - 1]¦r.at(-1)¦_f.apply(this, arguments)»; } @ «_f¦_g»({{#, }}X)
+>: let Y = X; {{if (i === 99 + #) Y = [#]; }}
+>: function _f(a, b = a) { return b; } @ _f(X«¦, undefined¦, v»)
+>: function _f(parts, x) { return x; } @ _f´a§{X}´
+>: function _f() { "use strict"; return this; } @ _f.«call(X)¦apply(X)¦call.call(_f, X)¦call(...[X])¦bind(X)()»
+>: «[]¦[1, 2]».reduce(a => a, X)
+>: let Y; new Promise(«() => { Y = X; }¦r => { r(Y = X); }»);
+>: const _g = (function* () { «return yield¦yield yield»; })(); _g.next(); const Y = _g.«next¦next¦return»(X).value;
+>: Object.getPrototypeOf(«{ __proto__: Object(X) }¦Object.create(Object(X))»)
+# One call that is harmless, and one that only seems so.
+%bad = «keep¦veiled(«x => keep(x)¦x => x¦function () { keep(this); }»)¦veiled(x => keep(x))¦x => keep(x)¦x => x¦spy¦p¦late ? keep : peek¦function () { keep(this); }»
+>: function _f(x, f) { return «f(x)¦f.call(0, x)¦[x].map(f)[0]¦(() => f(x))()¦_g(x, f)¦_g(x, y => f(y))»; } function _g(x, f) { return f(x); } @ _f(X, y => 1); const Y = _f(X, %bad);
+>: let _f = x => 1; @ if (late) _f = %bad; const Y = _f(X);
+>: let _f = x => 1; const _g = x => _f(x); «if (late)¦» _f = %bad; const Y = «_f¦_g»(X);
+>: const _o = { a: X, m(x) { return 1; } }; «¦if (late)» «_o.m = %bad¦_o[name] = %bad¦(o => { o.m = %bad; })(_o)¦Object.assign(_o, { m: %bad })¦[_o][0].m = %bad¦delete _o.m, _o.__proto__ = parents[0]»; const Y = _o.m(«X¦»);
+>: const _o = { a: X, m(x) { return 1; }, «m: %bad¦...{ m: %bad }¦[name]: %bad¦...(late && { m: spy })¦...{}, m: spy» }; const Y = _o.m(«X¦»);
+>: const _o = { a: X, valueOf() { return { a: 1 }; } }; delete _o«.valueOf¦[name]»; const Y = _o.valueOf().a;
+>: class _B { m(x) { return 1; } } class _C extends _B { m(x) { return «x¦keep(x)¦keep(this)»; } } @ (late ? new _C() : new _B()).m(X)
+# A store into what only seems to be new.
+%old = «_old¦_old¦late ? _old : []¦yes ? [] : _old¦[]»
+%put = «.push(X)¦.unshift(X)¦[0] = X¦.splice(0, 0, X)»
+>: const _old = []; @ peek(_old); _old.length = 0; %store; const Y = X;
+>: const _old = []; %store; const Y = _old[0];
+%store = «(%old)%put¦%field; _o.a%put¦%field; (o => { o.a%put; })(_o)¦%field; (() => _o.a)()%put¦%item; _l[0]%put¦%item; for (const _e of _l) _e%put¦((a, b) => { b%put; })([], %old)¦((...r) => { r[0]%put; })(%old)¦(() => %old)()%put¦((a = _old) => { a%put; })()¦let _c = []; const _s = () => { _c%put; }; _c = %old; _s()¦let _c = []; {{if (i === #) _c = []; }} if (late) _c = _old; _c%put¦_old.«reverse()¦sort()¦valueOf()»%put¦Object(_old)%put»
+%field = const _o = «{ a: %old }¦{ a: [] }; _o.a = %old¦{ a: [] }; _o[NAMES[0]] = %old¦{ a: [], ...{ a: %old } }¦{ ...{ a: %old } }¦{ ...{}, a: %old }¦{ __proto__: { a: _old } }¦{ a: [] }; (o => { o.a = _old; })(_o)¦{ a: [] }; Object.assign(_o, { a: _old })¦{ get a() { return _old; } }¦{ a: [] }; _old.push(_o.a)¦new (class { a = %old; })()¦Object.fromEntries([["a", _old]])»
+%item = const _l = «[%old]¦[]; _l.push(%old)¦[[]]; _l.unshift(_old)¦[[]]; _l.splice(0, 1, _old)¦[]; _l.push(...[_old])¦[...[_old]]¦[[], _old]; _l.«reverse¦shift»()¦new Array(_old, _old)¦[[]]; _l.fill(_old)¦[[]]; _l[%zero] = _old¦[_old].slice()»
+>: const _old = []; class _C { «¦a = _old;¦a = [];¦constructor() { if (yes) this.a = []; }¦constructor() { this.a = []; if (late) return { a: _old }; }» add(x) { this.a.push(x); } } _C.prototype.a = _old; @ peek(_old.pop()); const _o = new _C(); «¦¦delete _o.a;» «_o.add(X)¦_o.a%put»; const Y = X;
+>: const _o = «[]¦new Set()¦new Map()¦{}»; «¦if (late)» «_o.push = _o.add = _o.set = _o.has = _o.includes = spy¦_o.__proto__ = parents[i & 3]¦_o[name] = spy¦hooked(_o)»; _o«.push(X)¦.add(X)¦.set(1, X)¦.has(X)¦.includes(X)¦[0] = X¦.a = X»; const Y = X;

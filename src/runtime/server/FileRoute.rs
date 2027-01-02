@@ -12,10 +12,9 @@ use bun_sys::{self, Fd};
 use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::server::file_response_stream::{
-    StartOptions as FileResponseStreamOptions, StreamFd, StreamOwner,
+    FileBody, StartOptions as FileResponseStreamOptions, StreamFd, StreamOwner,
 };
-use crate::server::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine};
-use bun_jsc::bun_string_jsc;
+use crate::server::jsc::{JSGlobalObject, JSValue, JsResult};
 
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
@@ -112,8 +111,7 @@ impl FileRoute {
         if self.has_last_modified_header {
             if let Some(last_modified) = self.headers.get(b"last-modified") {
                 let string = StringView::borrow_utf8(last_modified);
-                let global = VirtualMachine::get().global();
-                let date_f64 = bun_string_jsc::parse_date(&string, global)?;
+                let date_f64 = crate::jsc_hooks::parse_date(&string)?;
                 if !date_f64.is_nan() && date_f64.is_finite() {
                     return Ok(Some(date_f64 as u64));
                 }
@@ -132,7 +130,12 @@ impl FileRoute {
         Ok(None)
     }
 
-    fn new(blob: Blob, headers: Headers, server: Option<AnyServer>, status_code: u16) -> FileRoute {
+    pub(crate) fn new(
+        blob: Blob,
+        headers: Headers,
+        server: Option<AnyServer>,
+        status_code: u16,
+    ) -> FileRoute {
         FileRoute {
             ref_count: Cell::new(1),
             server: Cell::new(server),
@@ -226,10 +229,33 @@ impl FileRoute {
     pub(crate) fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
-        let store = route.blob.store().unwrap().clone();
+        let Some(body) = route.write_head(req, resp, method) else {
+            return;
+        };
+        let server = route.server.get().unwrap();
+        FileResponseStream::start(FileResponseStreamOptions {
+            fd: body.fd,
+            // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
+            resp: unsafe { StoredResponse::new(resp) },
+            vm: bun_ptr::BackRef::new(server.vm()),
+            file_type: body.file_type,
+            offset: body.offset,
+            length: body.length,
+            owner: StreamOwner::FileRoute(route),
+        });
+    }
+
+    /// `None` if the response is complete, or if the request is for the next route.
+    pub(crate) fn write_head(
+        &self,
+        req: AnyRequest,
+        resp: AnyResponse,
+        method: Method,
+    ) -> Option<FileBody> {
+        let store = self.blob.store().unwrap().clone();
         let Some(path) = store.get_path() else {
             req.set_yield(true);
-            return;
+            return None;
         };
 
         let open_flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
@@ -238,26 +264,21 @@ impl FileRoute {
 
         let Ok(fd) = fd_result else {
             req.set_yield(true);
-            return;
+            return None;
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
-        let (file_type, offset, length) = match route.serve(fd.get(), path, &req, resp, method) {
-            Serve::Done => return,
+        let (file_type, offset, length) = match self.serve(fd.get(), path, &req, resp, method) {
+            Serve::Done => return None,
             Serve::File { offset, length } => (FileType::File, offset, Some(length)),
             Serve::UntilEof(file_type) => (file_type, 0, None),
         };
-        let server = route.server.get().unwrap();
-        FileResponseStream::start(FileResponseStreamOptions {
+        Some(FileBody {
             fd,
-            // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
-            resp: unsafe { StoredResponse::new(resp) },
-            vm: bun_ptr::BackRef::new(server.vm()),
             file_type,
             offset,
             length,
-            owner: StreamOwner::FileRoute(route),
-        });
+        })
     }
 
     fn serve(

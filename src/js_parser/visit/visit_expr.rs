@@ -708,7 +708,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // "a['b']" => "a.b"
         if p.options.features.minify_syntax && !p.options.features.is_library {
             if let Some(mut s) = e_.index.data.e_string() {
-                if !s.is_utf16() && s.is_identifier(p.arena) {
+                if !s.is_utf16()
+                    && s.is_identifier(p.arena)
+                    // The mode would replace that form
+                    && !(p.define.has_static_tier_mode
+                        && (s.eql_comptime(b"NODE_ENV") || s.eql_comptime(b"BUN_ENV")))
+                {
                     let dot = p.new_expr(
                         E::Dot {
                             name: s.data,
@@ -1915,7 +1920,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         *e = p.transpose_require(first, &state);
                         return;
                     }
-                    Data::EIf(..) => {
+                    it if matches!(it, Data::EIf(..))
+                        || p.split_read_of_mode_constant(first).is_some() =>
+                    {
                         // require(FOO  ? '123' : '456') => FOO ? require('123') : require('456')
                         // This makes static analysis later easier
                         if let Some(transposed) = p.maybe_transpose_if_require(first, &state) {
@@ -1972,7 +1979,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         *e = p.transpose_require_resolve_known_string(first, expr.loc);
                         return;
                     }
-                    Data::EIf(..) => {
+                    it if matches!(it, Data::EIf(..))
+                        || p.split_read_of_mode_constant(first).is_some() =>
+                    {
                         // require.resolve(FOO  ? '123' : '456')
                         //  =>
                         // FOO ? require.resolve('123') : require.resolve('456')

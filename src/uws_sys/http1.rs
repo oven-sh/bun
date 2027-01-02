@@ -2,6 +2,7 @@
 
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use bun_http1::request::{
     Connection, Outcome, Request, RequestOptions, RequestParser, read as read_requests,
@@ -56,6 +57,18 @@ impl Connection for &mut Socket {
     fn on_body(self, data: &[u8], is_last: bool) -> Option<Self> {
         (!(self.on_body)(self.user, data.into(), is_last).is_null()).then_some(self)
     }
+
+    fn joins_tiny_chunks(&self) -> bool {
+        JOINS_TINY_CHUNKS.load(Ordering::Relaxed)
+    }
+}
+
+static JOINS_TINY_CHUNKS: AtomicBool = AtomicBool::new(false);
+
+/// Each chunk takes static code several trips.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__joinTinyChunks() {
+    JOINS_TINY_CHUNKS.store(true, Ordering::Relaxed);
 }
 
 #[repr(C)]

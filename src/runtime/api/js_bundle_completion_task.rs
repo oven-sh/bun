@@ -1070,6 +1070,9 @@ impl JSBundleCompletionTask {
 
         transpiler.configure_from_tsconfig();
         transpiler.configure_defines()?;
+        if config.static_tier_mode {
+            transpiler.options.define.use_static_tier_mode();
+        }
         if !config.jsx.development {
             transpiler.options.force_node_env = options::ForceNodeEnv::Unspecified;
             transpiler.options.jsx.development = false;

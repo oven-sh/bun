@@ -1,0 +1,147 @@
+# A name in capitals behind a $ stands for one of its forms. Those in front of a "¶" end the recursion.
+# a and b are any strings, p and q short ones, i and j positions, u and v buffers, o a tree, l a list, m a Map, z a Set and d a table.
+# s and t are variables of the function. Each form is used at least once. One with a "§" may start the engine, and is never nested.
+
+S: a ¦ a ¦ a ¦ b ¦ b ¦ s ¦ t ¶ $S + $S ¦ $S + $T ¦ $T + $S ¦ $S + $N ¦ $T + $T ¦ $S + $T + $S ¦ `${$S}${$T}${$S}` ¦ `<${$S}>${$N}` ¦ `${$T}:${$T}é` ¦ `${$S}\n` ¦
+  $S.concat($T, $S) ¦ $S.slice($N) ¦ $S.slice($N, $N) ¦ $S.slice(0, $N) ¦ $S.slice(0, -1) ¦ $S.slice(1, -1) ¦ $S.slice(0, $N) + $T ¦ $S.substring($N) ¦ $S.substring($N, $N) ¦
+  $S.substr($N, $N) ¦ $S.replace(/^[^]{0,9}/, "") ¦ $S.replace(/[^]$/, "") ¦ $S.replace(/^\s*/, "") ¦ $S.trim() ¦ $S.trimStart() ¦ $S.trimEnd() ¦ $S.toLowerCase() ¦ $S.toUpperCase() ¦ few($S, 9000).normalize() ¦ few($S, 9000).normalize("NFKD") ¦ $S.toWellFormed() ¦
+  $S.padEnd($N, $T) ¦ $T.padStart($N, $S) ¦ $S.repeat(2) ¦ $T.repeat(within(a, $N) >> 3) ¦ String($S) ¦ $S + sly($S) ¦ `${$S}${sly($T)}${$S}` ¦ $I ? $S : $S ¦ hold($S) ¦
+  $S.replace($T, $T) ¦ few($S, 9000).replace($T, few($S)) ¦ $S.replace($T, () => (meddle(), $S)) ¦ $S.replace($T, "$`|$'") ¦ few($S, 40000).replaceAll($T, few($T, 5)) ¦ $S.replaceAll("\n", "\r\n") ¦
+  few($S).replaceAll($T, (x, at) => (meddle(), x + at)) ¦ $S.replace($R, "") ¦ $S.replace($R, few($T, 4)) ¦ $S.replace($R, "[$&]") ¦ $S.replace($R, "$2€$1") ¦ $S.replaceAll(/[ab\n]/g, "é") ¦
+  few($S, 40000).replace($R, (x, y) => (meddle(), typeof y === "string" ? y + "漢" : x.length)) ¦ few($S).replace($R, x => hold(x + p)) ¦ few($S).replace($P, $T) ¦ few($S).replace($P, "<$1|$2>") ¦
+  few($S).replace($P, (...all) => (see(all), meddle(), q)) ¦ $R.exec($S)?.[0] ?? "" ¦ $S.match($R)?.[1] ?? "" ¦ $R.exec($S)?.input ?? "" ¦ $R.test($S) ? RegExp.rightContext : "" ¦
+  $W.join(few($T, 4)) ¦ $W.join("") ¦ $W.join("\n") ¦ $W[0] ?? "" ¦ $W.at(-1) ?? "" ¦ $W.pop() ?? "" ¦ $L.join() ¦ [$T, $T, $N].join($S) ¦ [$S, sly($S), $T].join(p) ¦ few($W).reduce((sum, x) => sum + x, "") ¦
+  few($W).reduce((sum, x) => x + p + sum, "") ¦ $JSON ¦ $JSON ¦ $JSON + "\n" ¦ $JSON.slice(0, -1) + $T ¦ $T + $JSON + $JSON ¦ JSON.parse(JSON.stringify($S)) ¦ JSON.parse(JSON.stringify({ a: $S, b })).a ¦
+  $B.toString() ¦ $B.toString($ENCODING) ¦ $B.toString($ENCODING, $N, $N) ¦ new TextDecoder().decode($B) ¦ new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode($B) ¦
+  decoders.web.decode($B, { stream: true }) ¦ decoders.node.write($B) ¦ encodeURIComponent($S) ¦ decodeURIComponent($S) ¦ decodeURI(encodeURI($S.toWellFormed())) ¦ btoa($B.toString("latin1")) ¦ atob($B.toString("base64")) ¦
+  String.fromCharCode(...few($B)) ¦ String.fromCharCode.apply(null, new Uint16Array(few($B, 9000))) ¦ path.join($NAME, $NAME) ¦ path.join($NAME, $T.toWellFormed(), $NAME) ¦ path.resolve("/" + $NAME, $NAME) ¦ path.normalize($NAME) ¦
+  path.relative("/" + $NAME, "/" + $NAME) ¦ path.relative("/" + few(t).toWellFormed(), "/" + few(t).toWellFormed() + $NAME) ¦ path.basename($NAME) ¦ path.basename($NAME, $T.toWellFormed()) ¦ path.dirname($NAME) ¦ path.extname($NAME) ¦ path.parse($NAME).name ¦
+  Object.keys({ [$S]: 1 })[0] ¦ Symbol($S).description ¦ new Error($S).message ¦ Object($S).valueOf() ¦ structuredClone([$S])[0] ¦ [...new Set([$S, $S])][0] ¦ new Map([[1, $S]]).get(1) ¦
+  String.bind(null, $S)() ¦ String.prototype.slice.call($S, $N) ¦ Reflect.apply(String.prototype.concat, $S, few($W)) ¦ Bun.stripANSI($S) ¦ Bun.wrapAnsi(few($S, 3000), 20, { hard: true }) ¦
+  URL.parse("https://" + few($S))?.href ?? "" ¦ URL.parse("http://a.b/" + $S)?.[$PART] ?? "" ¦ new URLSearchParams({ a: few($S, 9000) }).toString() ¦ new RegExp(few($S, 20000).replace(/\W/g, "|")).source
+
+JSON: JSON.stringify(a) ¦ JSON.stringify([o]) ¶ JSON.stringify($S) ¦ JSON.stringify([$J]) ¦ JSON.stringify({ a: $S, b: [$J, $S], c: $N }) ¦ JSON.stringify({ [$S]: $T }) ¦ JSON.stringify([$J], null, 2) ¦
+  JSON.stringify([$S, $J], null, $T) ¦ JSON.stringify($W) ¦ JSON.stringify($L) ¦ JSON.stringify($D) ¦ JSON.stringify([$S, sly($J, l), l, $S]) ¦ JSON.stringify([$S, { toJSON: () => $S }, { toJSON: () => (meddle(), $J) }]) ¦
+  JSON.stringify({ a: $S, get b() { return (meddle(d), $S); }, d }) ¦ JSON.stringify([$J, l], (key, x) => (meddle(l), x)) ¦ JSON.stringify([d], (key, x) => (meddle(d), typeof x === "string" ? x + key : x), 1) ¦
+  JSON.stringify([$J], ["a", "id", p]) ¦ JSON.stringify(world.texts.slice(0, 4).map((text, id) => ({ id, text }))) ¦ JSON.stringify([$S, new Date($N), Object($S), few($B), NaN, () => {}]) ¦ JSON.stringify([$S, $S, i & 1 ? 1n : 1])
+
+# Bun replaces the lone surrogates of a path.
+NAME: p.toWellFormed() ¦ few(a, 1000).toWellFormed() ¶ few($S, 1000).toWellFormed() ¦ "/" + few($S, 100).toWellFormed() ¦ ($T + "/" + $T).toWellFormed()
+T: p ¦ p ¦ q ¦ q ¦ "" ¦ "a" ¦ "\n" ¦ " " ¦ "é" ¦ "€" ¦ "ab" ¦ "/" ¦ '"' ¦ "\ud83d" ¦ "\ude00" ¶ $S.charAt($N) ¦ $S[$N] ?? "" ¦ $S.at($N) ?? "" ¦ $S.slice(-17) ¦ $S.slice(0, 30) ¦ $S.substr($N, 9) ¦ String($N) ¦
+  String.fromCharCode($N) ¦ String.fromCodePoint(65536 + ($N & 65535)) ¦ ($N / 7).toFixed(2) ¦ String(data.number())
+N: i ¦ i ¦ i ¦ j ¦ j ¦ j ¦ 0 ¦ 1 ¦ -1 ¦ i & 7 ¦ j & 31 ¶ $S.length ¦ $S.length >> 1 ¦ $S.indexOf($T) ¦ $S.indexOf($T, $N) ¦ $S.indexOf(few($S)) ¦ $S.lastIndexOf($T) ¦ $S.lastIndexOf($T, $N) ¦ $S.search($R) ¦ few($S).search($P) ¦
+  $S.charCodeAt($N) & 1023 ¦ Buffer.byteLength($S) ¦ Buffer.byteLength($JSON) ¦ $W.length ¦ $W.indexOf($S) ¦ $B.indexOf($T) ¦ $B.indexOf($T, $N) ¦ $B.indexOf(10, $N) ¦ $B.lastIndexOf($T, $N) ¦ $B.lastIndexOf(i, $N) ¦
+  $B.indexOf(few($B, j & 31), $N) ¦ a.indexOf(data.altered(few(a, j))) ¦ a.lastIndexOf(data.altered(a.slice(i).slice(0, 3000))) ¦ u.lastIndexOf(u.subarray(i, i + (j & 31)).subarray(0, 40)) ¦ § $B.indexOf($T, $N, "latin1") ¦ u.write($S, within(u, $N)) ¦ u.write($S, within(u, $N), $ENCODING) ¦ $B.copy(u, within(u, $N))
+I: i & 1 ¦ j > i ¶ $S === $S ¦ $S === data.disguised(a) ¦ a === data.altered(a) ¦ $S < $S ¦ a <= data.altered(a) ¦ $T === $T ¦ $S == $N ¦ !$S ¦ $S.includes($T) ¦ $S.includes($T, $N) ¦ $S.startsWith($T) ¦ $S.startsWith($T, $N) ¦
+  $S.startsWith(a.slice(0, $N)) ¦ $S.endsWith($T) ¦ $S.endsWith(a.slice($N)) ¦ $S.endsWith($T, $N) ¦ $S.isWellFormed() ¦ $JSON.isWellFormed() ¦ $R.test($S) ¦ $P.test(few($S)) ¦ $S in d ¦ Object.hasOwn($D, $T) ¦ d.hasOwnProperty($S) ¦
+  m.has($S) ¦ z.has($S) ¦ z.has($T) ¦ m.delete($S) ¦ z.delete($T) ¦ delete d[$T] ¦ $L.includes($S) ¦ $B.includes($T) ¦ $B.equals($B) ¦ Object.is($S, $S) ¦ path.isAbsolute($S) ¦ Bun.deepEquals($J, $J)
+
+R: /\n/g ¦ /\s+/g ¦ /^\s+/ ¦ /[^\0-\x7f]/g ¦ /(\w+)( )?/g ¦ /^(.*)$/m ¦ /\r?\n/ ¦ /[\0-\x1f"\\]/g ¦ /(a)|(b)/g ¦ /[^\n]+/g ¦ /\d{2,5}/ ¦ /THE|ab/gi ¦ /.$/su ¦ /\p{L}+/gu ¦ /^[\w+/]*$/ ¦ /(?<a>[ab])(.)/d ¦ /[^]{1,1000}/g ¦
+  /[\ud800-\udbff](?![\udc00-\udfff])/g ¦ /\x1b\[[0-9;]{0,9}m/g ¦ /(?<=a)(.)\1/ ¦ /\b/g ¦ /^(?:[^"\\]|\\.){0,200}/ ¦ /漢|é/ ¦ /[a-z]*/y ¦ kept ¶ new RegExp(RegExp.escape($T), "g") ¦ Object.assign(/[^a]{2}/gy, { lastIndex: $N })
+P: $PATTERN ¶ $PATTERN ¦ $PATTERN ¦ $PATTERN ¦ new RegExp(data.patternText(), pick(["", "g", "gi", "ms", "y"]))
+ENCODING: "utf8" ¦ "latin1" ¦ "utf16le" ¦ "ascii" ¦ "hex" ¦ "base64" ¦ "base64url" ¶
+PART: "href" ¦ "pathname" ¦ "search" ¦ "hash" ¦ "origin" ¦ "host" ¶
+
+W: [a, b] ¦ [p, a, q] ¦ [a] ¶ [$S, $S, $T] ¦ few($S, 70000).split($T) ¦ $S.split($T, $N & 63) ¦ few($S, 300000).split("\n") ¦ few($S, 9000).split($R).map(String) ¦ few($S).split($P).map(String) ¦ [...few($S, 3000)] ¦ Array.from(few($S)) ¦
+  [...(few($S, 70000).match($R) ?? [])].map(String) ¦ Array.from(few($S, 9000).matchAll(/[^a\n]+/g), x => x[0]) ¦ $W.map(x => x + p) ¦ $W.map((x, n) => `${n}\t${x.trim()}`) ¦ $W.filter(Boolean) ¦ $W.slice($N) ¦ $W.sort() ¦ $W.reverse() ¦ $W.concat($W) ¦
+  [...new Set($W)] ¦ few($W).map(x => JSON.stringify({ x })) ¦ Object.keys($D) ¦ Array.from(new Intl.Segmenter().segment(few($S)), x => x.segment)
+
+B: u ¦ u ¦ v ¶ Buffer.from($S) ¦ Buffer.from($S) ¦ Buffer.from($JSON) ¦ Buffer.from($S, $ENCODING) ¦ Buffer.from($B.toString("base64"), "base64") ¦ Buffer.from(Buffer.from($S).buffer) ¦ Buffer.from(new TextEncoder().encode($S).buffer) ¦
+  Buffer.from($B) ¦ $B.subarray($N) ¦ $B.subarray($N, $N) ¦ $B.slice(0, $N) ¦ Buffer.concat([$B, $B]) ¦ Buffer.concat([$B, u], within(a, $N)) ¦ Buffer.alloc(within(a, $N)) ¦ Buffer.alloc(within(a, $N), $T + "x") ¦
+  $B.fill($N) ¦ u.fill($T + "x", within(u, $N)) ¦ $B.copyWithin($N, $N) ¦ $B.reverse() ¦ Buffer.from(new Uint8Array($B).buffer.transfer(within(a, $N))) ¦ Buffer.from(Buffer.from($S).buffer.transfer(within(a, $N) + a.length)) ¦
+  Buffer.from(new Uint8Array($B).buffer.slice($N, $N)) ¦ Buffer.from(new Float64Array(within(a, $N) >> 3).fill(0.1, j).buffer) ¦ zlib.gunzipSync(zlib.gzipSync($S)) ¦ zlib.deflateSync($B) ¦ Bun.zstdDecompressSync(Bun.zstdCompressSync($S)) ¦
+  createHash("sha1").update($S).update($B).digest() ¦ createHash("md5").update($JSON).digest() ¦ few($B).map(x => (meddle(), x + 1))
+
+J: o ¦ o ¦ a ¦ i ¶ $S ¦ [$J, $J] ¦ ({ type: $T, text: $S, id: $J }) ¦ JSON.parse($S) ¦ JSON.parse($JSON) ¦ JSON.parse(data.jsonText()) ¦ JSON.parse(data.disguised(data.jsonText())) ¦ JSON.parse(data.altered($JSON)) ¦ JSON.parse($JSON.slice(0, $N)) ¦
+  JSON.parse('"' + $S + '"') ¦ JSON.parse(data.jsonText(), (key, x) => (meddle(), x)) ¦ JSON.parse(Buffer.from($JSON).toString()) ¦ § Bun.JSONL.parse(data.jsonLines()) ¦ Bun.JSONL.parseChunk(Buffer.from(data.jsonLines())).values ¦ (x => [x.values, x.read, x.done, !x.error])(Bun.JSONL.parseChunk(Buffer.from(data.jsonLines()))) ¦
+  Bun.JSONL.parseChunk(Buffer.from($JSON + "\n" + $JSON + "\n")).values ¦ § Bun.JSONL.parseChunk($B).values ¦ § Bun.JSONL.parseChunk(Buffer.concat([Buffer.from('["'), $B, Buffer.from('"]\n')])).values ¦ structuredClone($J) ¦ few($W) ¦ path.parse($NAME)
+
+# Built-ins whose arguments change their receivers. Bun's "with" can then leave holes.
+E: p ¦ i & 7 ¦ item() ¦ undefined ¦ a ¶ $S ¦ $T ¦ [$T] ¦ ({ a: $T }) ¦ l[$K] ¦ l.pop() ¦ l.shift() ¦ $L.at($K) ¦ l.find($F) ¦ l.findLast($F) ¦ m.get($T) ¦ m.get($S) ¦ d[$T] ¦ d[$S]
+K: i & 7 ¦ j & 63 ¦ 0 ¦ -1 ¦ -(j & 7) ¦ sly(i & 7, l) ¦ sly(l.length, l) ¶
+F: x => (meddle(l), x) ¦ (x, n) => (meddle(l), n & 1) ¦ (x, n) => (meddle(l), [x, p + n]) ¦ x => void meddle(l) ¦ String ¦ (x, n) => (meddle(l), n > (j & 15) && { n }) ¶
+L: l ¶ $L.map($F) ¦ $L.filter($F) ¦ $L.flatMap($F) ¦ $L.flat() ¦ [$L, [$L]].flat(2) ¦ $L.slice($K, $K) ¦ $L.concat($L, $E) ¦ $L.splice($K, $K) ¦ l.splice($K, $K, $E, $E) ¦ l.splice($K, 0, ...few($W)) ¦ $L.reverse() ¦ $L.sort(meddlingOnce(l)) ¦
+  $L.toSorted(compare) ¦ [...$L.toSpliced($K, $K, $E)] ¦ [...$L.with($K, $E)] ¦ $L.fill($T, $K, $K) ¦ $L.copyWithin($K, $K) ¦ [...$L, $E] ¦ Array.from($L, $F) ¦ Array.from($L.entries(), $F) ¦ Array.from({ length: j & 63 }, $F) ¦ Array(j & 63).fill($T) ¦
+  [...$M.values()] ¦ [...$M.keys()] ¦ [...$M.entries()] ¦ [...$Z] ¦ [...new Set($L)] ¦ Array.from(m, x => (meddle(m), x)) ¦ Array.from(z, x => (meddle(z), x)) ¦ Object.values($D) ¦ Object.entries($D) ¦ Reflect.ownKeys($D) ¦ few($W) ¦
+  Array.of.apply(null, $L) ¦ ((...rest) => (meddle(l), rest)).bind(null, $E, ...$L)($E)
+M: m ¶ m.set($S, $E) ¦ m.set($E, $S) ¦ new Map($M) ¦ new Map(Object.entries($D)) ¦ new Map($L.map(x => [x, p])) ¦ Map.groupBy($L, $F)
+Z: z ¶ z.add($S) ¦ z.add($E) ¦ new Set($L) ¦ new Set(few($W)) ¦ $Z.union($Z) ¦ $Z.difference($Z)
+D: d ¶ ({ ...$D, [$T]: $E }) ¦ Object.assign(d, $D) ¦ Object.assign({}, $D, { get a() { return (meddle(d), $E); } }, d) ¦ Object.fromEntries($M) ¦ Object.fromEntries(few($W).map(x => [sly(x), x + q])) ¦ Object.fromEntries(Object.entries($D)) ¦
+  Object.defineProperty(d, $S, { value: $E, enumerable: true, writable: true, configurable: true }) ¦ (({ a, [p]: b, ...rest }) => rest)($D) ¦ JSON.parse(JSON.stringify($D))
+
+X: $N ¶ $N ¦ $I ¦ $S.codePointAt($N) ¦ +$S ¦ parseFloat($S) ¦ parseInt(few($S, 15)) ¦ § BigInt(few($S)) ¦ Math.sign(few($S).localeCompare(few($S))) ¦ Bun.hash($S) ¦ Bun.hash($JSON) ¦ Bun.stringWidth($S) ¦ zlib.crc32($S) ¦
+  $P.exec(few($S)) ¦ few($S).match($P) ¦ $R.exec($S)?.index ¦ $R.test($S) && (collect(), [RegExp.$1, RegExp.lastMatch, RegExp.leftContext]) ¦ new TextEncoder().encodeInto($S, u) ¦ Buffer.compare($B, $B) ¦ § $B.readInt32LE($N) ¦
+  new DataView(u.buffer, u.byteOffset, u.length).getFloat64($N, true) ¦ new DataView(u.buffer, u.byteOffset, u.length).setUint32($N, j) ¦ $L.indexOf($E, $K) ¦ $L.lastIndexOf($E) ¦ $L.includes($E, $K) ¦ $L.findIndex($F) ¦
+  $L.findLastIndex($F) ¦ $L.some($F) ¦ $L.every($F) ¦ $L.forEach($F) ¦ few($L).reduce((sum, x) => (meddle(l), [x, sum]), []) ¦ l.push($E, $E) ¦ l.unshift($E) ¦ l.push(...$L) ¦ l.join(sly(p, l)) ¦
+  m.forEach((x, key) => (meddle(m), see([key, x]))) ¦ z.forEach(x => (meddle(z), see(x))) ¦ Math.max(...few($B)) ¦
+  u.sort() ¦ new $TYPE(few($B, 9000)).toSorted() ¦ Bun.hash($B) ¦ few($B, 9000).join()
+
+STEP: hold(s); ¦ s += p; ¦ see(t); ¶ hold($S); ¦ hold($S); ¦ hold($JSON); ¦ see($X); ¦ see($S); ¦ s = $S; ¦ s += $S; ¦ s += $T; ¦ s = $T + s; ¦ t = $S; ¦ t = s; ¦ store(world.buffers, $B); ¦ store(world.trees, $J); ¦ store(world.lists, $L); ¦ d[$S] = $S; ¦ l[j & 7] = $S; ¦
+  for (let n = j & 63; n--; ) { s += $T; if (n % 16 === (i & 15)) hold(s); } ¦ for (let n = 0; n < 3; n++) { $STEP } ¦ for (const x of few($W)) { s += x; if (s.length > i && n++ < 3) (hold(s), (s = s.slice(j))); } ¦
+  for (const x of few($S)) s += x; ¦ for (let n = 0; n < t.length; n += 1 + (n >> 3)) (see(t.charCodeAt(n)), meddle()); ¦ try { $STEP } catch { hold(s); } ¦ if ($I) { $STEP } ¦ for (const x of l) (meddle(l), see(x)); ¦
+  for (const [key, x] of m) (meddle(m), see([key, x])); ¦ switch ($S) { case a: case "a": case p: n++; } see(n); ¦ { const x = $S; meddle(); see(x.length); see(x.slice(-9)); see(x.indexOf(p)); } ¦
+  { const x = $W; meddle(); hold(x[i & 3] ?? ""); } ¦ { const x = $S; hold(x + p); hold(x + q); hold(x); } ¦ { const x = $JSON; for (let n = 0; n < 30 && n * x.length < 1e6; n++) see(Buffer.byteLength(x + n)); hold(x); }
+
+# Long histories of a few strings, which share their buffers and their pieces.
+PIECE: p ¦ p ¦ p ¦ q ¦ q ¦ "\n" ¦ b ¶ p ¦ q ¦ a.slice(0, i) ¦ a.slice(-j) ¦ a.slice(0, a.length >> 2 >> (i & 3)) ¦ a.slice(-a.length >> 2 >> (j & 3)) ¦ b.slice(i, j) ¦ b.slice(a.length) ¦ b.substr(a.length, j) ¦ p.repeat(j & 31) ¦ b.slice(0, 300)
+WHOLE: a ¦ a ¦ a ¦ a ¦ b ¦ s ¶ $WHOLE + $PIECE ¦ $WHOLE + p ¦ $PIECE + $WHOLE ¦ p + $WHOLE ¦ $WHOLE + $PIECE + $PIECE ¦ `${$WHOLE}${$PIECE}${$PIECE}` ¦ `${$PIECE}${$WHOLE}${$PIECE}` ¦ $WHOLE.concat($PIECE, $PIECE) ¦ [$WHOLE, $PIECE].join(p) ¦
+  $WHOLE.slice(0, -1 - (j & 511)) ¦ $WHOLE.slice(0, -p.length || -1) ¦ $WHOLE.slice(i & 511) ¦ $WHOLE.slice(0, a.length) ¦ $WHOLE.slice(i, j) ¦ JSON.stringify([$WHOLE, $PIECE]) ¦ JSON.stringify({ p, a: $PIECE, b: [$PIECE, b], q }) ¦ hold($WHOLE) ¦
+  JSON.stringify([a, Array(a.length >> 4 >> (j & 3)).fill(i & 63), $PIECE])
+PEEK: ¶ t.at(i) ¦ t.codePointAt(j) ¦ t.substr(i, j & 511) ¦ t.substr(i, j >> 2) ¦ t.slice(-1 - (j & 31)) ¦ t.endsWith($PIECE) ¦ t.startsWith($PIECE) ¦ t.startsWith(t.substr(i, j & 511), i) ¦ t.indexOf(p, i) ¦ t.indexOf(t.substr(i - 9, j & 255), j & 1 && i - 99) ¦
+  t.indexOf(q, t.length - (j >> 2)) ¦ t.lastIndexOf(p) ¦ Buffer.byteLength(t) ¦ Buffer.from(t) ¦ createHash("md5").update(t).digest() ¦ new TextEncoder().encode(t) ¦ [new TextEncoder().encodeInto(t, u), u] ¦ [u.write(t), u] ¦ t.isWellFormed() ¦ t === $WHOLE ¦
+  t < $WHOLE ¦ new Set([a, b, t, ...Array(j & 15).keys()]).has($WHOLE) ¦ JSON.stringify([t]) ¦ t.trim().length ¦ t.split("\n", 2) ¦ $R.exec(t)?.index ¦ data.times(9, n => t.substr(n * (t.length >> 3) - (i & 63), j >> 3)) ¦ data.times(30, n => t[i + n * (j & 63)])
+SUM: ¶ hold($WHOLE); ¦ hold($WHOLE); ¦ hold($WHOLE); hold($WHOLE); ¦ t = a; see($PEEK); ¦ t = $WHOLE; see($PEEK); hold(t); ¦ t = $WHOLE; see($PEEK); see($PEEK); ¦ s = a; s += $PIECE; s += p; t = $WHOLE; s += $PIECE; hold(t); hold(s); ¦
+  s = a; for (n = j & 15; n--; ) s = $PIECE + s; hold(s); hold($WHOLE); ¦ s = a; for (n = j & 15; n--; ) if ((t = s + $PIECE).length & 3) s += p; hold(t); hold(s); ¦ s = a; for (n = j & 127; n--; ) (t = s + q, s += p); see($PEEK); hold(s);
+
+# Caches and special cases of the library.
+DATE: new Date(data.time()) ¶
+TYPE: Int8Array ¦ Uint8ClampedArray ¦ Int16Array ¦ Uint16Array ¦ Int32Array ¦ Uint32Array ¦ Float32Array ¦ Float64Array ¶
+NUMBER: i ¦ data.number() ¦ data.number() ¦ -j / 2 ¦ -0 ¶
+VIEW: new DataView(u.buffer, u.byteOffset, u.length) ¦ new DataView(new Uint8Array(few(u)).buffer, 0, within(few(u), j)) ¶
+GET: pick(["getInt8", "getUint8", "getInt16", "getUint16", "getInt32", "getUint32", "getFloat32", "getFloat64"]) ¶
+PUT: pick(["setInt8", "setUint8", "setInt16", "setUint16", "setInt32", "setUint32", "setFloat32", "setFloat64"]) ¶
+SPECIAL: ¶ $DATE.toISOString() ¦ Date.parse(data.disguised($DATE.toISOString())) ¦ § Date.parse(data.altered($DATE.toISOString())) ¦ data.hasSettledZone() && $DATE.toString() ¦ $DATE.toLocaleString() ¦ $DATE.toLocaleTimeString("en-US", data.dateOptions()) ¦
+  $DATE.toLocaleDateString("en", data.dateOptions()) ¦ new Intl.DateTimeFormat(undefined, data.dateOptions()).format($DATE) ¦ $NUMBER.toFixed(j & 15) ¦ $NUMBER.toLocaleString() ¦ l.flat($NUMBER) ¦ i.toString(2 + (j & 31)) ¦
+  [Math.round, Math.ceil, Math.floor, Math.abs, Math.clz32, Math.imul, Math.min, Math.max, Number.isInteger, Number.isFinite, isNaN, Boolean].map(f => f($NUMBER, $NUMBER)) ¦ [...new $TYPE(j & 127).subarray(i & 3).fill($NUMBER, $K, $K)] ¦
+  $VIEW[$GET](data.position(u.length), i & 1) ¦ [$VIEW[$PUT](data.position(u.length), $NUMBER, j & 1), few(u)] ¦ /^[\da-f]{8}(-[\da-f]{4})-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(crypto.randomUUID()) ¦
+  URL.parse(data.address(), pick([undefined, undefined, "http://c/d"]))?.[pick([$PART, $PART, $PART])] ¦ Object.assign(URL.parse(data.address()) ?? {}, { [pick(["pathname", "hash", "search"])]: p })[$PART] ¦
+  new RegExp(...data.familiarPattern()).exec(few(a) + "ab7 AB8 é€") ¦ (cursors[data.below(4)] = pick([m, z, l])[pick(["keys", "values", "entries"])]()).next() ¦ (meddle(pick([m, z, l])), pick(cursors).next()) ¦ few([...pick(cursors)], 9) ¦
+  § few(u)[pick(["indexOf", "lastIndexOf", "includes"])](...oddArguments(pick([u.toString("latin1", j & 63, (j & 63) + 2), u.subarray(j & 63, (j & 63) + 2), u[j & 63]]), i & 63, l)) ¦
+  createHmac("sha256", p).update(few($S, 9000), pick(["utf8", "latin1", undefined])).digest("hex") ¦ path[pick(["join", "resolve"])]("/", ...data.times(j & 7, data.pathText)) ¦ path.relative("/" + data.pathText(), "/" + data.pathText()) ¦
+  path[pick(["normalize", "dirname", "basename", "parse", "join"])](data.pathText()) ¦ path.relative(data.pathText(), data.pathText()) ¦ path.resolve(...data.times(j & 63, () => pick(["a", "", "..", "b/c"]))) ¦
+  URL.parse(data.address())?.[pick(["href", "href", "protocol", "hostname", "port", $PART])] ¦ [parseInt(few(data.numeral(), 9), pick([undefined, 10, 16, 36, 37, 1])), +data.numeral(), parseFloat(data.numeral())] ¦
+  flooded(i) ¦ stir(x => x.reverse()) ¦ stir(x => x.sort()) ¦ stir(x => x.sort(compare)) ¦ stir(x => x.shift()) ¦ stir(x => x.unshift(p)) ¦ stir(x => x.splice(i & 31, j & 31)) ¦ stir(x => x.copyWithin(i & 31, j & 31)) ¦
+  new Intl.Segmenter().segment(few(a) + "\r\n" + p).containing(data.below(2) ? i : few(a).length + (j & 3))?.segment ¦ few($S).normalize(pick(["NFC", "NFD", "NFKC", "NFKD"]))
+BIG: data.bigint() ¦ data.bigint() ¦ BigInt(i) ¶ $BIG + $BIG ¦ $BIG - $BIG ¦ $BIG * $BIG ¦ $BIG / ($BIG || 1n) ¦ $BIG % ($BIG || 1n) ¦ $BIG & $BIG ¦ $BIG | $BIG ¦ $BIG ^ $BIG ¦ $BIG << BigInt(i % 300) ¦ $BIG >> BigInt(j % 300) ¦
+  BigInt.asIntN(j & 255, $BIG) ¦ BigInt($BIG < $BIG) ¦ BigInt("" + $BIG) ¦ BigInt("0x" + BigInt.asUintN(999, $BIG).toString(2 + (j & 14)))
+BULK: ¶ String.fromCharCode.apply(null, [...few(u, 5000)]) ¦ String.fromCharCode.apply(null, few(u, 5000)) ¦ ((...x) => (meddle(l), x))(...few($S, 3000).split("")) ¦ Reflect.apply(Array.of, null, few(a, 3000).split("")) ¦
+  ((...x) => x).call(null, a, p, i, j, q, l.length) ¦ [...new Set(few(a, j & 63).split(""))] ¦ (x => (x.set(Array(j & 3).fill(i), x.length - (i & 3)), [...x]))(new $TYPE(9)) ¦
+  ((to, at, first, end, skip, from = pick([to, to.subarray(1), to.slice(2), u])) => { for (let k = first; k < end; k++) to[at + k] = from[skip + k]; return [...to]; })(new $TYPE(few(u, 40)), ...data.times(4, () => data.below(data.below(44)) - !data.below(30) * pick([9, 0.5]))) ¦
+  { [p]: a, ...{ b, get c() { return (meddle(d), q + i); } }, ...d, ...new data.Pair($T, l.length) } ¦ { ...new data.Pair($S, i) } ¦ (sum => { for (const [key, x] of Object.entries(d)) sum += few(key) + typeof x; return sum; })("") ¦
+  Bun.diff[pick(["lines", "words", "chars", "hunks"])](few(a, 600), data.altered(few(a, 600))) ¦ Bun.sliceAnsi(few($S, 9000), $N, $N) ¦ Bun.stringWidth($S, { ambiguousIsNarrow: !(i & 1), countAnsiEscapeCodes: !(j & 1) }) ¦
+  zlib.gunzipSync(Bun.gzipSync(Buffer.from($S))) ¦ Bun.deepEquals($B, $B) ¦ (e => (meddle(), e.stack.includes(e.message)))(new Error($S)) ¦ (e => (Error.captureStackTrace(e), meddle(), e.stack.includes(e.message)))(new TypeError($S))
+RECORD: ¶ (x => [x.values, x.read, x.done, !x.error])((all => Bun.JSONL.parseChunk(i & 1 ? all : Buffer.from(all), all.indexOf("\n", data.position(all.length)), data.position(all.length)))(data.jsonLines().replace(/[^\0-~]/g, "a"))) ¦
+  data.twins().map(x => JSON.parse(x)) ¦ Bun.JSONL.parseChunk(Buffer.from(data.twins().join("\n"))).values ¦ JSON.parse(`[${data.times(3, data.manyKeys)}]`).map(x => ((x[p] = delete x["k" + (j & 255)]), x)) ¦
+  JSON.stringify([data.row($S, i), data.row($T, j)], null, j & 3) ¦ [{ ...data.row($S, i) }, { a, ...data.row($T, j) }, Object.entries(data.row(p, i)), structuredClone(data.row(q, j))] ¦
+  (x => ((x[pick(["isOdd", "n", "name", "none", p])] = pick([a, 0.5, 2 ** 40, x, true])), JSON.stringify(x)))(data.row($T, i))
+QUEUE: ¶ churn(new Map(), i, j) ¦ churn(new Set(), i, j) ¦ churn([], i, j) ¦ churn({}, i, j) ¦ order.listeners() ¦ (([s, x]) => [s.indexOf(x, i & 7), s.lastIndexOf(x), s.split(x).length, Buffer.from(s).indexOf(x), Buffer.from(s).lastIndexOf(x)])(data.nearMiss()) ¦
+  JSON.stringify(data.times(within(a, i) % 1200, n => n).reduce((x, n) => (n & j ? [x] : { x }), [$T])) ¦ (x => (x.push(data.times(j & 63, n => n).reduce(y => [p, y], x)), JSON.stringify([o, x])))([])
+LATER: ¶ order.promises() ¦ Promise.all(data.times(9, () => paths.ask())) ¦ § Promise.all(data.times(9, () => paths.ask(true)))
+
+# The buffer of x is detached in the middle of a call.
+G: i & 63 ¦ j ¦ detaching(x, i & 63) ¦ detaching(x, x.length) ¦ +detaching(x, 0) ¶
+LOSS: ¶ Uint8Array.prototype.fill.call(x, $G, $G, $G) ¦ x.indexOf(p, $G) ¦ x.indexOf("", $G) ¦ x.lastIndexOf(10, $G) ¦ x.includes(p, $G) ¦ u.indexOf(x, $G) ¦ x.subarray($G, $G) ¦ x.copyWithin($G, $G) ¦ x.set([$G, $G], $G) ¦ u.set(x, $G) ¦ x.toString("latin1", $G) ¦ x.toString("latin1", 0, $G) ¦
+  x.at($G) ¦ (x[i] = $G) ¦ x.forEach(n => see([n, +$G])) ¦ x.join($G) ¦ Uint8Array.prototype.slice.call(x, $G, $G) ¦ new DataView(x.buffer).getInt32($G) ¦ new DataView(x.buffer).setInt32($G, $G) ¦ new Uint8Array(x.buffer, $G, $G) ¦
+  new Uint8Array(x.buffer.slice($G, $G)) ¦ new Uint8Array(x.buffer.transfer($G)) ¦ new TextDecoder().decode(x, { get stream() { return +$G < 0; } }) ¦ Buffer.concat([x, (+$G, x)]) ¦ x.copy(u, $G, $G) ¦ x.write(p, +$G) ¦ x.sort((a, b) => (+$G, a - b))
+
+# These go on during later steps. See tasks.js.
+BODY: a ¦ b ¶ $S ¦ $S ¦ $JSON ¦ $JSON ¦ Buffer.from($B) ¦ Buffer.from($B).subarray($N)
+TASK: ¶ tasks.post($BODY) ¦ tasks.post($BODY) ¦ tasks.post($BODY) ¦ tasks.post($BODY) ¦ tasks.file($BODY, $T) ¦ tasks.handle($BODY) ¦ tasks.pipe($BODY) ¦ tasks.codec($BODY) ¦ tasks.stream($BODY) ¦ tasks.socket([$BODY, $BODY]) ¦
+  tasks.talk([$BODY, $T, $BODY]) ¦ tasks.talk([$BODY, a, few(a, 2000), $T, few(b, 2000), few(a, 2000)]) ¦ tasks.child($BODY, $T) ¦ tasks.launch($BODY, [$S, $T, $T]) ¦ tasks.launch($T, [$T, $S, $S]) ¦ tasks.derive($BODY, $S) ¦ tasks.body([$BODY, $BODY]) ¦ tasks.later($S, $J) ¦ tasks.crowd($BODY) ¦ tasks.volley($T)
+
+# These start the engine. See engine.js.
+GIFT: a ¦ o ¶ $S ¦ $JSON ¦ $J ¦ Buffer.from($B) ¦ Buffer.from($B).subarray($N) ¦ few($W) ¦ ((x) => () => x)($S) ¦ ({ a: $S, b: [Buffer.from($B)] })
+ENGINE: ¶ see(engine.swap($GIFT)); ¦ hold(engine.swapText($S)); ¦ hold(engine.call("slice", $S, $N)); ¦ hold(engine.call("concat", $S, $S)); ¦ hold(engine.call("stringify", [$J])); ¦ see(engine.keep("parse", $JSON)); ¦
+  see(engine.keep("wrap", $GIFT)); ¦ see(engine.keep("bytes", $B)); ¦ see(engine.keep("closure", $GIFT)); ¦ see(engine.call("visit", few($W, 20), x => (meddle(), engine.meddle(), x + $T))); ¦ see(engine.cycle($S)); ¦
+  see(engine.weakly($GIFT)); ¦ see(engine.call("throws", () => { throw [$S]; })); ¦ see(engine.call("keys", $D)); ¦ hold(Bun.escapeHTML($S)); ¦ see(engine.context($GIFT)); ¦ see(engine.swapBytes($B)); ¦ engine.meddle(); ¦
+  see(engine.members($S)); ¦ for (n = 0; n < 9; n++) (see(engine.call("slice", few(a, 40000).toUpperCase() + n, -9)), n & 3 || collect());

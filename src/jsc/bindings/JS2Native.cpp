@@ -22,6 +22,16 @@ JSC::JSValue nativeBinding(JSC::JSGlobalObject* globalObject, uint32_t index)
     return JS2NativeGenerated::callJS2Native(index, uncheckedDowncast<Zig::GlobalObject>(globalObject));
 }
 
+JSC::JSValue nativeBindingNamed(JSC::JSGlobalObject* globalObject, const WTF::String& fileAndSymbol)
+{
+    for (uint32_t index = 0; auto name : StringView(JS2NATIVE_NAMES ""_s).split(' ')) {
+        if (name == fileAndSymbol)
+            return nativeBinding(globalObject, index);
+        index++;
+    }
+    return JSC::jsUndefined();
+}
+
 // This is the implementation of the generated $lazy
 JSC_DEFINE_HOST_FUNCTION(jsDollarLazy, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {

@@ -61,6 +61,8 @@ struct Summary {
     separate: AtomicU64,
     /// Lost its pages to `move_bytes`, and is about to be released.
     emptied: AtomicU64,
+    /// See `unmap_free_groups`. Its slices stay taken, and anything may be mapped there. Changes under `GROW_LOCK`.
+    unmapped: AtomicU64,
     misses: Misses,
 }
 
@@ -118,6 +120,8 @@ pub struct Arena {
     has_objects: bool,
     /// The domain that it is in, if its free slices are not mapped.
     sparse_in: Option<u8>,
+    /// The allocator mapped it itself, with ordinary pages.
+    may_unmap: AtomicBool,
     next: Link<Arena>,
 }
 
@@ -304,7 +308,10 @@ pub(crate) fn all() -> impl Iterator<Item = &'static Arena> {
 
 #[inline]
 pub(crate) fn containing(address: usize) -> Option<&'static Arena> {
-    all().find(|arena| arena.index_of(address) < arena.slices)
+    all().find(|arena| {
+        let index = arena.index_of(address);
+        index < arena.slices && !arena.is_unmapped(index / 64)
+    })
 }
 
 #[inline]
@@ -421,6 +428,7 @@ impl Arena {
             is_exclusive: traits.is_exclusive,
             has_objects: traits.has_objects,
             sparse_in: traits.sparse_in,
+            may_unmap: AtomicBool::new(false),
             next: Link::none(),
         })?;
         all().last().map_or(&FIRST, |it| &it.next).set(Some(arena));
@@ -457,6 +465,7 @@ impl Arena {
             unsafe { os::release(start, size) };
             return None;
         };
+        arena.may_unmap.set(large.is_none());
         if set_aside != 0 {
             let start = start + size - set_aside;
             // SAFETY: the range is the end of the mapping that was just made.
@@ -812,6 +821,62 @@ impl Arena {
         }
         group.used.fetch_and(!taken, SeqCst);
         self.announce(index);
+    }
+
+    #[inline]
+    fn is_unmapped(&self, group: usize) -> bool {
+        cfg!(target_os = "linux")
+            && self.summaries[group / 64].unmapped.load(SeqCst) & (1 << (group % 64)) != 0
+    }
+
+    /// The caller has `GROW_LOCK` and `PURGE_LOCK`.
+    #[cfg(target_os = "linux")]
+    #[expect(unsafe_code)]
+    fn unmap_group(&self, group: usize) -> bool {
+        if !self.try_take(group * 64, 64) {
+            return false;
+        }
+        self.purge_taken(group, self.groups[group].unpurged());
+        let (unmapped, bit) = (&self.summaries[group / 64].unmapped, 1 << (group % 64));
+        let start = self.start + group * GROUP;
+        // Before another thread can get these addresses from the system.
+        set_bits(unmapped, bit);
+        os::asan::unpoison(start, GROUP);
+        // SAFETY: the slices are in the arena, and only the caller can hand them out.
+        if !unsafe { os::unmap(start, GROUP) } {
+            clear_bits(unmapped, bit);
+            self.put_back(group * 64, 64);
+            return false;
+        }
+        stats::RESERVED.sub(GROUP);
+        true
+    }
+
+    /// Maps as many groups again as a run of `slices` needs, and takes that. The caller has `GROW_LOCK`.
+    #[cfg(target_os = "linux")]
+    fn take_unmapped(&self, slices: usize) -> Option<(usize, usize)> {
+        if self.summaries.iter().all(|it| it.unmapped.get() == 0) {
+            return None;
+        }
+        let _no_purge = PURGE_LOCK.lock();
+        let mut run = 0;
+        let last = (0..self.groups.len()).find(|&it| {
+            let is_free = self.is_unmapped(it) || self.groups[it].used.get() == 0;
+            run = if is_free { run + 1 } else { 0 };
+            run * 64 >= slices
+        })?;
+        let first = last + 1 - run;
+        for group in (first..=last).filter(|&it| self.is_unmapped(it)) {
+            if !os::map_again(self.start + group * GROUP, GROUP) {
+                // Or they would take the last of the limit.
+                (first..group).for_each(|it| _ = self.unmap_group(it));
+                return None;
+            }
+            stats::did_map(GROUP);
+            clear_bits(&self.summaries[group / 64].unmapped, 1 << (group % 64));
+            self.put_back(group * 64, 64);
+        }
+        self.take(slices, slices, Want::Any)
     }
 
     fn did_decommit(&self, group: usize, mask: u64) {
@@ -1191,6 +1256,20 @@ pub(crate) fn purge(everything: bool) {
     bitmap::purge();
 }
 
+/// For a program that has run out of address space. Returns the bytes.
+#[cfg(target_os = "linux")]
+#[cold]
+pub(crate) fn unmap_free_groups(only_counts: bool) -> usize {
+    let _guards = (!only_counts).then(|| (GROW_LOCK.lock(), PURGE_LOCK.lock()));
+    let groups = |arena: &Arena| {
+        let free = (0..arena.groups.len()).filter(|&it| arena.groups[it].used.get() == 0);
+        free.filter(|&it| only_counts || arena.unmap_group(it))
+            .count()
+    };
+    let arenas = all().filter(|it| it.may_unmap.get());
+    arenas.map(groups).sum::<usize>() * GROUP
+}
+
 pub(crate) fn reserve_at_start() {
     const HUGE_PAGE: usize = 1 << 30;
     let _guard = GROW_LOCK.lock();
@@ -1224,6 +1303,15 @@ fn search(source: Source, least: usize, most: usize) -> Option<Taken> {
     })
 }
 
+/// Whether a claim of so many slices would most likely take no more memory. A dirty slice may never have been touched.
+#[cold]
+pub(crate) fn has_resident(slices: usize) -> bool {
+    let find = |it: &Arena| Some(it.start + it.find(slices, Want::Dirty)? * SLICE);
+    let start = all().filter(|it| !it.is_exclusive).find_map(find);
+    let samples = [slices / 4, slices / 2, slices - 1];
+    start.is_some_and(|start| samples.iter().all(|it| is_resident(start + it * SLICE)))
+}
+
 #[cold]
 fn search_again_or_grow(source: Source, slices: usize) -> Option<Taken> {
     let _growing = GROW_LOCK.lock();
@@ -1251,8 +1339,12 @@ fn search_again_or_grow(source: Source, slices: usize) -> Option<Taken> {
         }
         Source::Shared | Source::Arena(_) => {}
     }
+    #[cfg(target_os = "linux")]
+    if let Some(taken) = all().find_map(|it| Some((it, it.take_unmapped(slices)?))) {
+        return Some(taken);
+    }
     let step = step.max(SMALLEST_STEP);
-    // Arenas are never unmapped, so the step has to overtake a buffer that keeps growing.
+    // Arenas are only unmapped on request, so the step has to overtake a buffer that keeps growing.
     let step = (step << (all().count() / 8).min(9)).min(step.max(LARGEST_STEP));
     let size = step.max(needed);
     let arena = Arena::reserve(size, large_page_size()).or_else(|| {

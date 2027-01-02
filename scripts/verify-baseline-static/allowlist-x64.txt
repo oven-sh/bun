@@ -11,6 +11,26 @@
 
 
 # ----------------------------------------------------------------------------
+# The static tier's JSON strings. Gate: vector_size() in static_tier/vectors.h (simdutf chose icelake).
+# (14 symbols)
+# ----------------------------------------------------------------------------
+_ZN3Bun10StaticTier4FastL17unescape_by_linesIhEESt4pairIPT_PKhES5_S7_S7_b  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier4FastL17unescape_by_linesItEESt4pairIPT_PKhES5_S7_S7_b  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier7CheckedL17unescape_by_linesIhEESt4pairIPT_PKhES5_S7_S7_b  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier7CheckedL17unescape_by_linesItEESt4pairIPT_PKhES5_S7_S7_b  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier4FastL15escape_by_linesIhhEEPT_S4_PKT0_S7_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier4FastL15escape_by_linesIthEEPT_S4_PKT0_S7_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier4FastL15escape_by_linesIttEEPT_S4_PKT0_S7_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier7CheckedL15escape_by_linesIhhEEPT_S4_PKT0_S7_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier7CheckedL15escape_by_linesIthEEPT_S4_PKT0_S7_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier7CheckedL15escape_by_linesIttEEPT_S4_PKT0_S7_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, AVX512_VBMI, AVX512_VBMI2, BMI1, BMI2]
+_ZN3Bun10StaticTier4FastL16measure_by_linesIhEElPKT_S5_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, BMI1, BMI2]
+_ZN3Bun10StaticTier4FastL16measure_by_linesItEElPKT_S5_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, BMI1, BMI2]
+_ZN3Bun10StaticTier7CheckedL16measure_by_linesIhEElPKT_S5_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, BMI1, BMI2]
+_ZN3Bun10StaticTier7CheckedL16measure_by_linesItEElPKT_S5_  [AVX, AVX2, AVX512BW, AVX512F, AVX512VL, BMI1, BMI2]
+
+
+# ----------------------------------------------------------------------------
 # simdutf AVX2 (Haswell). Gate: set_best() dispatcher — CPUID at first call, cached in atomic ptr.
 # (101 symbols)
 # ----------------------------------------------------------------------------

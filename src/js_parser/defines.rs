@@ -90,6 +90,8 @@ pub struct Define {
     pub drop_debugger: bool,
     /// Reading a key of `import.meta.env`, which browsers do not have, results in `undefined` instead of an error.
     pub allows_missing_import_meta_env: bool,
+    /// See `use_static_tier_mode`.
+    pub(crate) has_static_tier_mode: bool,
     pub(crate) has_specifier_defines: bool,
     /// The environment variables whose values are in the table. `user_hash` has them with their values.
     pub inlined_variables: Vec<Box<[u8]>>,
@@ -180,6 +182,22 @@ impl Define {
         if let Some(mut data) = self.get(key).cloned() {
             data.flags |= DefineFlags::ONLY_MATCHES_PLAIN_DOT;
             self.insert(key, data);
+        }
+    }
+
+    /// For packages/bun-static, which gives a default to the forms of `process.env.NODE_ENV` that the mode does not replace.
+    #[cold]
+    pub fn use_static_tier_mode(&mut self) {
+        self.has_static_tier_mode = true;
+        let path = |name: &[u8]| -> Parts {
+            ([&b"process"[..], b"env", name].into_iter().map(Box::from)).collect()
+        };
+        // The first define that matches counts.
+        if let Some(defines) = self.dots.get_mut(&b"NODE_ENV"[..]) {
+            defines.push(DotDefine {
+                parts: path(b"NODE_ENV"),
+                data: DefineData::init(DefineExpr::Parts(path(b"NODE_ENV__or_as_production"))),
+            });
         }
     }
 

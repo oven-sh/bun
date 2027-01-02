@@ -66,6 +66,15 @@ extern "C"
     uWS::Loop::data(loop)->dateExpired = true;
   }
 
+  us_loop_t *uws_exchange_loop(us_loop_t *loop) {
+    return (us_loop_t *) uWS::Loop::exchange((uWS::Loop *) loop);
+  }
+
+  bool uws_loop_has_corked_socket(us_loop_t *loop) {
+    bool ssl;
+    return uWS::Loop::data(loop)->getAnyCorkedSocket(&ssl);
+  }
+
   void uws_loop_flush_pending_writes(us_loop_t *loop) {
     ((uWS::Loop *) loop)->flushPendingWrites();
   }
@@ -669,3 +678,24 @@ __attribute__((callback (corker, ctx)))
 
 #pragma clang attribute pop
 }
+
+extern "C" bool uws_socket_is_h2(us_socket_t *socket)
+{
+  return socket->kind == US_SOCKET_KIND_DYNAMIC && socket->group->vtable == uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);
+}
+
+extern "C" void uws_listen_socket_ask_filter(us_listen_socket_t *listener)
+{
+  if (listener->accept_kind == US_SOCKET_KIND_UWS_HTTP_TLS)
+    uWS::HttpContext<true>::askFilter(&listener->s);
+  else
+    uWS::HttpContext<false>::askFilter(&listener->s);
+}
+
+#ifdef LIBUS_USE_EPOLL
+// For the static tier.
+extern "C" void uws_listen_socket_take_over(us_listen_socket_t *listener, us_socket_t *s)
+{
+  withSSL(listener->accept_kind == US_SOCKET_KIND_UWS_HTTP_TLS, [&](auto isSSL) { uWS::HttpContext<isSSL>::fromSocket(&listener->s)->takeOver(s); });
+}
+#endif

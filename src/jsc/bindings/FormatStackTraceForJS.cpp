@@ -1,6 +1,8 @@
 #include "root.h"
+#include "BunStaticTierLikeness.h"
 
 #include "FormatStackTraceForJS.h"
+#include "BunStaticTierFrames.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 
@@ -518,7 +520,10 @@ static String computeErrorInfoWithoutPrepareStackTrace(
         RETURN_IF_EXCEPTION(scope, {});
     }
 
-    RELEASE_AND_RETURN(scope, Bun::formatStackTrace(vm, globalObject, lexicalGlobalObject, name, message, line, column, sourceURL, stackTrace, errorInstance));
+    WTF::String stack = Bun::formatStackTrace(vm, globalObject, lexicalGlobalObject, name, message, line, column, sourceURL, stackTrace, errorInstance);
+    RETURN_IF_EXCEPTION(scope, {});
+    Bun__StaticTier__addFrames(errorInstance, &stack, stackTrace.size());
+    return stack;
 }
 
 static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, Vector<StackFrame>& stackFrames, OrdinalNumber& line, OrdinalNumber& column, String& sourceURL, JSObject* errorObject, JSObject* prepareStackTrace)
@@ -609,6 +614,8 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
             callsite->setColumnNumber(frame.position.column());
         }
     }
+
+    Bun__StaticTier__addCallSites(errorObject, &callSites);
 
     JSArray* callSitesArray = JSC::constructArray(lexicalGlobalObject, lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), callSites);
     RETURN_IF_EXCEPTION(scope, {});
@@ -859,6 +866,18 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
 
     JSC::JSValue objectArg = callFrame->argument(0);
     // V8 rejects a Proxy too. JS would never see a `stack` written to the cell's own storage.
+    // Such a cell has no properties of its own.
+    if (objectArg.isObject() && !asObject(objectArg)->isErrorInstance() && Bun__StaticTier__isWrapper(JSValue::encode(objectArg))) [[unlikely]] {
+        JSObject* heir = constructEmptyObject(lexicalGlobalObject, asObject(objectArg));
+        callFrame->setArgument(0, heir);
+        errorConstructorFuncCaptureStackTrace(lexicalGlobalObject, callFrame);
+        RETURN_IF_EXCEPTION(scope, {});
+        JSValue stack = heir->get(lexicalGlobalObject, JSC::Identifiers::stackAtom());
+        RETURN_IF_EXCEPTION(scope, {});
+        scope.release();
+        asObject(objectArg)->methodTable()->defineOwnProperty(asObject(objectArg), lexicalGlobalObject, JSC::Identifiers::stackAtom(), PropertyDescriptor(stack, PropertyAttribute::DontEnum | 0), false);
+        return JSValue::encode(jsUndefined());
+    }
     // A WebAssembly GC object can't get a property and its Structure has no global object. V8 rejects it too.
     if (!objectArg.isObject() || asObject(objectArg)->type() == JSC::ProxyObjectType || asObject(objectArg)->type() == JSC::JSType::WebAssemblyGCObjectType || isImportMetaEnvForTests(asObject(objectArg))) {
         return JSC::JSValue::encode(throwTypeError(lexicalGlobalObject, scope, "invalid_argument"_s));
@@ -882,6 +901,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     }
 
     if (instance) {
+        Bun__StaticTier__noteCapture(instance);
         if (instance->hasMaterializedErrorInfo()) {
             // Error info was already materialized (e.g. .stack was previously accessed).
             // Don't call setStackFrames — it would leave m_errorInfoMaterialized=true with

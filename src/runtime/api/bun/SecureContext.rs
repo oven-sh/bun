@@ -53,6 +53,31 @@ pub(crate) fn live_count() -> f64 {
     c::us_ssl_ctx_live_count() as f64
 }
 
+/// The engine's copy of a context that static code has made earlier. `options` include the defaults
+/// of that time, so the present ones do not apply.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__copySecureContext(
+    global: &JSGlobalObject,
+    options: JSValue,
+    is_private: bool,
+    ca_is_default: bool,
+) -> JSValue {
+    bun_jsc::to_js_host_call(global, || {
+        let options = TLSOptions::from_js(global, options)?;
+        let given = ParsedTls::given(global, &options, TlsRole::Client)?.unwrap_or_default();
+        let reject_unauthorized = given.reject_unauthorized.unwrap_or(true);
+        let mut config = given.build(reject_unauthorized, None, None);
+        config.ca_is_default = ca_is_default;
+        let context = if is_private {
+            SecureContext::create_unshared(global, &config)?
+        } else {
+            SecureContext::create(global, &config)?
+        };
+        Ok(context.to_js(global))
+    })
+}
+
 /// An out-string of `us_ssl_parse_pkcs12`: null, or `len` bytes from libc `malloc`.
 #[derive(Default)]
 struct MallocPem {
@@ -213,7 +238,10 @@ impl SecureContext {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global = cx.global();
         let config = Self::config_from_js(global, options.to_js())?;
+        Ok(Self::create_unshared(global, &config)?.into_js(&cx.heap))
+    }
 
+    fn create_unshared(global: &JSGlobalObject, config: &SSLConfig) -> JsResult<SecureContext> {
         let ctx_opts = config.as_usockets();
         let d = ctx_opts.digest();
 
@@ -240,7 +268,7 @@ impl SecureContext {
             shared: false,
         };
         sc.apply_session_id_context();
-        Ok(sc.into_js(&cx.heap))
+        Ok(sc)
     }
 
     /// `tls.createSecureContext(opts)`. Equal configs get the same live wrapper, which `Listener` compares by pointer.
@@ -355,12 +383,7 @@ impl SecureContext {
             return Err(global.throw(format_args!("Invalid CA certificate")).into());
         }
         // Its trust set changed, so it stops sharing sessions with same-option contexts.
-        let mut folded = [0u8; 32];
-        let mut hasher = bun_sha_hmac::SHA256::init();
-        hasher.update(&self.digest.get());
-        hasher.update(bytes);
-        hasher.r#final(&mut folded);
-        self.digest.set(folded);
+        self.digest.set(add_to_digest(&self.digest.get(), bytes));
         self.apply_session_id_context();
         Ok(())
     }
@@ -391,21 +414,7 @@ impl SecureContext {
 
     /// A resumed handshake skips client authentication, so this covers all that decides who is let in.
     pub(crate) fn session_id_context(&self) -> [u8; 32] {
-        let mut id = self.digest.get();
-        let name = self.session_name.get();
-        let verifies = boringssl::SSL_CTX_get_verify_mode(&self.ctx) != boringssl::SSL_VERIFY_NONE;
-        if name == [0; SESSION_NAME_MAX] && !verifies {
-            return id;
-        }
-        let mut hasher = bun_sha_hmac::SHA256::init();
-        hasher.update(&id);
-        hasher.update(&name);
-        if verifies {
-            // Another process with these ticket keys can have other default roots. Whatever `ca` says: a context that SNI selects may have none.
-            hasher.update(c::us_get_default_ca_store_digest());
-        }
-        hasher.r#final(&mut id);
-        id
+        session_id_context_of(&self.ctx, self.digest.get(), &self.session_name.get())
     }
 
     fn apply_session_id_context(&self) {
@@ -469,6 +478,71 @@ impl SecureContext {
 
     pub(crate) fn memory_cost(&self) -> usize {
         self.extra_memory
+    }
+}
+
+fn add_to_digest(digest: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
+    let mut folded = [0u8; 32];
+    let mut hasher = bun_sha_hmac::SHA256::init();
+    hasher.update(digest);
+    hasher.update(bytes);
+    hasher.r#final(&mut folded);
+    folded
+}
+
+fn session_id_context_of(
+    ctx: &boringssl::SSL_CTX,
+    mut id: [u8; 32],
+    name: &[u8; SESSION_NAME_MAX],
+) -> [u8; 32] {
+    let verifies = boringssl::SSL_CTX_get_verify_mode(ctx) != boringssl::SSL_VERIFY_NONE;
+    if *name == [0; SESSION_NAME_MAX] && !verifies {
+        return id;
+    }
+    let mut hasher = bun_sha_hmac::SHA256::init();
+    hasher.update(&id);
+    hasher.update(name);
+    if verifies {
+        // Another process with these ticket keys can have other default roots. Whatever `ca` says: a context that SNI selects may have none.
+        hasher.update(c::us_get_default_ca_store_digest());
+    }
+    hasher.r#final(&mut id);
+    id
+}
+
+/// For the contexts of StaticNetwork.cpp.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod static_tier {
+    use super::{SESSION_NAME_MAX, add_to_digest, boringssl, session_id_context_of, uws};
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__StaticTLS__digest(
+        options: &uws::socket_context::BunSocketContextOptions<'_>,
+        digest: &mut [u8; 32],
+    ) {
+        *digest = options.digest();
+    }
+
+    /// # Safety
+    /// `bytes` is readable for `len` bytes.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn Bun__StaticTLS__addToDigest(
+        digest: &mut [u8; 32],
+        bytes: *const u8,
+        len: usize,
+    ) {
+        // SAFETY: fn contract.
+        *digest = add_to_digest(digest, unsafe { bun_core::ffi::slice(bytes, len) });
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__StaticTLS__sessionIdContext(
+        ctx: &boringssl::SSL_CTX,
+        digest: &[u8; 32],
+        name: &[u8; SESSION_NAME_MAX],
+        out: &mut core::mem::MaybeUninit<[u8; 32]>,
+    ) {
+        out.write(session_id_context_of(ctx, *digest, name));
     }
 }
 

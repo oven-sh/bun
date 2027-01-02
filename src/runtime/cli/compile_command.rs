@@ -107,6 +107,7 @@ pub(crate) struct CompileRequest<'r, 'a> {
     pub(crate) log: &'a bun_ast::Log,
 }
 
+#[derive(Default)]
 pub(crate) struct CompileOutcome {
     pub(crate) output_files: Vec<OutputFile>,
     pub(crate) graph_bytes: Option<Vec<u8>>,

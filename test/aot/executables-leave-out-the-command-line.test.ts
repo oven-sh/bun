@@ -372,6 +372,28 @@ function removedFeaturesOf(executable: Build): string[] {
     600_000,
   );
 
+  test.each(["run", "cli"])(
+    "an executable built with trim: { allow: [%j] } has no static tier",
+    async name => {
+      const outfile = join(folder, `allows-${name}${isWindows ? ".exe" : ""}`);
+      const compile = { aot: true, outfile, trim: { allow: [name] } };
+      const request = JSON.stringify({ entrypoints: [join(folder, "hello.ts")], compile });
+      expect(await run([bunExe(), "-e", `console.log((await Bun.build(${request})).success)`], folder)).toMatchObject({
+        stdout: "true\n",
+        exitCode: 0,
+      });
+      const removed = readRemovedFeatures(outfile)!;
+      const kept = model.features.filter(each => !removed.includes(each.index)).map(each => each.name);
+      expect(kept.filter(each => /^(Tools|Static(Command|Tier|Checks))$/.test(each))).toEqual(["Tools"]);
+      expect(await run([outfile, "--static-tier", "--describe"], folder, { ...bunEnv, BUN_BE_BUN: "1" })).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("this executable doesn't include bun --static-tier. Run bun instead."),
+        exitCode: 70,
+      });
+    },
+    600_000,
+  );
+
   test("bun build --compile without --aot copies Bun whole", async () => {
     const plain = await shared.build("hello.ts");
     expect(removedFeaturesOf(plain)).toEqual([]);

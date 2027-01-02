@@ -447,6 +447,23 @@ pub(crate) unsafe fn unmap(start: usize, size: usize) -> bool {
     unsafe { libc::munmap(at(start), size) == 0 }
 }
 
+/// Undoes `unmap`, unless something else has been mapped there.
+#[cfg(target_os = "linux")]
+pub(crate) fn map_again(start: usize, size: usize) -> bool {
+    let flags = libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE;
+    let mapped = map(start, size, libc::PROT_READ | libc::PROT_WRITE, flags);
+    match mapped {
+        // Linux before 4.17 does not know the flag.
+        // SAFETY: the mapping was just made.
+        Some(elsewhere) if elsewhere != start => unsafe { release(elsewhere, size) },
+        Some(_) if Opt::AllowThp.is_on() => prefer_huge_pages(start, size),
+        // SAFETY: the mapping was just made.
+        Some(_) => _ = unsafe { advise(start, size, libc::MADV_NOHUGEPAGE) },
+        None => {}
+    }
+    mapped == Some(start)
+}
+
 pub(crate) unsafe fn release(start: usize, size: usize) {
     // Miri cannot unmap part of a mapping.
     if size != 0 && !cfg!(miri) {
@@ -774,7 +791,20 @@ pub(crate) fn spawn_scavenger() -> bool {
             libc::sigdelset(blocked.as_mut_ptr(), fault);
         }
         libc::pthread_sigmask(libc::SIG_SETMASK, blocked.as_ptr(), old.as_mut_ptr());
-        let error = libc::pthread_create(thread.as_mut_ptr(), ptr::null(), main, ptr::null_mut());
+        let mut create = |attributes| {
+            libc::pthread_create(thread.as_mut_ptr(), attributes, main, ptr::null_mut())
+        };
+        let mut attributes = MaybeUninit::uninit();
+        let attributes = attributes.as_mut_ptr();
+        let is_limited = crate::gate::ON_FAILURE.get().is_some();
+        let error = if is_limited && libc::pthread_attr_init(attributes) == 0 {
+            libc::pthread_attr_setstacksize(attributes, 512 << 10);
+            let error = create(attributes.cast_const());
+            libc::pthread_attr_destroy(attributes);
+            error
+        } else {
+            create(ptr::null())
+        };
         libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), ptr::null_mut());
         error == 0
     }

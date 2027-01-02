@@ -246,7 +246,7 @@ fn zlib_error(error: bun_zlib::Error, default: &'static str) -> Error {
 }
 
 impl Context {
-    fn new(mode: NodeMode) -> Self {
+    pub(crate) fn new(mode: NodeMode) -> Self {
         Self {
             mode,
             state: None,
@@ -260,7 +260,7 @@ impl Context {
         }
     }
 
-    fn init(
+    pub(crate) fn init(
         &mut self,
         level: c_int,
         window_bits: c_int,
@@ -336,7 +336,7 @@ impl Context {
         })
     }
 
-    fn set_params(&mut self, level: c_int, strategy: c_int) -> Result<(), Error> {
+    pub(crate) fn set_params(&mut self, level: c_int, strategy: c_int) -> Result<(), Error> {
         if !matches!(self.mode, NodeMode::DEFLATE | NodeMode::DEFLATERAW) {
             return Ok(());
         }

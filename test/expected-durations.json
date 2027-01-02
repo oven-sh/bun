@@ -236,6 +236,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-program-that-has-built-another-goes-on-running.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/a-preloads-mock-after-its-hook-mocked-a-test-files-mock.test.ts": {
     "default": 5000,
     "asan": 14000

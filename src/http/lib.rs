@@ -1384,7 +1384,7 @@ pub(crate) fn handshake_failure(error_no: i32) -> crate::Error {
 // constants are the BoringSSL `X509_V_ERR_*` values from
 // `<openssl/x509.h>`. Inlined as literals so
 // this file doesn't grow a dep on a header-generated const set.
-pub(crate) fn get_cert_error_from_no(error_no: i32) -> crate::Error {
+pub fn get_cert_error_from_no(error_no: i32) -> crate::Error {
     use crate::error::CertError;
     crate::Error::Cert(match error_no {
         0 => CertError::OK, // X509_V_OK

@@ -536,7 +536,12 @@ pub(crate) fn cluster_validate_fd(fd: f64, want_dgram: bool) -> i32 {
         {
             return -bun_sys::UV_E::INVAL;
         }
-        if !want_dgram && VirtualMachine::get().uws_loop().listens_on(fd.native()) {
+        unsafe extern "C" {
+            safe fn Bun__StaticTier__watches(fd: i32) -> bool;
+        }
+        if (!want_dgram && VirtualMachine::get().uws_loop().listens_on(fd.native()))
+            || Bun__StaticTier__watches(fd.native())
+        {
             return -bun_sys::UV_E::EXIST;
         }
         0

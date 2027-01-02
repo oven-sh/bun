@@ -1,6 +1,7 @@
 #include "BunProcess.h"
 #include "headers.h"
 #include "BunClientData.h"
+#include "BunStaticTierLikeness.h"
 #include "BunString.h"
 #include "node_api.h"
 #include "root.h"
@@ -339,6 +340,12 @@ void NAPICallFrame::extract(size_t* argc, napi_value* argv, napi_value* this_arg
     }
 }
 
+static ALWAYS_INLINE void shareWithStaticTier(JSC::ExceptionScope& scope, JSObject* object, const JSC::Identifier& key, Bun::PropertyChange change)
+{
+    if (Bun::staticTierMakesCopies.load(std::memory_order_relaxed) && object->type() != FinalObjectType && object->type() != ProxyObjectType && !scope.exception()) [[unlikely]]
+        Bun__StaticTier__shareProperty(object, key.impl(), change);
+}
+
 napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_property_descriptor& property, JSC::ExceptionScope& scope)
 {
     Zig::GlobalObject* globalObject = env->globalObject();
@@ -405,6 +412,8 @@ napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_pro
     descriptor.setConfigurable(configurable);
 
     bool success = to->methodTable()->defineOwnProperty(to, globalObject, propertyName, descriptor, false);
+    if (success)
+        shareWithStaticTier(scope, to, propertyName, Bun::PropertyChange::Definition);
     RETURN_IF_EXCEPTION(scope, napi_pending_exception);
     if (!success) {
         return failureStatus;
@@ -435,6 +444,7 @@ extern "C" napi_status napi_set_property(napi_env env, napi_value target,
     JSValue jsValue = toJS(value);
 
     (void)object->putInline(globalObject, identifier, jsValue, slot);
+    shareWithStaticTier(napi_preamble_throw_scope__, object, identifier, Bun::PropertyChange::Store);
     NAPI_RETURN_SUCCESS_UNLESS_EXCEPTION(env);
 }
 
@@ -564,6 +574,8 @@ extern "C" napi_status napi_delete_property(napi_env env, napi_value object,
     NAPI_RETURN_IF_EXCEPTION(env);
 
     auto deleteResult = target->deleteProperty(globalObject, name);
+    if (deleteResult)
+        shareWithStaticTier(napi_preamble_throw_scope__, target, name, Bun::PropertyChange::Deletion);
 
     NAPI_RETURN_IF_EXCEPTION(env);
 
@@ -634,6 +646,7 @@ extern "C" napi_status napi_set_named_property(napi_env env, napi_value object,
     PutPropertySlot slot(target, false);
 
     target->putInline(globalObject, name, jsValue, slot);
+    shareWithStaticTier(napi_preamble_throw_scope__, target, name, Bun::PropertyChange::Store);
     NAPI_RETURN_SUCCESS_UNLESS_EXCEPTION(env);
 }
 
@@ -857,6 +870,7 @@ extern "C" napi_status napi_wrap(napi_env env,
     // if this is nonnull then the object has already been wrapped
     NapiRef* existing_wrap = getWrapContentsIfExists(vm, globalObject, jsc_object);
     NAPI_RETURN_EARLY_IF_FALSE(env, existing_wrap == nullptr, napi_invalid_arg);
+    Bun__StaticTier__anchor(JSValue::encode(jsc_object));
 
     // create a new weak reference (refcount 0)
     auto* ref = new NapiRef(*env, 0, Bun::NapiFinalizer { finalize_cb, finalize_hint });
@@ -1116,6 +1130,8 @@ extern "C" napi_status napi_create_reference(napi_env env, napi_value value,
         can_be_weak = false;
     }
 
+    if (!initial_refcount)
+        Bun__StaticTier__anchor(JSValue::encode(val));
     auto* ref = new NapiRef(*env, initial_refcount, Bun::NapiFinalizer {});
     ref->setValueInitial(val, can_be_weak);
 
@@ -1150,6 +1166,7 @@ extern "C" napi_status napi_add_finalizer(napi_env env, napi_value js_object,
     JSC::JSValue objectValue = toJS(js_object);
     JSC::JSObject* object = objectValue.getObject();
     NAPI_RETURN_EARLY_IF_FALSE(env, object, napi_invalid_arg);
+    Bun__StaticTier__anchor(JSValue::encode(object));
 
     if (result) {
         // If they're expecting a Ref, use the ref.
@@ -1192,6 +1209,8 @@ extern "C" napi_status napi_reference_unref(napi_env env, napi_ref ref,
         return napi_set_last_error(env, napi_generic_failure);
     }
 
+    if (napiRef->refCount == 1)
+        Bun__StaticTier__anchor(JSValue::encode(napiRef->strongRef.get()));
     napiRef->unref();
     if (result) [[likely]] {
         *result = napiRef->refCount;
@@ -1833,7 +1852,12 @@ extern "C" napi_status napi_object_freeze(napi_env env, napi_value object_value)
     Zig::GlobalObject* globalObject = toJS(env);
     NAPI_CHECK_TO_OBJECT(env, globalObject, object, toJS(object_value));
 
+    if (Bun::staticTierMakesCopies.load(std::memory_order_relaxed)) [[unlikely]] {
+        shareWithStaticTier(napi_preamble_throw_scope__, object, {}, Bun::PropertyChange::Closing);
+        NAPI_RETURN_IF_VM_EXCEPTION(env);
+    }
     objectConstructorFreeze(globalObject, object);
+    shareWithStaticTier(napi_preamble_throw_scope__, object, {}, Bun::PropertyChange::Freezing);
     NAPI_RETURN_IF_EXCEPTION(env);
 
     NAPI_RETURN_SUCCESS(env);
@@ -1846,7 +1870,12 @@ extern "C" napi_status napi_object_seal(napi_env env, napi_value object_value)
     Zig::GlobalObject* globalObject = toJS(env);
     NAPI_CHECK_TO_OBJECT(env, globalObject, object, toJS(object_value));
 
+    if (Bun::staticTierMakesCopies.load(std::memory_order_relaxed)) [[unlikely]] {
+        shareWithStaticTier(napi_preamble_throw_scope__, object, {}, Bun::PropertyChange::Closing);
+        NAPI_RETURN_IF_VM_EXCEPTION(env);
+    }
     objectConstructorSeal(globalObject, object);
+    shareWithStaticTier(napi_preamble_throw_scope__, object, {}, Bun::PropertyChange::Sealing);
     NAPI_RETURN_IF_EXCEPTION(env);
 
     NAPI_RETURN_SUCCESS(env);
@@ -3328,6 +3357,7 @@ extern "C" napi_status napi_type_tag_object(napi_env env, napi_value value, cons
     auto* existing_tag = dynamicDowncast<Bun::NapiTypeTag>(napiTypeTagValue);
     // cannot tag an object that is already tagged
     NAPI_RETURN_EARLY_IF_FALSE(env, existing_tag == nullptr, napi_invalid_arg);
+    Bun__StaticTier__anchor(JSValue::encode(js_object));
 
     auto& vm = JSC::getVM(globalObject);
     auto* new_tag = Bun::NapiTypeTag::create(vm, globalObject->NapiTypeTagStructure(), *type_tag);

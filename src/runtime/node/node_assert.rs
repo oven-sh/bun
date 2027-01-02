@@ -343,6 +343,34 @@ impl<T: FromAny + Copy> PojoFields for Diff<T> {
     }
 }
 
+/// The text of [`Output::Simple`], for a caller without a VM.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn print_char_diff(
+    actual: &[u16],
+    expected: &[u16],
+    colors: &Colors<'_>,
+) -> Result<Vec<u16>, MyersDiff::Error> {
+    let diff = MyersDiff::Differ::<u16, false>::diff(actual, expected)?;
+    Ok(render_simple(&diff, colors))
+}
+
+/// Likewise for [`Output::Lines`], with whether lines were skipped.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn print_line_diff(
+    actual: &[u16],
+    expected: &[u16],
+    check_comma_disparity: bool,
+    colors: &Colors<'_>,
+) -> Result<(Vec<u16>, bool), MyersDiff::Error> {
+    let (a, e) = (MyersDiff::split(actual), MyersDiff::split(expected));
+    let diff = if check_comma_disparity {
+        MyersDiff::Differ::<&[u16], true>::diff(&a, &e)?
+    } else {
+        MyersDiff::Differ::<&[u16], false>::diff(&a, &e)?
+    };
+    Ok(render_lines(&diff, colors))
+}
+
 fn map_diff_error(global: &JSGlobalObject, err: MyersDiff::Error) -> JsError {
     match err {
         MyersDiff::Error::DiffTooLarge => global.throw_invalid_arguments(format_args!(

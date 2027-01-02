@@ -1,0 +1,101 @@
+small: chosen
+0 1 ¦ 0 ¦ 2 ¦ 3 ¦ 4 ¦ 5 ¦ (bits & 7) ¦ (bits >> 3 & 3)
+size: chosen
+0 3 ¦ 0 ¦ 1 ¦ 2 ¦ 5 ¦ 8 ¦ 9 ¦ 17 ¦ 20 ¦ 33 ¦ 66 ¦ 131 ¦ (bits & 31) ¦ (bits >> 5 & 127) ¦ (bits >> 7 & 15) ¦ 300
+int: chosen
+0 1 ¦ %small ¦ %small ¦ -1 ¦ -7 ¦ 127 ¦ 128 ¦ 255 ¦ 256 ¦ 65536 ¦ 2147483647 ¦ -2147483648 ¦ bits
+double: chosen
+0 1.5 ¦ -0 ¦ NaN ¦ Infinity ¦ -Infinity ¦ 0.5 ¦ -0.5 ¦ 2.5 ¦ -1.5 ¦ 2147483648 ¦ 4294967295 ¦ 4294967296 ¦ 9007199254740991 ¦ 9007199254740992 ¦ -9007199254740992 ¦ 1e21 ¦ 5e-324 ¦ 1.7976931348623157e308 ¦ 0.49999999999999994 ¦ 4503599627370495.5 ¦ (bits / 7) ¦ %int
+string: chosen
+0 "a" ¦ "" ¦ "b" ¦ "1" ¦ "10" ¦ "é€" ¦ ("k" + (bits & 3)) ¦ "ab".repeat(bits & 3 | 1) ¦ ("a longer text than sixteen " + bits)
+bool: chosen
+0 true ¦ false
+primitive: chosen
+0 undefined ¦ null ¦ true ¦ false ¦ %int ¦ %double ¦ %string
+1 S1 ¦ 1n ¦ (2n ** 70n + BigInt(bits & 1))
+item: sticky
+0 %small ¦ %small ¦ %int ¦ %double ¦ %string ¦ (bits >> 6 & 63) ¦ ("k" + (bits >> 6 & 63)) ¦ %string ¦ %bool ¦ %primitive ¦ ({ id: %small }) ¦ ({ id: %small, s: %string }) ¦ (bits & 4 ? O1 : O2) ¦ new Point(%small, %string) ¦ [%small, %small] ¦ [[%string], %small] ¦ undefined ¦ null
+1 S1 ¦ BigInt(%small) ¦ [, %small] ¦ []
+2 %tricky
+nth: sticky
+0 i ¦ i ¦ (i * 7) % 11 ¦ i / 2 ¦ -i ¦ "k" + i ¦ ({ id: i }) ¦ [i] ¦ %item ¦ %item ¦ (i & 1 ? %item : i)
+does:
+0 0
+1 fail() ¦ %own.effect ¦ %own.effect ¦ %own.effect
+act:
+0 0 ¦ %own.effect ¦ %own.effect ¦ %own.effect ¦ %own.effect ¦ fail()
+tricky:
+0 ({ valueOf: () => (hit("valueOf") && %act, %small) }) ¦ ({ toString: () => (hit("toString") && %act, "" + %small) }) ¦ ({ [Symbol.toPrimitive]: h => (hit(h) && %act, %small) })
+odd: chosen
+0 undefined ¦ null ¦ true ¦ "1" ¦ "x" ¦ "" ¦ NaN ¦ 1.5 ¦ -0 ¦ -1 ¦ ({}) ¦ [] ¦ [2] ¦ S1 ¦ 1n
+at: chosen
+0 1 ¦ %small ¦ %small ¦ -1 ¦ -2 ¦ -9 ¦ 18 ¦ 100 ¦ undefined ¦ Infinity ¦ (bits % 9) ¦ ((bits >> 4) % 40) ¦ (bits >> 9 & 127)
+1 %odd ¦ %double
+2 %tricky
+number: chosen
+0 1 ¦ %int ¦ %double
+1 %odd
+2 %tricky
+range:
+0  ¦ %at ¦ %at, %at ¦ %at, %at
+items:
+0 %item ¦  ¦ %item, %item ¦ %item, %item, %item ¦ ...%literal
+literal:
+0 [%item, %item, %item] ¦ [] ¦ [%item] ¦ [%item, %item] ¦ [%item, %item, %item, %item, %item] ¦ Array.from({ length: %size }, (_, i) => %nth) ¦ (() => { const r = []; for (let i = 0; i < %size; i++) r.push(%nth); return r; })()
+result:
+0 x ¦ true ¦ false ¦ %item ¦ rank(x) & 1 ¦ i === %small ¦ i ¦ [x, i] ¦ x === %item
+callback:
+0 (x, i) => (note(x), %result) ¦ (x, i) => %result ¦ (x, i, o) => (note(i), note(typeof o), %result) ¦ Boolean ¦ String ¦ Number ¦ (x, i) => (once() && %act, note(x), %result)
+1 (x, i) => (once() && %act, note(x), %result) ¦ (x, i) => (i === %small && once() && %act, note(x), %result) ¦ function (x, i) { "use strict"; note(this); note(arguments.length); return %result; }, %item ¦ %odd ¦ (...r) => r.length
+reducer:
+0 (s, x, i) => (note(s), %result) ¦ (s, x) => rank(s) + rank(x), 0 ¦ (s, x, i) => (note(s), note(i), %result), %item ¦ (s, x) => (s.push(x), s), []
+1 (s, x, i) => (once() && %act, note(s), %result) ¦ (s, x, i) => (once() && %act, note(s), %result), undefined ¦ %odd
+order:
+0  ¦ (a, b) => rank(a) - rank(b) ¦ (a, b) => a - b ¦ (a, b) => b - a ¦ (a, b) => a < b ? -1 : 1 ¦ (a, b) => a > b ¦ () => %double
+1 %odd ¦ () => %odd ¦ (a, b) => (note(a), rank(b) - rank(a)) ¦ (a, b) => (rank(a) === %small && fail(), rank(b) - rank(a))
+2 (a, b) => (once() && %act, rank(b) - rank(a)) ¦ () => %tricky
+closer:
+0 freeze ¦ seal ¦ preventExtensions
+walker:
+0 forEach ¦ map ¦ filter ¦ some ¦ every ¦ find ¦ findIndex ¦ findLast ¦ findLastIndex
+finder:
+0 indexOf ¦ lastIndexOf ¦ includes
+stepper:
+0 values ¦ keys ¦ entries
+attributes:
+0  ¦ enumerable: true ¦ configurable: true ¦ enumerable: true, configurable: true ¦ enumerable: %bool, configurable: %bool
+1 enumerable: %odd ¦ configurable: undefined
+descriptor:
+0 { value: %item, %attributes } ¦ { value: %item, writable: %bool, %attributes } ¦ { value: %item, writable: true, enumerable: true, configurable: true } ¦ { %attributes } ¦ { writable: %bool } ¦ { get: () => %item, %attributes } ¦ { get() { return (hit("get"), %item); }, set(v) { note(v); }, %attributes }
+1 { set(v) { note(v); }, %attributes } ¦ { get: undefined, %attributes } ¦ { get: %odd } ¦ { get: () => 1, value: 2 } ¦ %odd ¦ Object.create({ value: %item, enumerable: true })
+2 { get: () => (hit("get") && %act, %item), set(v) { hit("set") && %act; }, enumerable: true, configurable: true } ¦ { get value() { return (hit("value") && %act, %item); }, %attributes } ¦ spy({ value: %item, %attributes })
+iterable:
+0 %literal ¦ %literal ¦ new Set(%literal) ¦ %literal.values() ¦ %generator ¦ %string
+1 %odd ¦ { [Symbol.iterator]: () => %byHand } ¦ [%item, , %item] ¦ new Uint8Array([1, 2, 3]) ¦ new Map([[%item, %item]]) ¦ (function () { return arguments; })(%items)
+2 { [Symbol.iterator]: %odd } ¦ { [Symbol.iterator]: () => %odd } ¦ spy(%literal) ¦ Object.assign(%literal, { [Symbol.iterator]: () => %byHand }) ¦ { get [Symbol.iterator]() { hit("iterator") && %act; return () => %byHand; } }
+generator:
+0 (function* () { try { yield %item; yield %item; return %item; } finally { hit("finally"); } })() ¦ (function* () { for (let i = 0; i < %size; i++) note(yield %nth); })() ¦ (function* () { note(yield* %iterable); yield %item; })()
+1 (function* () { yield %item; once() && %act; yield %item; })() ¦ (function* () { try { yield %item; } catch (e) { yield e; } finally { yield %item; } })() ¦ (function* () { try { yield %item; yield %item; } finally { fail(); } })()
+byHand:
+0 ({ n: 0, next() { hit("next") && %does; return this.n++ < %small ? %stepResult : { done: true, value: 9 }; }, %ending })
+stepResult:
+0 { value: %item, done: false } ¦ { value: [%item, %item] }
+1 {} ¦ %odd ¦ { value: %item, done: %odd }
+2 { get value() { return (hit("value") && %act, %item); }, get done() { return (hit("done") && %act, false); } }
+ending:
+0  ¦ return() { hit("return"); return {}; } ¦ return() { hit("return"); return { done: true }; }
+1 return() { hit("return"); return %odd; } ¦ return() { fail(); } ¦ return: %odd ¦ throw(e) { hit("throw"); return { done: %bool, value: 7 }; }
+
+mathStep:
+0 Math.%unary(%number) ¦ Math.%unary(%number) ¦ Math.%binary(%number, %number) ¦ Math.%variadic(%number, %number, %number) ¦ Math.%variadic(%number) ¦ Math.%variadic(%items) ¦ Math.%variadic(%number, %number, %number, %number) ¦ Math.%variadic.apply(null, %literal) ¦ %literal.map(Math.%unary) ¦ Number.%predicate(%primitive) ¦ Math.%unary(Math.%binary(%number, %number)) ¦ 1 / Math.%unary(%int * %int) ¦ Object.is(%number, %number) ¦ isNaN(%number) ¦ isFinite(%number) ¦ Number(%number) ¦ Math.%unary(%int / %int) | 0
+1 Math.%unary() ¦ Math.%binary(%number) ¦ Math.sumPrecise(%iterable) ¦ Math.sumPrecise([%double, %double, %double]) ¦ new Math.%unary(1) ¦ Math.%unary.length + Math.%binary.name ¦ new Number(%number).valueOf() ¦ new Boolean(%odd) + "" ¦ Number.prototype.valueOf.call(%primitive) ¦ Boolean.prototype.toString.call(%primitive)
+mathEffect:
+0 hit("effect")
+unary:
+0 abs ¦ floor ¦ ceil ¦ round ¦ trunc ¦ sign ¦ sqrt ¦ cbrt ¦ clz32 ¦ fround ¦ f16round ¦ exp ¦ expm1 ¦ log ¦ log2 ¦ log10 ¦ log1p ¦ sin ¦ cos ¦ tan ¦ asin ¦ acos ¦ atan ¦ sinh ¦ cosh ¦ tanh ¦ asinh ¦ acosh ¦ atanh
+binary:
+0 min ¦ max ¦ pow ¦ imul ¦ atan2 ¦ hypot
+variadic:
+0 min ¦ max ¦ hypot
+predicate:
+0 isInteger ¦ isSafeInteger ¦ isFinite ¦ isNaN

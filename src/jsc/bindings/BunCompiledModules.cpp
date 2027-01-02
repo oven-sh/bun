@@ -19,6 +19,7 @@
 #include "PathInlines.h"
 #include "GeneratedDomContext.h"
 #include "WebCoreJSBuiltins.h"
+#include "BunStaticTierLikeness.h"
 #include "ZigGlobalObject.h"
 #if ENABLE(AOT)
 #include "RemovableFeatures.h"
@@ -2700,6 +2701,7 @@ extern "C" void Bun__AOT__willRunPreloads(JSC::JSGlobalObject* globalObject)
 {
     if (!Bun::hasCompiledModules())
         return;
+    Bun__StaticTier__willRunPreloads(globalObject);
     JSC::AOT::willRunPreloads(globalObject);
     if (Bun::requireCacheListsCompiledFiles())
         JSC::AOT::snapshotEvaluatedModules(globalObject);

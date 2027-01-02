@@ -1760,7 +1760,18 @@ mod draft {
         if Environment::ENABLE_ASAN || !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
             return;
         }
-        update_posix_segfault_handler(Some(&mut repeated_crash_action()));
+        let action = repeated_crash_action();
+        for signal in bun_core::CRASH_HANDLER_SIGNALS {
+            let mut current: libc::sigaction = bun_core::ffi::zeroed();
+            // SAFETY: each pointer is null or points to a valid sigaction.
+            unsafe {
+                libc::sigaction(signal, core::ptr::null(), &raw mut current);
+                // The engine's handler stays: running code needs it, and it passes a crash on.
+                if current.sa_sigaction == action.sa_sigaction {
+                    libc::sigaction(signal, &raw const action, core::ptr::null_mut());
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

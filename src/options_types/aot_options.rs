@@ -111,6 +111,8 @@ pub struct AotOptions {
     pub other_products: Vec<Vec<u8>>,
     /// `--aot-testing=NoExecutable`: the build runs as always and writes no executable.
     pub writes_no_executable: bool,
+    /// `--aot-testing=InputsOnly`, for packages/bun-static: the build finds the inputs of its metafile, and checks, compiles and writes nothing else. It leaves out those that only give names of members through their types.
+    pub lists_inputs_only: bool,
     /// `--aot-testing=DiscardsFirstVisits`: the first visit of every file is thrown away, as one is that ends with an invalid commit, and the file is visited again. The program is the same.
     pub discards_first_visits: bool,
     /// `--aot-testing=LowersInParts`: a JavaScript file that nobody checks is lowered in parts, however small it is, as a large one always is.
@@ -218,6 +220,7 @@ impl Default for AotOptions {
             records_order: false,
             other_products: Vec::new(),
             writes_no_executable: false,
+            lists_inputs_only: false,
             discards_first_visits: false,
             lowers_small_files_in_parts: false,
             check_order: 1,
@@ -289,6 +292,7 @@ mod tests {
             records_order,
             other_products,
             writes_no_executable,
+            lists_inputs_only,
             discards_first_visits,
             lowers_small_files_in_parts,
             check_order,
@@ -351,6 +355,7 @@ mod tests {
         assert!(!records_order);
         assert!(other_products.is_empty());
         assert!(!writes_no_executable);
+        assert!(!lists_inputs_only);
         assert!(!discards_first_visits);
         assert!(!lowers_small_files_in_parts);
         assert_eq!(check_order, 1);

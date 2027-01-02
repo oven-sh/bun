@@ -1593,9 +1593,18 @@ ${
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
 }
 ${
-  getter.internalField === undefined
-    ? `    RELEASE_AND_RETURN(scope, ${getSymbol}(globalObject, thisObject));`
-    : `    auto& cachedValue = thisObject->m_${getter.internalField};
+  getter.fieldUnlessProxy
+    ? `    JSC::JSValue value = thisObject->m_${getter.fieldUnlessProxy}.get();
+    if (!value)
+        return JSC::JSValue::encode(JSC::jsNull());
+    if (JSC::asObject(value)->type() != JSC::ProxyObjectType) [[likely]]
+        return JSC::JSValue::encode(value);
+    scope.release();
+    // Inlined, it would make the paths above save registers.
+    [[clang::noinline]] return ${getSymbol}(globalObject, thisObject);`
+    : getter.internalField === undefined
+      ? `    RELEASE_AND_RETURN(scope, ${getSymbol}(globalObject, thisObject));`
+      : `    auto& cachedValue = thisObject->m_${getter.internalField};
     if (JSC::JSValue cached = cachedValue.get())
         return JSC::JSValue::encode(cached);
     JSC::JSValue result = JSC::JSValue::decode(${getSymbol}(globalObject, thisObject));

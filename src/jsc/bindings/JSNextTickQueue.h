@@ -31,8 +31,13 @@ public:
         return !scheduled || scheduled == jsNumber(0);
     }
     void drain(JSC::VM& vm, JSC::JSGlobalObject* globalObject);
+    // Whether processTicksAndRejections is on the stack.
+    bool isRunning() const { return m_isRunning; }
     // Teardown: whatever was queued no longer runs (field 0 = scheduled flag, field 2 = the JS
     // drain function). The queued callbacks go with the heap.
     void discard(JSC::VM& vm);
+
+private:
+    bool m_isRunning { false };
 };
 }

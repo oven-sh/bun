@@ -12,6 +12,8 @@ use crate::{read_struct, write_struct};
 pub const PT_BUN_RESERVED: u32 = 0x6fb0_0001;
 /// Spans the payload's segments. llvm-strip writes a second copy of a section that no single segment contains.
 pub const PT_BUN_PAYLOAD: u32 = 0x6fb0_0002;
+/// Spans the image of a static program, which is loaded behind all else. See packages/bun-static/src/segments.ts.
+const PT_BUN_STATIC_IMAGE: u32 = 0x6fb0_0003;
 pub(crate) const PT_NULL: u32 = 0;
 pub(crate) const PT_NOTE: u32 = 4;
 pub(crate) const PT_PHDR: u32 = 6;
@@ -83,6 +85,26 @@ pub(crate) fn read_header(elf: &[u8]) -> Result<Elf64_Ehdr, ImageError> {
         return Err(ImageError::MalformedHeaders);
     }
     Ok(ehdr)
+}
+
+/// A new payload replaces the static program, and may need its addresses.
+pub(crate) fn remove_static_segments(elf: &mut [u8]) -> Result<(), ImageError> {
+    // Only a static program has to pass the checks of `read_header`.
+    let ehdr = read_ehdr(elf);
+    let image = bytes_at(elf, ehdr.e_phoff, table_size(usize::from(ehdr.e_phnum)))
+        .into_iter()
+        .flat_map(|bytes| bytes.as_chunks::<PROGRAM_HEADER_SIZE>().0)
+        .map(|bytes| read_struct::<Elf64_Phdr>(bytes))
+        .find(|header| header.p_type == PT_BUN_STATIC_IMAGE);
+    let Some(image) = image else {
+        return Ok(());
+    };
+    let mut table = ProgramHeaderTable::read(elf, &read_header(elf)?)?;
+    table.headers.retain(|header| {
+        !matches!(header.p_type, PT_LOAD | PT_BUN_STATIC_IMAGE)
+            || header.p_vaddr.wrapping_sub(image.p_vaddr) >= image.p_memsz
+    });
+    table.write(elf)
 }
 
 pub(crate) fn bytes_at(bytes: &[u8], offset: u64, size: u64) -> Option<&[u8]> {

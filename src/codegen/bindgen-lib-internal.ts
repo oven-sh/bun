@@ -3520,6 +3520,8 @@ export interface GetterField extends SignatureColumns, EntryColumns {
   setter?: true | { capability: Capability };
   /** Returns an internal field, and computes it while that is empty. `true` declares one of the getter's name, a string names one declared elsewhere. */
   cache?: true | string;
+  /** An internal field that holds an object or nothing. That object or `null` is the result, and Rust is only called for a proxy. */
+  fieldUnlessProxy?: string;
   /** With `cache`: any value assigned to the property replaces the cached one, without calling Rust. */
   writable?: true;
   capability?: Capability;
@@ -3858,6 +3860,7 @@ export class Getter {
   readonly writable: boolean;
   readonly internalField: string | undefined;
   readonly declaresInternalField: boolean;
+  readonly fieldUnlessProxy: string | undefined;
   readonly isStatic: boolean;
   readonly rustName: string;
   readonly setterRustName: string;
@@ -3878,6 +3881,7 @@ export class Getter {
       "getter",
       "setter",
       "cache",
+      "fieldUnlessProxy",
       "writable",
       "capability",
       "throws",
@@ -3947,6 +3951,11 @@ export class Getter {
     );
     this.internalField = options.cache === true ? name : options.cache;
     this.declaresInternalField = options.cache === true;
+    this.fieldUnlessProxy = options.fieldUnlessProxy;
+    assert(
+      !this.fieldUnlessProxy || (this.passThis && !options.cache),
+      `${name}: fieldUnlessProxy is for a getter with passThis and no cache`,
+    );
     this.configurable = options.configurable;
     this.isPure = options.pure ?? false;
     assert(

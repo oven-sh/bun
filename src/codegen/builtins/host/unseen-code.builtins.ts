@@ -49,6 +49,7 @@ const nativeCodeOfLoaders = [
 const seenCodeEntries = [
   ...machineCodeLoaders,
   ...nativeCodeOfLoaders,
+  "%NodeVMBinding%.countContexts",
   "%NodeVMBinding%.createContext",
   "%NodeVMBinding%.isContext",
   "%PrivateGlobals%.createFIFO",

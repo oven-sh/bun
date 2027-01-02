@@ -444,7 +444,7 @@ function planSecondLink(session: LinkSession): SecondLinkPlan {
     stopwatch.lap("first link of the compiled objects");
   }
   const analysis = analyze(first, session);
-  const order = format.orderOf(analysis.reading.graph, analysis.partition);
+  const order = format.orderOf(analysis.reading.graph, analysis.partition, session.model);
   const copies = format.nameUnnamedSections(order, native);
   const room = estimateRoom(first, analysis, order, session);
   stopwatch.lap("section order and table room");
@@ -564,9 +564,9 @@ function uncuttableGroupBytes({ analysis, ranges }: Layout, policy: OutputPolicy
 }
 
 /** They stay where the linker puts them, among code that is kept. */
-function findUnplacedSections({ analysis }: Layout, format: LinkerFormat): number[] {
+function findUnplacedSections({ analysis }: Layout, format: LinkerFormat, model: FeatureModel): number[] {
   const { graph } = analysis.reading;
-  const placed = new Set(format.orderOf(graph, analysis.partition).nodes);
+  const placed = new Set(format.orderOf(graph, analysis.partition, model).nodes);
   const isMovable = (output: string) => format.isMovable(output);
   const unplaced: number[] = [];
   for (let node = 0; node < graph.placedCount; node++) {
@@ -682,7 +682,7 @@ export function printSummary(layout: Layout, { model, uses, format, stopwatch }:
   if (partition.unexplainedBytes >= smallestListedBytes) {
     for (const line of describeSections(reading.graph, partition.unexplained)) console.log(`  ${line}`);
   }
-  const unplaced = findUnplacedSections(layout, format);
+  const unplaced = findUnplacedSections(layout, format, model);
   const unplacedBytes = unplaced.reduce((sum, node) => sum + reading.graph.size[node]!, 0);
   console.log(`${megabytes(unplacedBytes)} of the groups have no name that the order of sections can list`);
   if (unplacedBytes >= smallestListedBytes) {

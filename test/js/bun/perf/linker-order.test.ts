@@ -21,13 +21,17 @@ import {
 } from "../../../../scripts/build/flags.ts";
 import { slash } from "../../../../scripts/build/shell.ts";
 import {
+  clustersOf,
   demangleRust,
+  forEachProcessor,
+  gatherNames,
   generateOrderFile,
   hintNames,
   NO_PROXY_SETTINGS,
   readFeatures,
   readHintList,
   readNameList,
+  readParagraphs,
   readTextSymbols,
   readTrace,
   resolveHints,
@@ -438,6 +442,39 @@ describe("order file generator", () => {
  * Rust's mangling gives a crate, and the suffixes the optimizer gives a clone.
  */
 describe("order file hints", () => {
+  it("gathers what static programs share with other programs, and keeps startup in one piece", () => {
+    const startup = ["a", "b", "c"];
+    const later = ["x", "y", "z"];
+    expect(gatherNames(startup, later, ["c", "x", "own", "b", "z"])).toEqual(["z", "x", "c", "b", "a", "y"]);
+    expect(gatherNames(startup, later, [])).toEqual([...startup, ...later]);
+  });
+
+  it("makes clusters of the paragraphs of a list, and keeps startup in one piece", () => {
+    using dir = tempDir("orderfile-clusters", { "list.hints": "# format: elf\na\nb\n\nc\nd\ne\n" });
+    const paragraphs = readParagraphs(join(String(dir), "list.hints"));
+    const clusters = clustersOf(["x", "f", "c", "a"], ["y", "g", "d"], paragraphs, ["f", "h", "g"]);
+    expect(clusters.map(names => names.join(" "))).toEqual(["b a c", "f x", "d e", "g h y"]);
+  });
+
+  it("places a function for other processors than the one it was traced on", () => {
+    const [haswell, icelake, westmere] = ["7haswell", "7icelake", "8westmere"].map(
+      name => `_ZNK7simdutf${name}14implementation14validate_asciiEPKcm`,
+    );
+    const [avx2, zen4] = ["6N_AVX2", "11N_AVX3_ZEN4"].map(name => `_ZN3bun${name}15IndexOfCharImplEPKhmh`);
+    const current = [avx2, haswell, icelake, "main", westmere, zen4];
+    for (const traced of [
+      [haswell, "main", avx2],
+      [icelake, "main", zen4],
+    ])
+      expect(resolveHints(traced.flatMap(forEachProcessor), current).names).toEqual([
+        haswell,
+        icelake,
+        "main",
+        avx2,
+        zen4,
+      ]);
+  });
+
   // Stands in for c++filt: what matters here is what happens to its output.
   const demangled: Record<string, string> = {
     _RNvCs1111_3foo3bar: "foo::bar",

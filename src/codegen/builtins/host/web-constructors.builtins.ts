@@ -449,7 +449,7 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
     },
   },
 };
-// An event that nobody dispatched has none.
+// An event that nobody dispatched has none. In the static tier, the first read may have the target handed over (Event.rs), which calls no listener and no getter.
 const targetOfEvent = {
   ...readsStream(b.null),
   uses: { this: [b.returnedFrom(targetsOfEventsCell)] },

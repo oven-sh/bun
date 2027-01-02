@@ -7,12 +7,13 @@ use crate::arena::{self, Contents};
 use crate::cell::Plain;
 use crate::class::{self, MAX_SLAB_BLOCK, SLABS, SLICE, Slab};
 use crate::heap::{Heap, MAIN};
+use crate::options::Opt;
 use crate::page::{Found, Kind, Page};
 use crate::report::{self, Misuse, misuse};
 use crate::shard::Shard;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bits, domain, free, huge, meta, os, sample};
+use crate::{bits, domain, free, gate, huge, meta, os, sample};
 
 pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EINVAL: i32 = 22;
@@ -99,12 +100,43 @@ fn shard_of_started_thread(heap: &'static Heap) -> Option<&'static Shard> {
     heap.shard(Thread::current()?)
 }
 
+/// # Safety
+/// The range must be the start of a block that was just allocated.
+#[inline(always)]
+unsafe fn clear(address: usize, size: usize) {
+    // SAFETY: caller contract.
+    unsafe {
+        if size > class::UNIT && Opt::SkipBlankPages.is_on() {
+            return clear_unless_blank(address, address + size);
+        }
+        at::<u8>(address).write_bytes(0, size);
+    }
+}
+
+/// # Safety
+/// As for `clear`, and the range must be longer than a unit.
+#[cold]
+#[inline(never)]
+unsafe fn clear_unless_blank(start: usize, end: usize) {
+    let (first, last) = (start.next_multiple_of(class::UNIT), end - end % class::UNIT);
+    // SAFETY: caller contract.
+    unsafe {
+        for (from, to) in [(start, first), (last, end)] {
+            let edge = core::slice::from_raw_parts_mut(at::<u8>(from), to - from);
+            if (edge.chunks(256)).any(|bytes| bytes.iter().fold(0, |all, it| all | it) != 0) {
+                edge.fill(0);
+            }
+        }
+        os::clear(first, last - first);
+    }
+}
+
 #[inline(always)]
 fn pop<const ZERO: bool>(cursor: &Cursor, size: usize) -> Option<*mut c_void> {
     let (address, is_zero) = cursor.pop::<ZERO>()?;
     if ZERO && !is_zero {
         // SAFETY: the block was just allocated, for at least `size` bytes.
-        unsafe { at::<u8>(address).write_bytes(0, size) };
+        unsafe { clear(address, size) };
     }
     Some(at(address))
 }
@@ -165,6 +197,7 @@ fn allocate_slowly(
     align: usize,
     on_failure: fn(usize, bool, Target, usize) -> *mut c_void,
 ) -> *mut c_void {
+    gate::pass(size, true);
     let block = Thread::current().and_then(|me| {
         if me.inbox.is_pressing() {
             me.read_inbox();
@@ -186,7 +219,7 @@ fn allocate_slowly(
             Trailer::write(address, Page::find_block(address).size, size);
         }
         if zero {
-            at::<u8>(address).write_bytes(0, size.min(block.nonzero));
+            clear(address, size.min(block.nonzero));
         } else if cfg!(all(bun_debug, not(bun_asan))) && size <= class::MAX_RUN_BLOCK {
             at::<u8>(address).write_bytes(UNINITIALIZED, size);
         }
@@ -208,7 +241,13 @@ fn collect_and_retry(size: usize, zero: bool, heap: Target, align: usize) -> *mu
     // Memory for blocks was already waited for, but not memory for records.
     let outlast =
         || (meta::REFUSALS.get() != refusals).then(|| os::outlast_refusal(size, attempt))?;
-    (attempt().or_else(outlast)).map_or_else(|| out_of_memory(size), NonNull::as_ptr)
+    let with_help = || {
+        let helper = gate::ON_FAILURE.get()?;
+        let mut calls = (0..).take_while(|&earlier| helper(size, earlier));
+        calls.find_map(|_| attempt())
+    };
+    (attempt().or_else(outlast).or_else(with_help))
+        .map_or_else(|| out_of_memory(size), NonNull::as_ptr)
 }
 
 #[cold]
@@ -403,6 +442,7 @@ unsafe fn reallocate_slowly(
         return allocate::<false>(heap, size, align);
     }
     let found = Page::find_block(address);
+    gate::pass(size.saturating_sub(found.size), false);
     let heap = heap.or_else(|| domain_of(found.page));
     // SAFETY: the caller's block is live, and has `old_size` bytes.
     unsafe {
@@ -422,6 +462,8 @@ unsafe fn reallocate_slowly(
             && let Some(new) = relocate_groups(address, size, heap, align, old_size)
         {
             new
+        } else if (1..=old_size).contains(&Opt::PurgeMovedMinSize.amount()) {
+            relocate_and_purge(block, size, heap, align, old_size)
         } else {
             relocate(block, size, heap, align, old_size)
         }
@@ -456,6 +498,36 @@ unsafe fn relocate_groups(
         free(at(address));
     }
     Some(at(new))
+}
+
+/// As `relocate`, but the bytes are never there twice.
+#[cold]
+#[inline(never)]
+unsafe fn relocate_and_purge(
+    block: *mut c_void,
+    size: usize,
+    heap: Target,
+    align: usize,
+    old_size: usize,
+) -> *mut c_void {
+    const STEP: usize = 2 << 20;
+    let new = allocate::<false>(heap, size, align);
+    if !new.is_null() {
+        let (mut from, mut to) = (block.addr(), new.cast::<u8>());
+        let end = from + size.min(old_size);
+        // SAFETY: as in `relocate`. A whole step is aligned, lies within the old block and has been copied.
+        unsafe {
+            while let count @ 1.. = (end - from).min(STEP - from % STEP) {
+                ptr::copy_nonoverlapping(at::<u8>(from), to, count);
+                if count == STEP {
+                    arena::discard(from, STEP);
+                }
+                (from, to) = (from + count, to.add(count));
+            }
+            free(block);
+        }
+    }
+    new
 }
 
 #[inline(never)]

@@ -80,6 +80,7 @@ struct DeclaredModuleLoad {
     static bool canLoad(Zig::GlobalObject*, InternalModuleRegistry::Field);
     static JSC::JSValue requireNamedAtRunTime(Zig::GlobalObject*, InternalModuleRegistry::Field, ErrorCode ifNotInExecutable);
     static JSC::JSValue requireForCommandLine(Zig::GlobalObject*, InternalModuleRegistry::Field);
+    static JSC::JSValue requireAsTextWould(Zig::GlobalObject*, InternalModuleRegistry::Field);
 
 private:
     static JSC::JSValue requireField(Zig::GlobalObject*, InternalModuleRegistry::Field);

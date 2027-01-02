@@ -156,7 +156,18 @@ impl Reader {
         max_len: u32,
         room: &'a mut ControlFrameRoom,
     ) -> Result<Option<Message<'a>>, Failure> {
-        if self.remaining == 0 && !self.read_head(input, max_len)? {
+        self.read_frame_as::<true>(input, max_len, room)
+    }
+
+    /// Without `MASKED` it reads what a server sends, and a mask is a [`Failure::Unmasked`].
+    #[inline]
+    pub fn read_frame_as<'input: 'a, 'a, const MASKED: bool>(
+        &mut self,
+        input: &mut &'input mut [u8],
+        max_len: u32,
+        room: &'a mut ControlFrameRoom,
+    ) -> Result<Option<Message<'a>>, Failure> {
+        if self.remaining == 0 && !self.read_head::<MASKED>(input, max_len)? {
             return Ok(None);
         }
         let len = input.len().min(self.remaining as usize);
@@ -205,9 +216,25 @@ impl Reader {
         self.control_len = 0;
     }
 
+    /// The first two bytes of the frame that starts next, and whether a message is unfinished.
+    pub fn peek_header(&self, input: &[u8]) -> Option<(WebsocketHeader, bool)> {
+        if self.remaining != 0 {
+            return None;
+        }
+        let mut bytes = self.partial_head[..self.partial_head_len.into()]
+            .iter()
+            .chain(input);
+        let header = WebsocketHeader::from_slice([*bytes.next()?, *bytes.next()?]);
+        Some((header, self.unfinished_message.is_some()))
+    }
+
     /// False if `input` ends first.
     #[inline]
-    fn read_head(&mut self, input: &mut &mut [u8], max_len: u32) -> Result<bool, Failure> {
+    fn read_head<const MASKED: bool>(
+        &mut self,
+        input: &mut &mut [u8],
+        max_len: u32,
+    ) -> Result<bool, Failure> {
         let kept = usize::from(self.partial_head_len);
         let mut joined;
         let bytes = if kept == 0 {
@@ -219,7 +246,7 @@ impl Reader {
             joined[kept..][..added].copy_from_slice(&input[..added]);
             &joined[..kept + added]
         };
-        let Some(len) = self.parse_head(bytes, max_len)? else {
+        let Some(len) = self.parse_head::<MASKED>(bytes, max_len)? else {
             self.partial_head[..bytes.len()].copy_from_slice(bytes);
             self.partial_head_len = bytes.len() as u8;
             *input = &mut [];
@@ -232,15 +259,19 @@ impl Reader {
 
     /// The length of the head. It runs again for a head that was not complete.
     #[inline]
-    fn parse_head(&mut self, bytes: &[u8], max_len: u32) -> Result<Option<usize>, Failure> {
+    fn parse_head<const MASKED: bool>(
+        &mut self,
+        bytes: &[u8],
+        max_len: u32,
+    ) -> Result<Option<usize>, Failure> {
         let Some((header, rest)) = bytes.split_first_chunk() else {
             return Ok(None);
         };
         let header = WebsocketHeader::from_slice(*header);
-        if !header.mask() {
+        if header.mask() != MASKED {
             return Err(Failure::Unmasked);
         }
-        if rest.len() < 4 {
+        if MASKED && rest.len() < 4 {
             return Ok(None);
         }
 
@@ -277,7 +308,11 @@ impl Reader {
             }
             _ => return Ok(None),
         };
-        let Some((mask, rest)) = rest.split_first_chunk() else {
+        let Some((mask, rest)) = (if MASKED {
+            rest.split_first_chunk()
+        } else {
+            Some((&[0; 4], rest))
+        }) else {
             return Ok(None);
         };
 

@@ -524,6 +524,31 @@ extern "C" fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn mi_grant_credit(bytes: usize) {
+    crate::gate::grant(bytes);
+}
+
+/// From now on, a thread that might commit more than has been granted first calls `keeper` with the size that it wants.
+#[unsafe(no_mangle)]
+extern "C" fn mi_set_gate(keeper: &'static extern "C" fn(usize)) {
+    crate::gate::KEEPER.set(Some(keeper));
+}
+
+/// From now on, an allocation that fails calls `helper` with its size and the number of its earlier calls, and is tried again
+/// if that returns true. It may allocate and free. This is for a process whose addresses are limited.
+#[unsafe(no_mangle)]
+extern "C" fn mi_set_on_failure(helper: &'static extern "C" fn(usize, u32) -> bool) {
+    crate::gate::ON_FAILURE.set(Some(helper));
+}
+
+/// Gives the system the addresses that no block needs. Returns how many bytes that is, or would be with `only_counts`.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+extern "C" fn mi_unmap_free_groups(only_counts: bool) -> usize {
+    arena::unmap_free_groups(only_counts)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn mi_os_has_overcommit() -> bool {
     os::has_overcommit()
 }

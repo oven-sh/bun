@@ -13,15 +13,19 @@ import {
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { BuildError } from "../error.ts";
 import { isElfObject } from "./binary-reader.ts";
+import { placeInClusters, type Place } from "./clusters.ts";
 import { openElf } from "./elf-file.ts";
 import { readElfGraph } from "./elf-graph.ts";
 import { nameSections, splitMergeableSections } from "./elf-object-editor.ts";
 import { isCode, isMovable } from "./elf-objects.ts";
 import type { SectionGraph } from "./graph.ts";
+import { withSimilarGroupsTogether } from "./group-order.ts";
 import { namedBytesOfElf } from "./icu-data.ts";
 import { createSectionOrder, findCompiledObjects, groupOfNode, writeTableIntoSection } from "./linker-common.ts";
 import type { Linker, LinkerFormat, SectionOrder } from "./linker.ts";
+import { withConstantsPacked } from "./packing.ts";
 import type { Partition } from "./partition.ts";
+import type { FeatureModel } from "./types.ts";
 
 export const unnamedSectionPrefix = "bun_unnamed_";
 
@@ -34,7 +38,25 @@ const roomSource = (room: number) => `.section ${trimTableSection},"aR",@progbit
 
 const copyPath = (folder: string, path: string) => join(folder, isAbsolute(path) ? path.slice(1) : path);
 
-function orderOf(graph: SectionGraph, partition: Partition): SectionOrder {
+const noGroup = -1;
+const severalGroups = -2;
+
+/**
+ * Each cluster has the groups in their order, and then what is in none, so that a feature is one piece in it. An executable
+ * has room for few cuts. So the groups that programs lack are all in front, in one piece, with the first cluster last.
+ */
+export function namesOfClusters({ clustered, groups, groupsOutsidePrograms }: SectionOrder): string[] {
+  const turn = ({ cluster, group }: { cluster: number; group: number }) =>
+    group !== noGroup && group < groupsOutsidePrograms ? -1 - cluster : cluster;
+  const position = (group: number) => (group === noGroup ? groups.length : group);
+  return (clustered?.names ?? [])
+    .toSorted((a, b) => turn(a) - turn(b) || position(a.group) - position(b.group) || a.rank - b.rank)
+    .map(({ name }) => name);
+}
+
+function orderOf(graph: SectionGraph, byRank: Partition, model: FeatureModel, commandOrder: string): SectionOrder {
+  const places = placeInClusters(graph, commandOrder, isCode);
+  const partition = places.size > 0 ? withSimilarGroupsTogether(byRank, model.features) : byRank;
   const groupOf = (node: number) => groupOfNode(graph, partition, isMovable, node);
   const namesOf = (node: number) => [...graph.names[node]!, ...(graph.aliases.get(node) ?? []).map(([, name]) => name)];
   const groupOfName = new Map<string, number>();
@@ -43,17 +65,35 @@ function orderOf(graph: SectionGraph, partition: Partition): SectionOrder {
     const group = groupOf(node);
     for (const name of namesOf(node)) {
       const before = groupOfName.get(name);
-      groupOfName.set(name, before === undefined || before === group ? group : -1);
+      groupOfName.set(name, before === undefined || before === group ? group : severalGroups);
     }
   }
   const order = createSectionOrder(partition);
+  order.clustered = { names: [], unnamed: new Map<string, Place>() };
+  order.constants = new Map();
   for (let node = 0; node < graph.count; node++) {
     const group = groupOf(node);
-    if (group < 0 || graph.object[node] === "<internal>") continue;
+    const place = isMovable(graph.output[node]!) ? places.get(node) : undefined;
+    if ((group === noGroup && place === undefined) || graph.object[node] === "<internal>") continue;
     const names = namesOf(node).filter(name => groupOfName.get(name) === group);
-    order.groups[group]!.names.push(...names);
-    order.nodes.push(node);
+    if (group !== noGroup) {
+      order.groups[group]!.names.push(...names);
+      order.nodes.push(node);
+    }
+    if (place !== undefined) order.clustered.names.push(...names.map(name => ({ ...place, group, name })));
+    const [output, key] = [graph.output[node]!, `${graph.object[node]} ${graph.section[node]}`];
+    if (!isCode(output)) {
+      const constant = {
+        output,
+        set: partition.setOf[node]!,
+        cluster: place?.cluster,
+        size: graph.size[node]!,
+        alignment: graph.alignment[node]!,
+      };
+      for (const name of names.length > 0 ? names : [key]) order.constants.set(name, constant);
+    }
     if (names.length > 0) continue;
+    if (place !== undefined) order.clustered.unnamed.set(key, place);
     const sections = order.unnamed.get(graph.object[node]!);
     if (sections === undefined) order.unnamed.set(graph.object[node]!, new Map([[graph.section[node]!, group]]));
     else sections.set(graph.section[node]!, group);
@@ -138,14 +178,20 @@ export function elf(linker: Linker): LinkerFormat {
       const names = order.groups.flatMap(group => group.names);
       const listed = new Set(commandOrder.split("\n"));
       const isListed = (name: string) => listed.has(name);
-      const lines = [...names.filter(isListed), commandOrder, ...names.filter(name => !isListed(name))];
-      writeFileSync(orderFile, lines.join("\n") + "\n", "latin1");
+      // The first mention of a name counts.
+      const lines = [
+        ...namesOfClusters(order),
+        ...names.filter(isListed),
+        commandOrder,
+        ...names.filter(name => !isListed(name)),
+      ];
+      writeFileSync(orderFile, withConstantsPacked(lines, order.constants ?? new Map()).join("\n") + "\n", "latin1");
       if (orderAt >= 0) return { last: [...commonFlags], replaced: new Map([[orderAt, orderFlag + orderFile]]) };
       return { last: [...commonFlags, orderFlag + orderFile, "-Wl,--no-warn-symbol-ordering"], replaced: new Map() };
     },
     read: link => readElfGraph(link.executable, link.map, link.log),
     namedBytes: link => namedBytesOfElf(link.executable),
-    orderOf,
+    orderOf: (graph, partition, model) => orderOf(graph, partition, model, commandOrder),
     nameUnnamedSections(order, writable) {
       const editedInPlace = new Set([...writable, ...splitCopies.values()]);
       const copies = new Map<string, string>();
@@ -160,7 +206,12 @@ export function elf(linker: Linker): LinkerFormat {
           copies.set(object, path);
         }
         for (const [section, name] of nameSections(path, new Set(sections.keys()), unnamedSectionPrefix + ordinal++)) {
-          order.groups[sections.get(section)!]!.names.push(name);
+          const group = sections.get(section)!;
+          if (group !== noGroup) order.groups[group]!.names.push(name);
+          const place = order.clustered?.unnamed.get(`${object} ${section}`);
+          if (place !== undefined) order.clustered!.names.push({ ...place, group, name });
+          const constant = order.constants?.get(`${object} ${section}`);
+          if (constant !== undefined) order.constants!.set(name, constant);
         }
       }
       return copies;

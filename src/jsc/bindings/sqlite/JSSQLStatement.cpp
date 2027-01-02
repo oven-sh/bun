@@ -47,6 +47,7 @@
 #include <atomic>
 #include "wtf/LazyRef.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
+#include "BunStaticTierLikeness.h"
 #include "BunString.h"
 #include "ErrorCode.h"
 static constexpr int32_t kSafeIntegersFlag = 1 << 1;
@@ -271,6 +272,23 @@ extern "C" NEVER_INLINE void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSG
             record->close(true, false);
         }
     }
+}
+
+extern "C" bool Bun__hasNodeSqliteTransaction(JSC::VM*);
+
+// For the static tier: whether a connection of this VM has a transaction open, if only that of an unfinished statement.
+// Not inlined, for the same reason.
+extern "C" NEVER_INLINE bool Bun__hasSQLiteTransaction([[maybe_unused]] JSC::JSGlobalObject* globalObject)
+{
+#if LAZY_LOAD_SQLITE
+    return false;
+#else
+    for (auto* record : WebCore::clientData(globalObject->vm())->sqliteDatabases()) {
+        if (record->db && sqlite3_txn_state(record->db.get(), nullptr) != SQLITE_TXN_NONE)
+            return true;
+    }
+    return Bun__hasNodeSqliteTransaction(&globalObject->vm());
+#endif
 }
 
 // The databases script of a Bun.ModuleGraph opened, when that graph is disposed: as close(true).
@@ -953,9 +971,18 @@ struct SQLiteBinder {
             RETURN_IF_EXCEPTION(scope, false);
         }
 
+        bool isNamed = first.isObject() && holdsNamedParameters(asObject(first));
+        // A Map of the static tier is a proxy too.
+        if (isNamed && asObject(first)->type() == ProxyObjectType && Bun__StaticTier__isWrapper(JSValue::encode(first))) [[unlikely]] {
+            isNamed = Bun__StaticTier__isOrdinary(asObject(first));
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!checkStillAlive())
+                return false;
+        }
+
         if (auto* list = values ? dynamicDowncast<JSC::JSArray>(first) : nullptr) {
             values = list;
-        } else if (first.isObject() && holdsNamedParameters(asObject(first))) {
+        } else if (isNamed) {
             named = asObject(first);
         } else if (!values) {
             throwException(globalObject, scope, createTypeError(globalObject, "Expected object or array"_s));
@@ -1029,6 +1056,10 @@ private:
             JSC::JSValue value;
             if (name.isNull()) {
                 value = target->getDirectIndex(globalObject, index);
+                RETURN_IF_EXCEPTION(scope, {});
+                // An object of the static tier has to be asked whether it has the index.
+                if (value.isUndefined() && target->type() == ProxyObjectType && Bun__StaticTier__isWrapper(JSValue::encode(target)) && !target->hasOwnProperty(globalObject, index))
+                    value = {};
             } else {
                 PropertySlot slot(target, PropertySlot::InternalMethodType::GetOwnProperty);
                 if (target->methodTable()->getOwnPropertySlot(target, globalObject, name, slot) && !scope.exception()) {

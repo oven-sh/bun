@@ -1,0 +1,44 @@
+let a; var a
+{ var a } let a
+const a
+try {} catch (a) { let a }
+(a, a) => {}
+(a) => { let a }
+function f(a = 1) { "use strict" }
+function static() { "use strict" }
+"\01"; "use strict"
+"use strict"; with (a);
+({ a = 1 })
+({ __proto__: 1, __proto__: 2 })
+([a]) = 1
+[...a, b] = 1
+a?.b = 1
+a?.b``
+new a?.b()
+a ?? b || c
+-a ** b
+() => {} ? a : b
+for (let a, b of c);
+for (async of a);
+if (a) class A {}
+break
+A: { continue A }
+A: A: ;
+while (a) () => { break }
+async (a = await 1) => {}
+function* g(a = yield) {}
+super.a
+class A { constructor() { super() } }
+class A { constructor() {} constructor() {} }
+class A { a = arguments }
+class A { #a; #a }
+class A { m() { this.#a } }
+class A { #a; m() { delete this.#a } }
+class A { static { await } }
+/(/
+1__0
+1a
+`\u`
+return (function (a) { Reflect.apply([].shift, arguments, []); return a; })(1, 2)
+Object.defineProperty(globalThis, "fixed", { value: 1, enumerable: true, writable: true }); (0, eval)("{ function fixed() {} }"); return typeof fixed
+"use strict"; return (function () { arguments.added = 1; return Object.getOwnPropertyNames(arguments).join(); })()

@@ -59,7 +59,13 @@ impl<'a> Kind<'a> {
             JSType::Symbol => Some(Self::Symbol),
             JSType::CustomGetterSetter => Some(Self::CustomAccessor),
             JSType::GetterSetter => value.accessor().map(Self::Accessor),
-            JSType::DerivedArray => value.downcast().map(Self::Array),
+            JSType::DerivedArray => value.downcast().map(|array: JsLocal<'a, JSArray>| {
+                // The elements of an array of the static tier are not in the cell.
+                match array.to_js().is_static_tier_wrapper() {
+                    true => Self::OtherObject(array.upcast()),
+                    false => Self::Array(array),
+                }
+            }),
             JSType::HeapBigInt => value.downcast().map(Self::BigInt),
             JSType::CompiledObject => value.downcast().map(Self::CompiledObject),
             JSType::Map => value.downcast().map(Self::Map),

@@ -244,6 +244,8 @@ function runtimeInitializers(cfg: Config): string[] {
     initializers.push("register_classes");
   }
   if (gnu) {
+    // The static tier takes its addresses before glibc's heap can, from .preinit_array.
+    initializers.push("Bun__StaticTier__reserveAddresses");
     // Rust std captures argv from .init_array on glibc only.
     initializers.push("_R*3std3sys4args4unix3imp15ARGV_INIT_ARRAY*");
     // libstdc++ is linked statically on glibc and brings its own

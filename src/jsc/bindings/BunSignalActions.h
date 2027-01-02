@@ -13,6 +13,15 @@ namespace Bun {
 int setSignalAction(int signalNumber, const struct sigaction* action, struct sigaction* previousAction);
 void (*setSignalHandler(int signalNumber, void (*handler)(int)))(int);
 
+#if OS(LINUX) || OS(FREEBSD)
+// For compiled code that runs without the engine. The handler returns whether the fault is its own, and may change the address for the others.
+using FaultHandler = bool (*)(void*& address, void* context);
+void handleAccessFaultsFirstWith(FaultHandler);
+// Around the start of the engine, whose action would otherwise come before that handler.
+void suspendFirstFaultHandler();
+void resumeFirstFaultHandler();
+#endif
+
 void setDefaultSignalAction(int signalNumber);
 void reportOwnCrash(int signalNumber, siginfo_t*, void* context);
 bool mayReportOwnCrash(int signalNumber);

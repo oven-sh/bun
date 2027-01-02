@@ -28,6 +28,15 @@ pub(crate) enum Flow {
     Paused,
 }
 
+/// Whether the reader keeps the event loop alive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeepsAlive {
+    Always,
+    Never,
+    /// Only for a stream from the static tier, once a lock has been released.
+    WhileAwaited,
+}
+
 // Every method takes `&self`; per-field interior mutability via `Cell` / `JsCell`.
 pub struct FileReader {
     pub(crate) reader: BufferedReader,
@@ -45,6 +54,7 @@ pub struct FileReader {
     /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
     pub(crate) bytes_to_skip: Cell<usize>,
     pub(crate) flow: Cell<Flow>,
+    pub(crate) keeps_alive: Cell<KeepsAlive>,
     /// Held while a read can complete from the event loop, until the reader is done.
     pub(crate) io_ref: Cell<Option<NativeRef<FileReader>>>,
     pub(crate) event_loop: Cell<EventLoopHandle>,
@@ -74,6 +84,7 @@ impl Default for FileReader {
             is_file_slice: false,
             bytes_to_skip: Cell::new(0),
             flow: Cell::new(Flow::NotStarted),
+            keeps_alive: Cell::new(KeepsAlive::Always),
             io_ref: Cell::new(None),
             // Sentinel only; never dispatched (callers must overwrite before use).
             event_loop: Cell::new(EventLoopHandle::init(core::ptr::null_mut())),
@@ -463,6 +474,7 @@ impl FileReader {
         self: &Source,
         global: &jsc::JSGlobalObject,
     ) -> Option<streams::Start> {
+        self.set_awaited(true);
         if self.flow.get() != Flow::NotStarted {
             return None;
         }
@@ -471,6 +483,12 @@ impl FileReader {
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
             other => Some(other),
+        }
+    }
+
+    fn set_awaited(&self, is_awaited: bool) {
+        if self.keeps_alive.get() == KeepsAlive::WhileAwaited && !self.done.get() {
+            self.reader.update_ref(is_awaited);
         }
     }
 
@@ -485,6 +503,7 @@ impl FileReader {
     /// Drop the native sink and end the stream locked to it: errored with the reader's `err`, else closed.
     fn detach_sink(self: &Source, err: Option<&streams::StreamError>) {
         self.sink_paused.set(false);
+        self.set_awaited(false);
         if self.sink.replace(SinkHandle::None).is_some() {
             self.end_locked_stream(err);
         }
@@ -863,6 +882,20 @@ pub(crate) extern "C" fn Bun__FileReader__resume(source: &Source) {
     source.set_flowing(true);
 }
 
+/// As `noteRelease` in packages/bun-static/runtime/system/fileReader.js.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__FileReader__noteRelease(source: &Source) {
+    if source.keeps_alive.get() == KeepsAlive::Always {
+        source.keeps_alive.set(KeepsAlive::WhileAwaited);
+    }
+    source.set_awaited(false);
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__FileReader__setAwaited(source: &Source, is_awaited: bool) {
+    source.set_awaited(is_awaited);
+}
+
 impl readable_stream::SourceContext for FileReader {
     crate::source_context_codegen!(js_FileInternalReadableStreamSource);
 
@@ -980,6 +1013,11 @@ impl readable_stream::SourceContext for FileReader {
         if self.done.get() {
             return;
         }
+        self.keeps_alive.set(if enable {
+            KeepsAlive::Always
+        } else {
+            KeepsAlive::Never
+        });
         self.reader.update_ref(enable);
     }
 

@@ -8,10 +8,15 @@ import type { UnreadReason } from "./graph.ts";
 
 export const elfRecordSectionName = ".bun_removable_entry_points";
 export const isCode = (output: string) => output === ".text" || output.startsWith(".text.");
-export const isMovable = (output: string) => isCode(output) || output === ".rodata" || output === ".bun_builtins";
+// The static tier's list of its own instructions (static_tier/sites.h). It stays whole, with whatever refers to its start.
+export const sitesOutput = "static_tier_sites";
+export const isMovable = (output: string) =>
+  isCode(output) || output === ".rodata" || output === ".bun_builtins" || output === sitesOutput;
 export const mayMove = /^\.(text|rodata|bun_builtins)(\.|$)/;
 export const isOrdinary = (output: string) => isMovable(output) || [".data", ".data.rel.ro", ".bss"].includes(output);
-export const ignoredOutputs = /^\.(debug|gdb_index|symtab|strtab|comment|shstrtab|eh_frame|rela|tbss)/;
+// Their input sections are no nodes, and keep nothing.
+export const ignoredOutputs =
+  /^\.(debug|gdb_index|symtab|strtab|comment|shstrtab|eh_frame|rela|tbss)|^static_tier_sites$/;
 
 const STB_GLOBAL = 1;
 const EM_X86_64 = 62;
@@ -117,6 +122,8 @@ function readObjectTables(
             ? "L" + sections[section]!.name
             : "";
       else target = "G" + stringAt(strings, symbols.readUInt32LE(index * 24));
+      // The end of an ignored section may have the address of the next one.
+      if (target.startsWith("G__stop_") && ignoredOutputs.test(target.slice("G__stop_".length))) target = "";
       targets[index] = target;
     }
     return target;

@@ -1708,6 +1708,8 @@ Unlike a call through an ES module namespace, `React.fn()` passes `React` as `th
 
 When code uses `React` itself as a value (`fn(React)`, `Object.keys(React)`, `const R = React`, a re-export) or deletes one of its properties, the module keeps its CommonJS wrapper, and the default import is the real `module.exports` object. So does a module that sets both `exports.__esModule` and `exports.default`, unless the importer is an ES module by type (`.mjs`, `.mts` or `"type": "module"`), because its default import then depends on that flag at run time.
 
+When such a module assigns `exports.default` itself, `ns.default` of `import * as ns` is still `module.exports`, as in Node.js, and `ns.default.x` compiles to a direct reference to `x`. This also holds when code uses `ns.default` or `ns` itself as a value, or re-exports `ns`, but the module is then not turned into ES module exports for any importer. A module that is also an entry point keeps its ES module exports, and the `default` of a held `ns` is then `exports.default`. Two cases read `exports.default`: a module that also sets `exports.__esModule`, for an importer that is not an ES module by type, and a `default` that the module gets only through `module.exports = require(...)`.
+
 ### deprecatedNamespaceObjectSetters
 
 Default `false`. When Bun has to create a namespace object, each property gets a getter only, so `ns.foo = value` throws a `TypeError` in strict mode, as it does for the namespace object of an ES module that isn't bundled.

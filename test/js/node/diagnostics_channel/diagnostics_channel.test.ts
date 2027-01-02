@@ -2062,8 +2062,8 @@ describe("undici:* of fetch()", () => {
         request: true,
         socket,
         headers:
-          "POST /path?query HTTP/1.1\r\nAccept: x\r\nAccept-Encoding: y\r\nContent-Type: z\r\nUser-Agent: w\r\n" +
-          `Connection: keep-alive\r\nHost: ${host}\r\nContent-Length: 4\r\n`,
+          `POST /path?query HTTP/1.1\r\nHost: ${host}\r\nAccept: x\r\nAccept-Encoding: y\r\nContent-Type: z\r\n` +
+          "User-Agent: w\r\nConnection: keep-alive\r\nContent-Length: 4\r\n",
       },
       { event: "request:bodyChunkSent", request: true, chunk: "ping" },
       { event: "request:bodySent", request: true },

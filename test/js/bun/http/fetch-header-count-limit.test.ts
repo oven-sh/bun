@@ -81,8 +81,8 @@ test("sends the user's Host, User-Agent and Accept after 251 other headers", asy
 
   const { headerLines } = (await res.json()) as any;
   expect(headerLines.filter((line: string) => /^(host|user-agent|accept):/i.test(line))).toEqual([
-    "Accept: text/html",
     "Host: custom-host.example.com",
+    "Accept: text/html",
     "User-Agent: custom-agent",
   ]);
 });

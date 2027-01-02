@@ -35,6 +35,7 @@ async function expectCollections(calls: string[], work: string, result: unknown,
     "disk.slow": {},
     "main.mjs": /* js */ `
       ${load}
+      const state = { isDone: false };
       ${prelude}
       const result = new Thread(async () => {
         if (holdCallsOfThisThread(Buffer.from("${calls}\\0"))) throw new Error("The seccomp filter was refused");
@@ -56,6 +57,7 @@ async function expectCollections(calls: string[], work: string, result: unknown,
         }
         releaseCall();
       }
+      Atomics.store(state, "isDone", true);
       console.log(JSON.stringify({ held: Object.keys(held).sort(), gaveUpDuring, result: await result }));`,
   });
   await using proc = Bun.spawn({
@@ -83,4 +85,65 @@ describe.concurrent.skipIf(!library || sandboxRefusesFilter())("collects while a
   ])("%s", async (write, calls) => {
     await expectCollections(calls, `await ${write}; return Bun.file("disk.slow/a").text();`, "text");
   });
+
+  const bunSqlite = `import { Database } from "bun:sqlite";`;
+  const nodeSqlite = `import { DatabaseSync as Database } from "node:sqlite";`;
+  const open = `const db = new Database("disk.slow/a"); db.exec("PRAGMA auto_vacuum = FULL");`;
+  const useWAL = `db.exec("PRAGMA journal_mode = WAL");`;
+  const otherReader = /* js */ `
+    await new Promise(didOpen => new Thread(() => {
+      const db = new Database("other");
+      ${useWAL}
+      const query = db.prepare("SELECT * FROM sqlite_schema");
+      for (; !Atomics.load(state, "isDone"); Bun.sleepSync(1)) didOpen(query.all());
+    }));`;
+  test.each([
+    ["bun:sqlite", bunSqlite, open],
+    ["bun:sqlite on the main thread's connection", bunSqlite + open, ""],
+    ["node:sqlite", nodeSqlite, open],
+    // The end of the Thread closes the connection, which copies the WAL into the database.
+    ["bun:sqlite with a WAL", bunSqlite, open + useWAL],
+    ["node:sqlite with a WAL", nodeSqlite, open + useWAL],
+    ["bun:sqlite while another Thread reads another WAL", bunSqlite + otherReader, open + useWAL],
+  ])("%s", async (_, prelude, start) => {
+    const work = /* js */ `
+      ${start}
+      // With auto_vacuum, dropping a table truncates the file.
+      db.exec("CREATE TABLE t (text, bytes); CREATE TABLE dropped (x); DROP TABLE dropped");
+      // These die during the insert.
+      for (let i = 0; i < 20; i++) db.prepare("SELECT " + i + " FROM t");
+      db.prepare("INSERT INTO t VALUES (?, ?)").run(["te", "xt"].join(""), new Uint8Array([1, 2]));
+      return db.prepare("SELECT text, hex(bytes) AS bytes FROM t").all();`;
+    const calls = ["close", "fcntl", "open", "read", "stat", "sync", "truncate", "unlink", "write"];
+    await expectCollections(calls, work, [{ text: "text", bytes: "0102" }], prelude);
+  });
+});
+
+test.concurrent.skipIf(!isLinux)("an extension of SQLite can give a file a copy of its methods", async () => {
+  using dir = tempDir("threads-sqlite-methods", {});
+  const code = /* js */ `
+    import { ptr, toArrayBuffer } from "bun:ffi";
+    import { Database, constants } from "bun:sqlite";
+    const words = (address, count) => new BigUint64Array(toArrayBuffer(Number(address), 0, 8 * count));
+    function fileOf(db) {
+      const address = new BigUint64Array(1);
+      db.fileControl(constants.SQLITE_FCNTL_FILE_POINTER, address);
+      return words(address[0], 1);
+    }
+    const db = new Database("a"), file = fileOf(db), wordsOfMethods = 19;
+    using plain = new Database("file:b?vfs=unix-excl", constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE | constants.SQLITE_OPEN_URI);
+    if (file[0] === fileOf(plain)[0]) throw new Error("The methods are not wrapped");
+    globalThis.copy = new BigUint64Array(new ArrayBuffer(1024));
+    copy.set(words(file[0], wordsOfMethods));
+    file[0] = BigInt(ptr(copy));
+    console.log(db.run("CREATE TABLE t (x); INSERT INTO t VALUES (1)").changes);
+    db.close();`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", code],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
 });

@@ -1475,7 +1475,7 @@ On an overloaded server, short requests can wait longer behind jobs that take ju
 - **Stalled disks.** A thread that waits for the disk in one of the calls below holds up garbage collection, the threads that share its native thread, and any thread that has to pause the others. The rest keep running, more and more slowly, and their garbage stays until the call returns. That can add hundreds of megabytes in a second and gigabytes in a minute, even past a container's memory limit. On a disk that can stall, such as a network file system, write with `fs.writeFileSync()` or `fs.createWriteStream()`. The calls include:
   - Loading a module, starting a child process, opening a `Bun.file()` as a stream, and `fs.promises.writeFile()` of a stream or an iterable.
   - `Bun.write()`, the `write()` and `writer()` of a `Bun.file()`, and a redirect of `Bun.$`. Except on Windows, garbage is usually still collected while `Bun.write()` writes a string or a buffer that isn't empty, and while `writer()` opens its file.
-  - Reads and writes of SQLite.
+  - Reads and writes of SQLite. On Linux, garbage is still collected, except with memory-mapped files, a shared cache or a VFS other than the default, and while the garbage collector closes a connection or statement.
 - **Stalled pipes.** These operations can hold up the threads that share their native thread, garbage collection, and any thread that has to pause the others. The program hangs if the other end of the pipe waits for one of those threads.
   - A bundler plugin's `build.resolve()`, if a file that it reads is a pipe.
   - Reading a slice of a pipe for the body of a `fetch()`, or a pipe for an entry of a `FormData`.

@@ -260,6 +260,83 @@ int Bun::pollDuringSqliteQuery(void*)
     return state && vm->entryScope && vm->groupMember()->isTerminated.load();
 }
 
+// Apple's library tells kinds of files apart by the address of their methods.
+#if OS(LINUX) && !LAZY_LOAD_SQLITE
+// SQLite has copies of what script passed, except for the buffer of fileControl(), which a collection leaves in place.
+// No destructor of this thread's cells runs before the call has returned.
+static NEVER_INLINE int callAllowingCollection(const ScopedLambda<int()>& call)
+{
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    if (!vm || !vm->group()->isRunning(*vm) || vm->heap.mutatorState() != JSC::MutatorState::Running || numberOfHeldSqliteMutexes)
+        return call();
+    int result, error;
+    JSC::BlockingScope::run(JSC::WhileBlocked::Collect, [&] {
+        result = call();
+        error = errno;
+    });
+    errno = error;
+    return result;
+}
+
+template<typename... Arguments>
+static NEVER_INLINE int callAllowingCollection(int (*function)(Arguments...), Arguments... arguments)
+{
+    return callAllowingCollection([&] { return function(arguments...); });
+}
+
+// Each slot serves the first table that it is given. The wrappers do not read pMethods, which an extension may replace.
+template<int slot>
+struct FileMethodsAllowingCollection {
+    using M = sqlite3_io_methods;
+
+    static bool tryInstall(sqlite3_file* file)
+    {
+        static std::once_flag onceFlag;
+        std::call_once(onceFlag, [&] {
+            plain = file->pMethods;
+            wrapped = *plain;
+            wrap<&M::xClose, &M::xRead, &M::xWrite, &M::xTruncate, &M::xSync, &M::xFileSize, &M::xLock, &M::xUnlock, &M::xCheckReservedLock, &M::xFileControl, &M::xShmMap, &M::xShmLock, &M::xShmUnmap>();
+            // It takes a mutex of the process, which another thread holds while it opens or closes a file.
+            wrapped.xShmBarrier = [](sqlite3_file* file) {
+                callAllowingCollection([&] { return plain->xShmBarrier(file), SQLITE_OK; });
+            };
+        });
+        if (file->pMethods != plain)
+            return false;
+        file->pMethods = &wrapped;
+        return true;
+    }
+
+    template<auto method, auto... others>
+    static void wrap()
+    {
+        if (plain->*method)
+            wrapped.*method = [](auto... arguments) { return callAllowingCollection(plain->*method, arguments...); };
+        (wrap<others>(), ...);
+    }
+
+    static inline const M* plain;
+    static inline M wrapped;
+};
+
+static void allowCollectionDuringFileAccess(sqlite3_vfs& vfs)
+{
+    static const sqlite3_vfs plain = vfs;
+    vfs.xOpen = [](sqlite3_vfs* vfs, const char* name, sqlite3_file* file, auto... rest) {
+        int result = callAllowingCollection(plain.xOpen, vfs, name, file, rest...);
+        // It has one table for databases, and one for the files that are not locked.
+        if (result == SQLITE_OK && !FileMethodsAllowingCollection<0>::tryInstall(file))
+            FileMethodsAllowingCollection<1>::tryInstall(file);
+        return result;
+    };
+    vfs.xDelete = [](auto... arguments) { return callAllowingCollection(plain.xDelete, arguments...); };
+    vfs.xAccess = [](auto... arguments) { return callAllowingCollection(plain.xAccess, arguments...); };
+    vfs.xFullPathname = [](auto... arguments) { return callAllowingCollection(plain.xFullPathname, arguments...); };
+}
+#else
+static void allowCollectionDuringFileAccess(sqlite3_vfs&) {}
+#endif
+
 static void removeBusyHandlers(JSC::VM&);
 
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
@@ -295,6 +372,7 @@ extern "C" void Bun__initializeSQLite()
                 JSC::BlockingScope blocking;
                 return sleep(vfs, microseconds);
             };
+            allowCollectionDuringFileAccess(*vfs);
         }
     });
 }

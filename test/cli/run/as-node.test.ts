@@ -117,6 +117,36 @@ describe("fake node cli", () => {
     );
   });
 
+  // Windows finds an executable in any case, and argv[0] keeps the case that was typed.
+  test.skipIf(!isWindows).each(["node.EXE", "NODE", "Node.exe"])("runs as node when started as %s", async argv0 => {
+    using temp = tempDir("fake-node-case", {
+      "vite.js": "console.log('pass')",
+      "package.json": '{"scripts":{"vite":"echo fail && exit 1"}}',
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "vite"],
+      argv0,
+      cwd: String(temp),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: "pass", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(!isWindows).each(["bunx.EXE", "BUNX"])("runs as bunx when started as %s", async argv0 => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--help"],
+      argv0,
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout + stderr).toContain("Usage: bunx");
+  });
+
   // Bare `node` now matches Node.js: a TTY stdin enters the REPL, a
   // non-TTY stdin (pipe) prints "Missing script". fakeNodeRun's default
   // stdin is platform-dependent (Windows may inherit a console), so pin

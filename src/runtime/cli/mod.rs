@@ -626,10 +626,20 @@ pub(crate) mod command {
     // `bun_clap::streaming::WARN_ON_UNRECOGNIZED_FLAG` so node-mode argv parsing
     // stays silent on unknown flags.
     // ──────────────────
+    /// `argv[0]` keeps the case it was typed in, and Windows finds `node.EXE` as `node.exe`.
+    #[cfg(windows)]
+    fn ends_with_ignore_case(argv0: &[u8], name: &[u8]) -> bool {
+        argv0
+            .len()
+            .checked_sub(name.len())
+            .is_some_and(|start| argv0[start..].eq_ignore_ascii_case(name))
+    }
+
     fn is_bun_x(argv0: &[u8]) -> bool {
         #[cfg(windows)]
         {
-            return strings::ends_with(argv0, b"bunx.exe") || strings::ends_with(argv0, b"bunx");
+            return ends_with_ignore_case(argv0, b"bunx.exe")
+                || ends_with_ignore_case(argv0, b"bunx");
         }
         #[cfg(not(windows))]
         {
@@ -640,7 +650,8 @@ pub(crate) mod command {
     fn is_node(argv0: &[u8]) -> bool {
         #[cfg(windows)]
         {
-            return strings::ends_with(argv0, b"node.exe") || strings::ends_with(argv0, b"node");
+            return ends_with_ignore_case(argv0, b"node.exe")
+                || ends_with_ignore_case(argv0, b"node");
         }
         #[cfg(not(windows))]
         {

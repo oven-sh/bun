@@ -142,6 +142,8 @@ pub(crate) mod upgrade_command;
 pub(crate) mod add_command;
 #[path = "audit_command.rs"]
 pub(crate) mod audit_command;
+#[path = "build_plugins.rs"]
+pub(crate) mod build_plugins;
 #[path = "check_command.rs"]
 pub(crate) mod check_command;
 #[path = "content_mapper_process.rs"]

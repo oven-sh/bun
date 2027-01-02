@@ -7537,7 +7537,7 @@ declare module "bun" {
     onStart(callback: OnStartCallback<PluginMessages | void>): this;
     /**
      * Register a callback that runs when bundling ends, after all modules
-     * have been bundled and the build is complete.
+     * have been bundled and the build is complete. Only `Bun.build()` calls it.
      *
      * @example
      * ```ts

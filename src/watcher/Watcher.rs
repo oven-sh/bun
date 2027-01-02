@@ -575,6 +575,12 @@ impl Watcher {
     }
 
     /// Queues `index` for the next `flush_evictions`.
+    /// Whether a file is watched. A change in a watched directory is reported for the watched files in it alone.
+    pub fn watches_files(&self) -> bool {
+        let watchlist = &self.state.lock().watchlist;
+        watchlist.items_kind().contains(&WatchItemKind::File)
+    }
+
     pub fn remove_at_index(&self, index: WatchItemIndex) {
         debug_assert!(index != NO_WATCH_ITEM);
         self.state.lock().evictions.append_assume_capacity(index);

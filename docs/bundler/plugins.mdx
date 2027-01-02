@@ -94,6 +94,59 @@ await Bun.build({
 });
 ```
 
+### Command line
+
+`bun build` and `bun compile` load each plugin from a module. The default export of the module is the plugin.
+
+```ts title="my-plugin.ts" icon="/icons/typescript.svg"
+import type { BunPlugin } from "bun";
+
+const myPlugin: BunPlugin = {
+  name: "Custom loader",
+  setup(build) {
+    // implementation
+  },
+};
+
+export default myPlugin;
+```
+
+Pass the module with `--plugin`. Repeat the flag to load more than one plugin.
+
+```bash terminal icon="terminal"
+bun build ./app.ts --outdir ./out --plugin ./my-plugin.ts
+```
+
+Bun loads the `--plugin` modules in command-line order and resolves them from the working directory. A value is a path, a package name, or a `file:` URL.
+
+The `[serve.static]` section of `bunfig.toml` lists the plugins that [`Bun.serve`](/bundler/fullstack#plugins) bundles HTML routes with. `bun build` loads that list too when every entry point is an HTML file. Bun loads the list before the `--plugin` modules and resolves its entries from the folder of `bunfig.toml`.
+
+```toml title="bunfig.toml" icon="settings"
+[serve.static]
+plugins = ["./my-plugin.ts"]
+```
+
+```bash terminal icon="terminal"
+bun build ./index.html --outdir ./dist
+```
+
+Bun waits for every `setup()` function and `onStart` callback before it bundles. If a module does not load, has no plugin as its default export, or fails in `setup()` or `onStart`, Bun prints the error and exits with code 1. It writes no output files. To build pages without the `bunfig.toml` list, pass another config file with `--config`.
+
+On the command line, these rules apply:
+
+- `build.config` is the object that `Bun.serve` gives the plugins, with the `target` of the build. It does not hold the other options of the command, and Bun does not apply changes that a plugin makes to it.
+- Bun does not call the `onEnd` and `onDispose` callbacks. `Bun.build()` calls them.
+- The plugins run on their own thread, so `Bun.isMainThread` is `false` inside a plugin. When the build ends, Bun does not run the `process.on("exit")` handlers of a plugin.
+- If a plugin throws an error that nothing catches, or leaves a promise rejection unhandled, Bun prints the error and the command exits with code 1.
+- With `--compile --target`, a plugin module still sees the `process.platform` and `process.arch` of the machine that builds.
+- With `--watch`, Bun builds again when a plugin module changes. If a plugin module fails after Bun loads it, Bun waits for the next change. If Bun finds no plugin module to load, it exits with code 1.
+- When the bundle goes to stdout, anything that a plugin writes to stdout is mixed into it. Write to stderr, or pass `--outdir` or `--outfile`.
+- Bun expands a `*` in an entry point before it asks the plugins, so `onResolve` receives each file and not the pattern.
+- `bun build --no-bundle` and `bun build --app` do not load these plugins. `--plugin` with either flag is an error.
+- With `--compile-in-place`, the executable reads a file import from its path on disk, so it does not get the `contents` that a plugin returns with `loader: "file"`.
+- A build does not read the top-level [`preload`](/runtime/bunfig#preload) list of `bunfig.toml`, so a `Bun.plugin()` call in a preload script does not apply to the build.
+- `Bun.build()` does not read the `bunfig.toml` list. Pass `plugins` to it.
+
 ## Plugin lifecycle
 
 ### Namespaces

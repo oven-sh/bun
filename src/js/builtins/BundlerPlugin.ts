@@ -38,19 +38,20 @@ interface PluginBuilderExt {
 
 /**
  * Used by Bun.serve() to resolve and load plugins: a module name from bunfig.toml, or a plugin object
- * from the `bake.config.ts` of `bun bake`.
+ * from the `bake.config.ts` of `bun bake`. `bun build` and `bun compile` load theirs with it too.
  */
 export function loadAndResolvePluginsForServe(
   this: $Node.BundlerPlugin,
   plugins: Array<string | $Node.BundlerPlugin.Plugin>,
   bunfig_folder: string,
   runSetupFn: typeof runSetupFunction,
+  initialConfig: $Node.BundlerPlugin.Config | undefined,
 ) {
-  // Same config as created in HTMLBundle.init
+  // Same config as created in HTMLBundle.init. A build on the command line gives its `target`.
   let config: $Node.BundlerPlugin.Config = {
     experimentalCss: true,
     experimentalHtml: true,
-    target: "browser",
+    target: initialConfig?.target ?? "browser",
     root: bunfig_folder,
   };
 

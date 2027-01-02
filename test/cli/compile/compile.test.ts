@@ -321,6 +321,101 @@ module.exports = { pack };
   });
 });
 
+describe.concurrent("bun compile asks the bundler plugins", () => {
+  // Without a plugin the entry point is no program.
+  const plugin = `export default {
+  name: "foo",
+  setup(build) {
+    build.onLoad({ filter: /\\.foo$/ }, async () => ({ contents: 'console.log("from plugin");', loader: "ts" }));
+  },
+};\n`;
+  const files = { "x.foo": "anything goes here\n", "foo-plugin.ts": plugin };
+  // A Bun without the compiler builds with --no-aot alone.
+  const rows = [
+    ["compile", "--plugin", "./foo-plugin.ts"],
+    ["compile", "--plugin=./foo-plugin.ts"],
+    ["compile", "--no-script", "--plugin=./foo-plugin.ts"],
+    ["compile", "--no-aot", "--plugin=./foo-plugin.ts"],
+  ].filter(command => !unsupported || command.includes("--no-aot"));
+
+  test.each(rows.map(command => [command]))("bun %j", async command => {
+    using dir = tempDir("compile-plugins", files);
+    const built = await bun(String(dir), ...command, ...withoutDebugInformation, "x.foo", "--outfile", "out");
+    expect(built.stderr).not.toContain("error");
+    expect(built.exitCode).toBe(0);
+    expect(await run(String(dir), [executable(String(dir), "out")])).toEqual({
+      stdout: "from plugin\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["a plugin that is not there", {}, "broken-plugin"],
+    [
+      "a plugin whose setup throws",
+      { "broken-plugin.ts": `export default { name: "throws", setup() { throw new Error("thrown by setup"); } };` },
+      "thrown by setup",
+    ],
+  ])("%s ends the build before it writes", async (_, more, message) => {
+    using dir = tempDir("compile-plugin-fails", { "app.ts": `console.log("app");`, ...more });
+    const flags = ["--plugin=./broken-plugin.ts", ...withoutCompiler];
+    const built = await compile(String(dir), ...flags, "app.ts", "--outfile", "out");
+    expect(built.stderr).toStartWith("error: Failed to load the bundler plugins of --plugin:");
+    expect(built.stderr).toContain(message);
+    expect(built.exitCode).toBe(1);
+    expect(existsSync(executable(String(dir), "out"))).toBe(false);
+  });
+
+  test("[serve.static] plugins of bunfig.toml are for pages: a program is compiled without them", async () => {
+    using dir = tempDir("compile-plugin-list", {
+      "app.ts": `console.log("app");`,
+      "bunfig.toml": `[serve.static]\nplugins = ["./listed-plugin.ts"]\n`,
+      "listed-plugin.ts": `throw new Error("the plugin of a page was loaded");`,
+    });
+    const built = await compile(String(dir), ...withoutCompiler, "app.ts", "--outfile", "out");
+    expect(built.stderr).not.toContain("error");
+    expect(built.exitCode).toBe(0);
+    expect(await run(String(dir), [executable(String(dir), "out")])).toEqual({
+      stdout: "app\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(unsupported)("a rejection that nothing handles in a plugin fails the build", async () => {
+    using dir = tempDir("compile-plugin-uncaught", {
+      ...files,
+      "foo-plugin.ts": plugin.replace("async () => (", `async () => (void Promise.reject(new Error("not awaited")), `),
+    });
+    const flags = ["--plugin=./foo-plugin.ts", ...withoutDebugInformation];
+    const built = await bun(String(dir), "compile", ...flags, "x.foo", "--outfile", "out");
+    expect(built.stderr).toContain("error: not awaited");
+    expect(built.exitCode).toBe(1);
+  });
+
+  test.skipIf(unsupported)("an entry point that only a plugin resolves", async () => {
+    using dir = tempDir("compile-plugin-entry", {
+      "virtual-plugin.ts": `export default {
+  name: "virtual",
+  setup(build) {
+    build.onResolve({ filter: /^virtual:app$/ }, () => ({ path: "app", namespace: "virtual" }));
+    build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: 'console.log("virtual app");', loader: "ts" }));
+  },
+};\n`,
+    });
+    const flags = ["--plugin", "./virtual-plugin.ts", ...withoutDebugInformation];
+    const built = await bun(String(dir), "compile", ...flags, "virtual:app", "--outfile", "out");
+    expect(built.stderr).not.toContain("error");
+    expect(built.exitCode).toBe(0);
+    expect(await run(String(dir), [executable(String(dir), "out")])).toEqual({
+      stdout: "virtual app\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 describe.concurrent("bun compile in a project that has its own compile", () => {
   const files = {
     "index.ts": `console.log("compiled");`,

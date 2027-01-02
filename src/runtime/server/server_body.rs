@@ -638,7 +638,11 @@ impl ServePlugins {
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
             jsc::host_fn::from_js_host_call(global, || {
-                plugin.load_and_resolve_plugins_for_serve(plugin_js_array, bunfig_folder_bunstr)
+                plugin.load_and_resolve_plugins_for_serve(
+                    plugin_js_array,
+                    bunfig_folder_bunstr,
+                    JSValue::UNDEFINED,
+                )
             })?
         };
         if let ServePluginsState::Pending { plugin: slot, .. } = &mut *self.state.borrow_mut() {

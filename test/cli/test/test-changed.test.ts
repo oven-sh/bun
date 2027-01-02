@@ -13,7 +13,7 @@ import {
   tmpdirSync,
   untilEveryThreadIs,
 } from "harness";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 
@@ -427,6 +427,36 @@ describe.concurrent("bun test --changed", () => {
     // a file there should not select pkg.test.ts.
     expect(ranFiles(stderr, ["pkg.test.ts"])).toEqual([]);
     expect(exitCode).toBe(0);
+  });
+
+  test("loads no [serve.static] plugin of bunfig.toml, and bun build of a page loads it", async () => {
+    using dir = tempDir("test-changed-serve-plugins", {
+      ...fixture,
+      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+      "plugin.ts": `import { writeFileSync } from "node:fs";\nwriteFileSync(import.meta.dir + "/loaded.txt", "");\nexport default { name: "loaded", setup() {} };\n`,
+      "index.html": `<!doctype html><html><head></head><body></body></html>`,
+    });
+    initRepo(String(dir));
+    const loaded = join(String(dir), "loaded.txt");
+
+    appendFileSync(join(String(dir), "src", "other.ts"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, names)).toEqual(["b.test.ts"]);
+    expect(existsSync(loaded)).toBe(false);
+    expect(exitCode).toBe(0);
+
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "./index.html", "--outdir", "out"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [buildStderr, buildExitCode] = await Promise.all([build.stderr.text(), build.exited]);
+    expect(buildStderr).toBe("");
+    expect(existsSync(loaded)).toBe(true);
+    expect(buildExitCode).toBe(0);
   });
 
   test("works from a subdirectory of the git repo", async () => {

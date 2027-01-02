@@ -107,13 +107,16 @@ for (const x of [listener, socket]) {
   const members = Object.entries(Object.getOwnPropertyDescriptors(Object.getPrototypeOf(x)));
   log(`${x}`, ...members.map(([key, { value, set, enumerable }]) => [key, value?.length, !!set, enumerable].join()));
 }
-for (const place of [{ hostname: socket.remoteAddress, port }, { unix: directory + "/missing/socket" }])
+const own = { hostname: socket.remoteAddress, port };
+for (const place of [own, { unix: directory + "/missing/socket" }])
   await Promise.try(Bun.listen, { ...place, socket: { data() {} } }).catch(error =>
     log(shown(error), Object.keys(error)),
   );
 log(listener.stop(), listener.data, listener.stop(true), listener.data, listener.fd, listener.port === port);
 
-for (const place of [{ hostname: "127.0.0.1", port }, { hostname: "localhost", port }, { unix: directory + "/socket" }])
+// If the listener had ::1, another process may have the same port at 127.0.0.1. The kernel never hands out port 1.
+const unused = ["127.0.0.1", "localhost"].map(hostname => ({ hostname, port: 1 }));
+for (const place of [own, ...unused, { unix: directory + "/socket" }])
   for (const connectError of [undefined, (s, error) => log(s.readyState, s.data, shown(error)), () => JSON.parse("{")])
     await Bun.connect({ ...place, data: 2, socket: { data() {}, connectError } }).catch(error => log(shown(error)));
 rmSync(directory, { recursive: true });

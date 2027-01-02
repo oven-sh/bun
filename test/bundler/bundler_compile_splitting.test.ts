@@ -656,6 +656,40 @@ describe("bundler", () => {
       });
     }
 
+    // import() of a module resolves to the namespace object that `import * as` of the module holds (#51317). The
+    // chunk that import() loads exports that object as `default`, also from its embedded bytecode.
+    for (const bytecode of [false, true]) {
+      itBundled(`compile/splitting/ImportResolvesToHeldNamespace-${bytecode ? "bytecode" : "source"}`, {
+        compile: true,
+        splitting: true,
+        bytecode,
+        format: "esm",
+        files: {
+          "/entry.ts": /* js */ `
+            import * as store from "./store.ts";
+            import { ns } from "./holds.ts";
+            const second = await import("./store.ts");
+            console.log(store === second, ns === second, Object.keys(second).join(), second.default);
+          `,
+          "/holds.ts": /* js */ `export * as ns from "./store.ts";`,
+          "/store.ts": /* js */ `export const count = 1; export default "store";`,
+        },
+        run: {
+          stdout: "true true count,default store",
+          env: bytecode ? { BUN_JSC_verboseDiskCache: "1" } : undefined,
+          validate: bytecode
+            ? ({ stderr }) => {
+                const lines = stderr.trim().split("\n");
+                expect(lines.filter(l => l === "[Disk Cache] Cache miss for sourceCode")).toHaveLength(1);
+                const hits = lines.filter(l => l === "[Disk Cache] Cache hit for sourceCode").length;
+                expect(hits).toBeGreaterThanOrEqual(2);
+                expect(lines).toHaveLength(hits + 1);
+              }
+            : undefined,
+        },
+      });
+    }
+
     // A chunk that is only linked statically has no module namespace object.
     itBundled("compile/splitting/NamespaceObjectsOnlyForImportedChunks", {
       compile: true,

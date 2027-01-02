@@ -994,9 +994,14 @@ pub(crate) fn generate_entry_point_tail_js(
                         stmts.push(Stmt::allocate_expr(temp_arena, value));
                     }
 
-                    let sorted_and_filtered_export_aliases =
+                    // The names of the file are on its namespace object, which is the only export of the chunk.
+                    let only_namespace = c.chunk_exports_only_namespace(source_index);
+                    let sorted_and_filtered_export_aliases: &[_] = if only_namespace {
+                        &[]
+                    } else {
                         &c.graph.meta.items_sorted_and_filtered_export_aliases()
-                            [source_index as usize];
+                            [source_index as usize]
+                    };
 
                     let default_is_namespace =
                         LinkerContext::chunk_default_export_is_namespace(flags, ast.flags);
@@ -1269,7 +1274,7 @@ pub(crate) fn generate_entry_point_tail_js(
                         }
                     }
 
-                    if flags.default_export_is_namespace {
+                    if flags.default_export_is_namespace || only_namespace {
                         // "export { exports_foo as default };", which a "require()" on a cycle can read
                         let items = arena.alloc_slice_fill_iter([bun_ast::ClauseItem {
                             name: bun_ast::LocRef {

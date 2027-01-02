@@ -1,7 +1,7 @@
 use crate::mal_prelude::*;
 use bun_ast::Source;
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, import_record};
-use bun_collections::{HashMap, VecExt};
+use bun_collections::{AutoBitSet, HashMap, VecExt};
 use bun_core::{FeatureFlags, strings};
 use bun_js_parser::lexer::is_identifier;
 use bun_resolver::package_json::Package;
@@ -72,6 +72,8 @@ pub(crate) fn scan_imports_and_exports(
 
     let input_files: &[Source] = this.parse_graph().input_files.items_source();
     let loaders: &[Loader] = this.parse_graph().input_files.items_loader();
+    // See `chunks_that_can_export_only_namespace`.
+    let mut star_imported: Option<AutoBitSet> = None;
 
     {
         let css_asts = &this.parse_graph().css_asts;
@@ -80,6 +82,7 @@ pub(crate) fn scan_imports_and_exports(
         let dyn_ref_aliases = meta.dynamic_import_referenced_aliases;
         let entry_point_kinds = this.graph.files.items_entry_point_kind();
         let code_splitting = this.graph.code_splitting;
+        let chunks_have_exports = code_splitting && output_format == Format::Esm;
         let mut required_in_try: Vec<IndexInt> = Vec::new();
 
         // Step 1: Figure out what modules must be CommonJS
@@ -166,6 +169,16 @@ pub(crate) fn scan_imports_and_exports(
                 }
                 if ast.exports_kind[other] != ExportsKind::Esm {
                     continue;
+                }
+                if chunks_have_exports
+                    && ni.alias_is_star
+                    && entry_point_kinds[other] == EntryPoint::Kind::DynamicImport
+                {
+                    let files = match &mut star_imported {
+                        Some(files) => files,
+                        none => none.insert(AutoBitSet::init_empty(entry_point_kinds.len())?),
+                    };
+                    files.set(other);
                 }
                 // The default import of a lifted CommonJS module is its namespace.
                 if ni.alias_is_star
@@ -645,6 +658,9 @@ pub(crate) fn scan_imports_and_exports(
             }
         }
 
+        this.namespace_only_chunks =
+            star_imported.and_then(|files| this.chunks_that_can_export_only_namespace(files));
+
         // Step 5: Create namespace exports for every file. This is always necessary
         // for CommonJS files, and is also necessary for other files if they are
         // imported using an import star statement.
@@ -735,6 +751,8 @@ pub(crate) fn scan_imports_and_exports(
 
         let mut runtime_export_symbol_ref: Ref = Ref::NONE;
         let mut runtime_export_cjs_symbol_ref: Ref = Ref::NONE;
+        let module_tag_ref = (this.namespace_only_chunks.as_ref())
+            .map(|_| this.graph.runtime_function(b"__moduleTag"));
         let mut ident_scratch: Vec<u8> = Vec::new();
         let mut empty_part_of_file: HashMap<IndexInt, u32> = HashMap::default();
         let module_preload = this.module_preload();
@@ -906,6 +924,19 @@ pub(crate) fn scan_imports_and_exports(
                     source_index,
                     bun_ast::NAMESPACE_EXPORT_PART_INDEX,
                     export_symbol_ref,
+                    1,
+                    Index::RUNTIME,
+                );
+            }
+
+            // The same for the "__moduleTag" that the previous step put on the exports object.
+            if let Some(module_tag_ref) = module_tag_ref
+                && (this.namespace_only_chunks.as_ref()).is_some_and(|files| files.is_set(id))
+            {
+                uses.generate_symbol_import_and_use(
+                    source_index,
+                    bun_ast::NAMESPACE_EXPORT_PART_INDEX,
+                    module_tag_ref,
                     1,
                     Index::RUNTIME,
                 );

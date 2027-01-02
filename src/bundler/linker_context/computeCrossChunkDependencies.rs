@@ -55,6 +55,7 @@ pub(crate) fn compute_cross_chunk_dependencies<'a>(
             preload_entries: module_preload.then_some(&c.preload_entries),
             chunks_runtime_ref: c.chunks_runtime_ref,
             symbols: &c.graph.symbols,
+            namespace_only_chunks: c.namespace_only_chunks.as_ref(),
         };
 
         for (idx, chunk) in chunks.iter().enumerate() {
@@ -83,6 +84,8 @@ struct CrossChunkDependencies<'a, 'bump> {
     preload_entries: Option<&'a AutoBitSet>,
     chunks_runtime_ref: Ref,
     symbols: &'a bun_ast::symbol::Map<'a>,
+    /// See `LinkerContext::chunks_that_can_export_only_namespace`.
+    namespace_only_chunks: Option<&'a AutoBitSet>,
 }
 
 impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
@@ -100,6 +103,9 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
         let chunk_meta = &mut deps.chunk_meta[chunk_index];
         // Go through `chunk_meta.imports` / `chunk_meta.dynamic_imports`.
         let entry_point_chunk_indices = deps.entry_point_chunk_indices;
+        let exports_only_namespace = |source_index: IndexInt| {
+            (deps.namespace_only_chunks).is_some_and(|files| files.is_set(source_index as usize))
+        };
 
         // Go over each file in this chunk
         for &source_index in chunk.files_with_parts_in_chunk.keys() {
@@ -140,6 +146,13 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                             .load(Ordering::Relaxed);
                         import_record.path.text = chunks[other_chunk_index as usize].unique_key;
                         import_record.path.pretty = chunks[other_chunk_index as usize].id_key;
+                        // Every loader of such a chunk reads `default`: no other kind of record leads to one.
+                        if exports_only_namespace(import_record.source_index.get()) {
+                            debug_assert!(import_record.kind == bun_ast::ImportKind::Dynamic);
+                            import_record
+                                .flags
+                                .insert(bun_ast::ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT);
+                        }
                         import_record.source_index = Index::INVALID;
                         import_record
                             .flags
@@ -238,7 +251,8 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                     flags,
                     deps.ast_flags[chunk.entry_point.source_index() as usize],
                 );
-                if flags.wrap != WrapKind::Cjs {
+                let only_namespace = exports_only_namespace(chunk.entry_point.source_index());
+                if flags.wrap != WrapKind::Cjs && !only_namespace {
                     let resolved_exports =
                         &deps.resolved_exports[chunk.entry_point.source_index() as usize];
                     let sorted_and_filtered_export_aliases = &deps
@@ -289,7 +303,10 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
 
                 // Ensure "exports" is included if the current output format needs it
                 // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1049-L1051
-                if flags.force_include_exports_for_entry_point || default_is_namespace {
+                if flags.force_include_exports_for_entry_point
+                    || default_is_namespace
+                    || only_namespace
+                {
                     chunk_meta.imports.put(
                         deps.exports_refs[chunk.entry_point.source_index() as usize],
                         (),

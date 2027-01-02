@@ -1547,8 +1547,12 @@ __bun_dynamic_comp() {
     return $comp
 }
 
-if ! command -v compinit >/dev/null; then
-    autoload -U compinit && compinit
-fi
+if [[ $ZSH_EVAL_CONTEXT == *:shfunc || $ZSH_EVAL_CONTEXT == *:loadautofunc ]]; then
+    _bun "$@"
+else
+    if ! command -v compinit >/dev/null; then
+        autoload -U compinit && compinit
+    fi
 
-compdef _bun bun
+    compdef _bun bun
+fi

@@ -394,6 +394,51 @@ describe("bun", () => {
       const zsh = (home: string) =>
         installCompletions([join(home, ".bun")], { HOME: home, ZDOTDIR: home, SHELL: "/bin/zsh" });
 
+      const zshBin = Bun.which("zsh");
+      test.skipIf(!zshBin)("completes on the first invocation of an autoloaded or sourced _bun", async () => {
+        using dir = tempDir("completions-zsh-autoload", { ".bun/.keep": "" });
+        const home = String(dir);
+        const completionDir = join(home, ".bun");
+        expect((await zsh(home)).exitCode).toBe(0);
+        expect(fs.statSync(join(completionDir, "_bun")).isFile()).toBe(true);
+
+        for (const mode of ["autoload", "preload", "source"]) {
+          await using proc = Bun.spawn({
+            cmd: [
+              zshBin!,
+              "-f",
+              "-c",
+              `fpath=("$1" $fpath)
+autoload -Uz compinit
+compinit -D -i
+_arguments() { print ARGUMENTS_CALLED; return 1; }
+case $2 in
+  preload) autoload +X _bun ;;
+  source) source "$1/_bun" ;;
+esac
+print FIRST
+_bun
+print SECOND
+_bun
+print DONE`,
+              "zsh",
+              completionDir,
+              mode,
+            ],
+            env: { ...bunEnv, HOME: home, ZDOTDIR: home },
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+          expect({ mode, stdout, stderr, exitCode }).toEqual({
+            mode,
+            stdout: "FIRST\nARGUMENTS_CALLED\nSECOND\nARGUMENTS_CALLED\nDONE\n",
+            stderr: "",
+            exitCode: 0,
+          });
+        }
+      });
+
       test.concurrent.each([
         '[ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"',
         '[ -s "${HOME}/.bun/_bun" ] && source "${HOME}/.bun/_bun"',

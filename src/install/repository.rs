@@ -125,6 +125,72 @@ pub(crate) fn github_tarball_tag(owner: &[u8], repo: &[u8], commit: &[u8]) -> Op
     is_safe_resolved_tag(&tag).then_some(tag)
 }
 
+/// The commit a GitHub resolution records, or `None` if it records no commit.
+///
+/// Two shapes are recognized, matching the two ways bun comes to hold a GitHub resolution:
+///
+/// - `resolved` (the `.bun-tag`) is the archive folder GitHub names for a commit,
+///   `github_tarball_tag(owner, repo, commit)` = `<owner>-<repo>-<7 hex>`. bun's own writer
+///   (`Formatter`) puts that same abbreviation in `committish`, while a package resolved earlier in
+///   the same run keeps the ref it asked for there.
+/// - PNPM's codeload migration (`Resolution::from_pnpm_lockfile`) stores the full commit hash in
+///   both `committish` and `resolved`, with no `<owner>-<repo>-` prefix.
+///
+/// A ref name can be spelled in hex (`git check-ref-format` allows it), so the shape of `committish`
+/// alone never proves a commit: the abbreviation is only accepted because it is what GitHub wrote as
+/// the archive's root folder name, which is the commit of that ref's tip, and the full form is only
+/// accepted at the hash lengths git uses. A row whose tag still carries a ref name
+/// (`<owner>-<repo>-main`), a tag for another repository, or a hex-shaped abbreviation that is not
+/// the canonical tag is reported as having no commit, and the ref has to be resolved.
+pub(crate) fn github_resolved_commit<'a>(
+    repository: &'a Repository,
+    buf: &'a [u8],
+) -> Option<&'a [u8]> {
+    let committish = repository.committish.slice(buf);
+    let resolved = repository.resolved.slice(buf);
+    // The lengths git hashes have, as `git_runner::is_full_hash` reads them.
+    let is_full_hash =
+        |value: &[u8]| matches!(value.len(), 40 | 64) && value.iter().all(u8::is_ascii_hexdigit);
+
+    // PNPM codeload migration: the full hash in both fields.
+    if resolved == committish && is_full_hash(resolved) {
+        return Some(resolved);
+    }
+
+    // bun's own tag: `<owner>-<repo>-<commit>`, with GitHub's 7-digit abbreviation.
+    let i = strings::last_index_of_char(resolved, b'-')?;
+    let commit = &resolved[i + 1..];
+    if commit.len() != 7 || !commit.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let expected = github_tarball_tag(
+        repository.owner.slice(buf),
+        repository.repo.slice(buf),
+        commit,
+    )?;
+    (expected.as_slice() == resolved).then_some(commit)
+}
+
+/// Whether `repository` records a commit for a package that is either read from bun.lock
+/// (`from_lockfile`) or was resolved in this run.
+///
+/// Both callers that decide whether a GitHub package may be reused go through this function, so a
+/// lockfile row is held to the same rule everywhere. A lockfile row must also carry the commit in
+/// `committish`: `Formatter` writes the resolved commit there, so a row whose `committish` still
+/// says the ref was not written for that commit. A package resolved during this run keeps the ref it
+/// asked for in `committish` until the lockfile is written, so only its `.bun-tag` is checked.
+pub(crate) fn github_commit_recorded<'a>(
+    repository: &'a Repository,
+    buf: &'a [u8],
+    from_lockfile: bool,
+) -> Option<&'a [u8]> {
+    let commit = github_resolved_commit(repository, buf)?;
+    if from_lockfile && repository.committish.slice(buf) != commit {
+        return None;
+    }
+    Some(commit)
+}
+
 /// Install-tier `Repository` behaviour: parsing, formatting, clone URL forms.
 pub trait RepositoryExt: Sized {
     fn parse_append_git(input: &[u8], buf: &mut StringBuf<'_>) -> Result<Repository, AllocError>;

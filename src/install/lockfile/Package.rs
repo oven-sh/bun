@@ -24,6 +24,7 @@ use crate::lockfile_real::{
 };
 use crate::package_manager_real::NpmAliasMap;
 use crate::package_manager_real::workspace_package_json_cache::WorkspacePackageJSONCache;
+use crate::repository::github_commit_recorded;
 use crate::resolution_real::{
     Kind as ResolutionKind, ResolutionType, Tag as ResolutionTag, TaggedValue,
 };
@@ -894,6 +895,50 @@ impl DiffSummary {
 }
 
 impl Diff {
+    /// Whether `bun update` keeps the package that a GitHub ref dependency already resolves to.
+    ///
+    /// bun.lock records a resolved GitHub row by the commit it points at
+    /// (`github:owner/repo#<sha>`), while the dependency literal in package.json and bun.lock keeps
+    /// the ref (`github:owner/repo#main`). `Resolution::eql` compares the two by `committish` when
+    /// neither has a `resolved`, so it can never match the ref against the commit and the row would
+    /// be resolved again. In the offline modes the ref must not be resolved again: `--offline` reuses
+    /// the locked commit and its cached archive, and `--prefer-offline` prefers the locked commit,
+    /// fetching the archive for it when only that is missing. The caller only asks for a dependency
+    /// `same` as the locked one, so the ref is the one bun.lock recorded. Online mode keeps
+    /// refreshing the ref as before.
+    ///
+    /// The locked row has to record a commit, and because bun's own writer puts that commit in
+    /// `committish` (`Formatter` through `resolved_commit`), a lockfile row whose `committish` still
+    /// says `main` is not the row that recorded it — `github_commit_recorded(.., true)` rejects both
+    /// it and the same row from the reuse lookups. A hex-shaped ref name is therefore never kept on
+    /// the strength of its spelling: `same` says the dependency still asks for that ref, and
+    /// `committish` says bun.lock resolved it.
+    fn keeps_locked_github_ref(
+        pm: &PackageManager,
+        from_dep: &Dependency,
+        locked: Option<PackageID>,
+    ) -> bool {
+        if pm.options.offline == crate::package_manager_real::options::OfflineMode::Online {
+            return false;
+        }
+        let Some(locked) = locked else {
+            return false;
+        };
+        let dependency::Value::Github(asks) = &from_dep.version.value else {
+            return false;
+        };
+        let lockfile = &*pm.lockfile;
+        let buf = lockfile.buffers.string_bytes.as_slice();
+        let locked_res = &lockfile.packages.items_resolution()[locked];
+        matches!(
+            locked_res.kind(),
+            ResolutionKind::Github(found)
+                if found.owner.eql(asks.owner, buf, buf)
+                    && found.repo.eql(asks.repo, buf, buf)
+                    && github_commit_recorded(found, buf, true).is_some()
+        )
+    }
+
     /// `from` is a package of `pm.lockfile`, `to` one of `to_lockfile`.
     pub(crate) fn generate(
         pm: &mut PackageManager,
@@ -1196,14 +1241,17 @@ impl Diff {
                 && (from_dep.behavior.is_peer()
                     || to_lockfile.overrides.has_rule_for_name(from_dep.name_hash))
                 && (to_version.literal).eql(from_dep.version.literal, to_buf!(), from_buf!());
+            let locked = from_resolutions[i].within(pm.lockfile.packages.items_resolution());
             let is_explicit_update_target = to_update
                 && (none_named
                     || (named_update_here
                         && pm.is_update_request(
                             from_dep.name_hash,
                             from_dep.name.slice(from_buf!()),
-                        )));
-            let locked = from_resolutions[i].within(pm.lockfile.packages.items_resolution());
+                        )))
+                // The offline modes reuse the commit bun.lock records for an unchanged GitHub ref
+                // instead of resolving the ref again.
+                && !(same && !retyped && Self::keeps_locked_github_ref(pm, from_dep, locked));
             if (same || same_folder) && !retyped {
                 if is_explicit_update_target
                     || (from_dep.version.tag() == dependency::version::Tag::Tarball

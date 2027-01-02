@@ -620,12 +620,33 @@ test.concurrent("does not request a github: dependency if a part of it can't be 
 // and tag of a repository returns the tarball of the commit in `heads`, so they all resolve to that commit. Bun reads
 // the commit from the name of the tarball's root directory.
 async function serveGithub() {
+  // more files to link widen the window in which the store entries collide
+  const ghDepFiles = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`file-${i}.js`, indexJs(`file-${i}`)]));
+  const ghDepDeps = { "gh-leaf": "github:testowner/leaf#main" };
+  const pnpmSha = "1d7e288222b53a0cab90a331f1865220ec29560c";
+  // the `dev` ref names its own commit, so tests can tell `main` and `dev` apart
+  const devTarball = await tarballOf("testowner-testrepo-eeeeeee", {
+    ...packageFiles("gh-dep", "gh-dep-dev", ghDepDeps),
+    ...ghDepFiles,
+  });
   const tarballs = {
     testrepo: {
       aaaaaaa: await tarballOf("testowner-testrepo-aaaaaaa", {
-        ...packageFiles("gh-dep", "gh-dep", { "gh-leaf": "github:testowner/leaf#main" }),
-        // more files to link widen the window in which the store entries collide
-        ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`file-${i}.js`, indexJs(`file-${i}`)])),
+        ...packageFiles("gh-dep", "gh-dep", ghDepDeps),
+        ...ghDepFiles,
+      }),
+      // a later commit on `main` (moved into `heads.testrepo` by the offline tests)
+      ddddddd: await tarballOf("testowner-testrepo-ddddddd", {
+        ...packageFiles("gh-dep", "gh-dep-moved", ghDepDeps),
+        ...ghDepFiles,
+      }),
+      dev: devTarball,
+      eeeeeee: devTarball,
+      // the commit PNPM's codeload migration pins by its full hash, archived the way GitHub
+      // names an archive (root folder `owner-repo-<first 7>`)
+      [pnpmSha]: await tarballOf(`testowner-testrepo-${pnpmSha.slice(0, 7)}`, {
+        ...packageFiles("gh-dep", "gh-dep-pnpm", ghDepDeps),
+        ...ghDepFiles,
       }),
     },
     leaf: {
@@ -652,17 +673,28 @@ async function serveGithub() {
     `testowner-leaf-${commit}`,
     integrityOf(tarballs.leaf[commit]),
   ];
+  const ghDepRow = (commit: string) => [
+    `gh-dep@github:testowner/testrepo#${commit}`,
+    { dependencies: ghDepDeps },
+    `testowner-testrepo-${commit}`,
+    integrityOf(tarballs.testrepo[commit]),
+  ];
   return {
     heads,
     downloads,
     env: { GITHUB_API_URL: `http://localhost:${server.port}` },
     // the bun.lock rows of the packages
-    ghDep: [
-      "gh-dep@github:testowner/testrepo#aaaaaaa",
-      { dependencies: { "gh-leaf": "github:testowner/leaf#main" } },
-      "testowner-testrepo-aaaaaaa",
-      integrityOf(tarballs.testrepo.aaaaaaa),
+    ghDep: ghDepRow("aaaaaaa"),
+    ghDepMoved: ghDepRow("ddddddd"),
+    ghDepFromDev: ghDepRow("eeeeeee"),
+    // PNPM's codeload migration writes the full hash to `committish` and to the `.bun-tag`
+    ghDepPnpm: [
+      `gh-dep@github:testowner/testrepo#${pnpmSha}`,
+      { dependencies: ghDepDeps },
+      pnpmSha,
+      integrityOf(tarballs.testrepo[pnpmSha]),
     ],
+    pnpmSha,
     ghLeaf: leafRow("bbbbbbb"),
     ghLeafMoved: leafRow("ccccccc"),
     [Symbol.asyncDispose]: () => server.stop(true),
@@ -4766,3 +4798,554 @@ exec sh -c "$1"
       },
     );
 }
+
+// ───────────────────── issue #51975: offline `bun update` of a GitHub ref ─────────────────────
+
+// bun.lock records a resolved `github:owner/repo#<ref>` dependency by the commit it points at
+// (`github:owner/repo#<sha>`), while package.json keeps the ref. `bun update` must reuse that commit
+// in the offline modes instead of resolving the ref again.
+async function installedGithubBranch(root: string, github: Awaited<ReturnType<typeof serveGithub>>) {
+  const project = writeProject(root, { a: "github:testowner/testrepo#main" });
+  const cache = join(root, "cache");
+  const { stderr, exitCode } = await runInstall(project, cache, github.env);
+  expect(stderr).toContain("Saved lockfile");
+  expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+  expect(exitCode).toBe(0);
+  return { project, cache };
+}
+
+// A. `--offline` reuses the locked commit of an unchanged branch from the cache, with no network.
+test.concurrent(
+  "bun update --offline reuses a locked github: branch commit from the cache",
+  async () => {
+    using dir = tempDir("github-offline-update", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const { project, cache } = await installedGithubBranch(root, github);
+
+    // the branch moved, and the installed tree is gone: bun.lock and the cache are all that's left
+    github.heads.testrepo = "ddddddd";
+    github.heads.leaf = "ccccccc";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+    const packageJson = readFileSync(join(project, "package.json"), "utf8");
+    const lockfile = readFileSync(join(project, "bun.lock"), "utf8");
+
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toEqual([]);
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+    expect(await installedVersionOf(project, "gh-leaf")).toBe("gh-leaf");
+    expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+    expect(readFileSync(join(project, "package.json"), "utf8")).toBe(packageJson);
+    expect(JSON.parse(packageJson).dependencies.a).toBe("github:testowner/testrepo#main");
+    expect(readFileSync(join(project, "bun.lock"), "utf8")).toBe(lockfile);
+  },
+  timeout,
+);
+
+// B. The lockfile has the commit, but its archive is not in the cache: fail offline, not on the network.
+test.concurrent(
+  "bun update --offline fails on a cache miss when the locked github: archive is missing",
+  async () => {
+    using dir = tempDir("github-offline-missing-archive", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const { project } = await installedGithubBranch(root, github);
+
+    github.heads.testrepo = "ddddddd";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+    const packageJson = readFileSync(join(project, "package.json"), "utf8");
+    const lockfile = readFileSync(join(project, "bun.lock"), "utf8");
+
+    // an empty cache: the archive the locked commit needs is not there
+    const { stderr, exitCode } = await runBun(project, join(root, "cache-empty"), github.env, "update", "--offline");
+    expect(exitCode).not.toBe(0);
+    expect(github.downloads).toEqual([]);
+    expect(stderr).toContain("--offline");
+    expect(stderr).toContain("is not in the cache");
+    expect(readFileSync(join(project, "package.json"), "utf8")).toBe(packageJson);
+    expect(readFileSync(join(project, "bun.lock"), "utf8")).toBe(lockfile);
+  },
+  timeout,
+);
+
+// C. `--prefer-offline` prefers the locked commit and cached archive: no branch lookup, no download.
+test.concurrent(
+  "bun update --prefer-offline reuses a locked and cached github: branch commit",
+  async () => {
+    using dir = tempDir("github-prefer-offline-cached", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const { project, cache } = await installedGithubBranch(root, github);
+
+    github.heads.testrepo = "ddddddd";
+    github.heads.leaf = "ccccccc";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--prefer-offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toEqual([]);
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+    expect(await installedVersionOf(project, "gh-leaf")).toBe("gh-leaf");
+    expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+  },
+  timeout,
+);
+
+// D1. `--prefer-offline` still resolves online when bun.lock has no commit for the dependency.
+test.concurrent(
+  "bun update --prefer-offline resolves a github: branch online without a locked commit",
+  async () => {
+    using dir = tempDir("github-prefer-offline-no-lock", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const project = writeProject(root, { a: "github:testowner/testrepo#main" });
+
+    const { stderr, exitCode } = await runBun(project, join(root, "cache"), github.env, "update", "--prefer-offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toContain("testrepo#main");
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+    expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+  },
+  timeout,
+);
+
+// D2. The locked commit exists but its archive is missing: `--prefer-offline` fetches the archive of
+// the already-locked commit instead of resolving the mutable branch again.
+test.concurrent(
+  "bun update --prefer-offline fetches a missing archive for the locked github: commit, not the branch",
+  async () => {
+    using dir = tempDir("github-prefer-offline-missing-archive", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const { project } = await installedGithubBranch(root, github);
+
+    github.heads.testrepo = "ddddddd";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+
+    const { stderr, exitCode } = await runBun(
+      project,
+      join(root, "cache-empty"),
+      github.env,
+      "update",
+      "--prefer-offline",
+    );
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toContain("testrepo#aaaaaaa");
+    expect(github.downloads).not.toContain("testrepo#main");
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+    expect((await lockedPackages(project)).a[0]).toBe(github.ghDep[0]);
+  },
+  timeout,
+);
+
+// E. Ordinary online `bun update` keeps refreshing the mutable ref to the branch's new commit.
+test.concurrent(
+  "bun update resolves a github: branch's new commit online",
+  async () => {
+    using dir = tempDir("github-online-update", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const { project, cache } = await installedGithubBranch(root, github);
+
+    github.heads.testrepo = "ddddddd";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toContain("testrepo#main");
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep-moved");
+    expect((await lockedPackages(project)).a[0]).toBe(github.ghDepMoved[0]);
+    expect(JSON.parse(readFileSync(join(project, "package.json"), "utf8")).dependencies.a).toBe(
+      "github:testowner/testrepo#main",
+    );
+  },
+  timeout,
+);
+
+// F. A dependency pinned to a commit keeps working in both update modes.
+test.concurrent(
+  "bun update keeps a commit-pinned github: dependency in both modes",
+  async () => {
+    using dir = tempDir("github-pinned-commit", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const project = writeProject(root, { a: "github:testowner/testrepo#aaaaaaa" });
+    const cache = join(root, "cache");
+    {
+      const { stderr, exitCode } = await runInstall(project, cache, github.env);
+      expect(stderr).toContain("Saved lockfile");
+      expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+      expect(exitCode).toBe(0);
+    }
+
+    github.heads.testrepo = "ddddddd";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+
+    for (const mode of ["online", "offline"] as const) {
+      const args = mode === "offline" ? ["update", "--offline"] : ["update"];
+      const { stderr, exitCode } = await runBun(project, cache, github.env, ...args);
+      expect(stderr).not.toContain("error:");
+      expect(exitCode).toBe(0);
+      expect(github.downloads).not.toContain("testrepo#main");
+      expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+      expect((await lockedPackages(project)).a[0]).toBe(github.ghDep[0]);
+      rmSync(join(project, "node_modules"), { recursive: true });
+    }
+  },
+  timeout,
+);
+
+// G. A nested GitHub branch dependency (from a GitHub package's own package.json) is reused offline too.
+test.concurrent(
+  "bun update --offline reuses locked nested github: branch commits",
+  async () => {
+    using dir = tempDir("github-offline-nested", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const { project, cache } = await installedGithubBranch(root, github);
+
+    // both the parent's and the nested dependency's branches moved
+    github.heads.testrepo = "ddddddd";
+    github.heads.leaf = "ccccccc";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toEqual([]);
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+    expect(await installedVersionOf(project, "gh-leaf")).toBe("gh-leaf");
+    expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+  },
+  timeout,
+);
+
+// A different ref of the same repository must not reuse the locked commit: changing `#main` to `#dev`
+// makes bun resolve `dev` (failing offline; resolving it online under `--prefer-offline`).
+test.concurrent(
+  "bun update does not reuse a github: lock entry for a different ref of the same repository",
+  async () => {
+    using dir = tempDir("github-other-ref", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const { project, cache } = await installedGithubBranch(root, github);
+
+    writeProject(root, { a: "github:testowner/testrepo#dev" });
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+
+    {
+      const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--offline");
+      expect(exitCode).not.toBe(0);
+      expect(github.downloads).toEqual([]);
+      expect(stderr).toContain("is not in the cache");
+    }
+
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--prefer-offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toContain("testrepo#dev");
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep-dev");
+    expect((await lockedPackages(project)).a[0]).toBe(github.ghDepFromDev[0]);
+  },
+  timeout,
+);
+
+// A GitHub package row that still names the branch (`#main`) has no commit to reuse: `--offline`
+// must not treat the ref as a locked commit, and `--prefer-offline` resolves the branch and records
+// the commit it downloaded.
+test.concurrent(
+  "bun update does not reuse a github: lock row that still carries only the branch ref",
+  async () => {
+    using dir = tempDir("github-lock-ref-only", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+
+    // warm the cache with the real commit's archive, as an earlier online install would have
+    const cache = join(root, "cache");
+    const warmProject = writeProject(join(root, "warm"), { a: "github:testowner/testrepo#main" });
+    {
+      const { stderr, exitCode } = await runInstall(warmProject, cache, github.env);
+      expect(stderr).toContain("Saved lockfile");
+      expect(exitCode).toBe(0);
+    }
+
+    const project = writeProject(root, { a: "github:testowner/testrepo#main" });
+    // a bun.lock whose GitHub row still says `#main` instead of the commit it resolved to
+    writeFileSync(
+      join(project, "bun.lock"),
+      `{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "project",
+      "dependencies": {
+        "a": "github:testowner/testrepo#main",
+      },
+    },
+  },
+  "packages": {
+    "a": ["gh-dep@github:testowner/testrepo#main", {}, "testowner-testrepo-main"],
+  },
+}
+`,
+    );
+    github.downloads.length = 0;
+
+    {
+      const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--offline");
+      expect(exitCode).not.toBe(0);
+      expect(github.downloads).toEqual([]);
+      expect(stderr).toContain("is not in the cache");
+    }
+
+    // the failed offline run may have left a partial node_modules behind
+    rmSync(join(project, "node_modules"), { recursive: true, force: true });
+
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--prefer-offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toContain("testrepo#main");
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+    expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+    expect(JSON.parse(readFileSync(join(project, "package.json"), "utf8")).dependencies.a).toBe(
+      "github:testowner/testrepo#main",
+    );
+  },
+  timeout,
+);
+
+// The `.bun-tag` names the cache folder. A row whose tag names another repository is not reused
+// either, even when the tag's commit suffix matches.
+test.concurrent(
+  "bun update does not reuse a github: lock row whose .bun-tag names another repository",
+  async () => {
+    using dir = tempDir("github-lock-foreign-tag", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const project = writeProject(root, { a: "github:testowner/testrepo#main" });
+    writeFileSync(
+      join(project, "bun.lock"),
+      `{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "project",
+      "dependencies": {
+        "a": "github:testowner/testrepo#main",
+      },
+    },
+  },
+  "packages": {
+    "a": ["gh-dep@github:testowner/testrepo#aaaaaaa", {}, "someoneelse-otherrepo-aaaaaaa"],
+  },
+}
+`,
+    );
+    github.downloads.length = 0;
+
+    const { stderr, exitCode } = await runBun(project, join(root, "cache"), github.env, "update", "--prefer-offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toContain("testrepo#main");
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+    expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+  },
+  timeout,
+);
+
+// PNPM's codeload migration (`Resolution::from_pnpm_lockfile`) is a format bun really writes: it
+// stores the full commit hash in `committish` *and* in the `.bun-tag`, instead of the native
+// `<owner>-<repo>-<7 hex>` tag. An offline update has to treat that row as the locked commit it is,
+// and install the archive of that commit rather than resolving the branch again.
+test.concurrent(
+  "bun update --offline reuses a PNPM-migrated github: lock row",
+  async () => {
+    using dir = tempDir("github-lock-pnpm-migrated", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const project = writeProject(root, { a: "github:testowner/testrepo#main" });
+    const cache = join(root, "cache");
+    // the row as `bun pm migrate` leaves it: full hash in both places, its own integrity
+    writeFileSync(
+      join(project, "bun.lock"),
+      JSON.stringify({
+        lockfileVersion: 2,
+        configVersion: 1,
+        workspaces: { "": { name: "project", dependencies: { a: "github:testowner/testrepo#main" } } },
+        packages: { a: github.ghDepPnpm, "gh-leaf": github.ghLeaf },
+      }),
+    );
+
+    {
+      const { exitCode } = await runInstall(project, cache, github.env);
+      expect(exitCode).toBe(0);
+      // the archive of the pinned commit, not the branch's
+      expect(await installedVersionOf(project, "a")).toBe("gh-dep-pnpm");
+      // and installing left the migrated shape alone, so the offline run below really tests it
+      expect(await lockedPackages(project)).toEqual({ a: github.ghDepPnpm, "gh-leaf": github.ghLeaf });
+    }
+
+    github.heads.testrepo = "ddddddd";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toEqual([]);
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep-pnpm");
+    const pkgs = await lockedPackages(project);
+    expect(pkgs.a[0]).toBe(`gh-dep@github:testowner/testrepo#${github.pnpmSha}`);
+    expect(pkgs.a[2]).toBe(github.pnpmSha);
+  },
+  timeout,
+);
+
+// With the archive missing, `--prefer-offline` fetches the archive of the PNPM-migrated commit
+// itself — its full SHA — instead of resolving the branch again.
+test.concurrent(
+  "bun update --prefer-offline fetches a missing archive for a PNPM-migrated github: commit",
+  async () => {
+    using dir = tempDir("github-lock-pnpm-missing-archive", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const project = writeProject(root, { a: "github:testowner/testrepo#main" });
+    writeFileSync(
+      join(project, "bun.lock"),
+      JSON.stringify({
+        lockfileVersion: 2,
+        configVersion: 1,
+        workspaces: { "": { name: "project", dependencies: { a: "github:testowner/testrepo#main" } } },
+        packages: { a: github.ghDepPnpm, "gh-leaf": github.ghLeaf },
+      }),
+    );
+    // a branch refresh would fetch `main` and install this later commit instead
+    github.heads.testrepo = "ddddddd";
+    github.downloads.length = 0;
+
+    const { stderr, exitCode } = await runBun(project, join(root, "cache"), github.env, "update", "--prefer-offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toContain(`testrepo#${github.pnpmSha}`);
+    expect(github.downloads).not.toContain("testrepo#main");
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep-pnpm");
+    const pkgs = await lockedPackages(project);
+    expect(pkgs.a[0]).toBe(`gh-dep@github:testowner/testrepo#${github.pnpmSha}`);
+    expect(pkgs.a[2]).toBe(github.pnpmSha);
+  },
+  timeout,
+);
+
+// Two aliases of one repository and commit are two dependency rows over possibly two package rows.
+// The reuse lookup keeps the dependency's own name first, so an offline update installs both aliases
+// from the locked commit without asking GitHub, and each alias keeps its own lockfile entry.
+test.concurrent(
+  "bun update --offline reuses one locked github: commit through two aliases",
+  async () => {
+    using dir = tempDir("github-offline-two-aliases", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const project = writeProject(root, {
+      a: "github:testowner/testrepo#main",
+      b: "github:testowner/testrepo#main",
+    });
+    const cache = join(root, "cache");
+    {
+      const { stderr, exitCode } = await runInstall(project, cache, github.env);
+      expect(stderr).toContain("Saved lockfile");
+      expect(exitCode).toBe(0);
+      expect(await lockedPackages(project)).toEqual({
+        a: github.ghDep,
+        b: github.ghDep,
+        "gh-leaf": github.ghLeaf,
+      });
+    }
+
+    github.heads.testrepo = "ddddddd";
+    github.heads.leaf = "ccccccc";
+    github.downloads.length = 0;
+    rmSync(join(project, "node_modules"), { recursive: true });
+
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toEqual([]);
+    expect(await installedVersions(project, ["a", "b", "gh-leaf"])).toEqual({
+      a: "gh-dep",
+      b: "gh-dep",
+      "gh-leaf": "gh-leaf",
+    });
+    expect(await lockedPackages(project)).toEqual({
+      a: github.ghDep,
+      b: github.ghDep,
+      "gh-leaf": github.ghLeaf,
+    });
+    expect(JSON.parse(readFileSync(join(project, "package.json"), "utf8")).dependencies).toEqual({
+      a: "github:testowner/testrepo#main",
+      b: "github:testowner/testrepo#main",
+    });
+  },
+  timeout,
+);
+
+// A `.bun-tag` that is neither the native 7-digit archive tag nor the full hash PNPM writes does not
+// record a commit, whatever it looks like: the branch is resolved again (and offline that is the
+// cache miss rather than a silent install of a name that was never a commit).
+test.concurrent(
+  "bun update resolves a github: lock row whose .bun-tag is not a canonical archive tag",
+  async () => {
+    using dir = tempDir("github-lock-long-tag", {});
+    const root = String(dir);
+    await using github = await serveGithub();
+    const project = writeProject(root, { a: "github:testowner/testrepo#main" });
+    const cache = join(root, "cache");
+    writeFileSync(
+      join(project, "bun.lock"),
+      JSON.stringify({
+        lockfileVersion: 2,
+        configVersion: 1,
+        workspaces: { "": { name: "project", dependencies: { a: "github:testowner/testrepo#main" } } },
+        packages: {
+          a: [
+            "gh-dep@github:testowner/testrepo#1d7e2882",
+            { dependencies: { "gh-leaf": "github:testowner/leaf#main" } },
+            "testowner-testrepo-1d7e2882a",
+          ],
+          "gh-leaf": github.ghLeaf,
+        },
+      }),
+    );
+
+    {
+      const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--offline");
+      expect(exitCode).not.toBe(0);
+      expect(github.downloads).toEqual([]);
+      expect(stderr).toContain("is not in the cache");
+    }
+
+    github.downloads.length = 0;
+    const { stderr, exitCode } = await runBun(project, cache, github.env, "update", "--prefer-offline");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    expect(github.downloads).toContain("testrepo#main");
+    expect(await installedVersionOf(project, "a")).toBe("gh-dep");
+    expect(await lockedPackages(project)).toEqual({ a: github.ghDep, "gh-leaf": github.ghLeaf });
+  },
+  timeout,
+);

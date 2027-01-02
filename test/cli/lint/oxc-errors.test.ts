@@ -6139,6 +6139,36 @@ describe.concurrent("bun lint with .oxlintrc.json", () => {
     await expectErrors(flow);
   });
 
+  test("unicorn keeps references to a function's variable and explicit useRef initializers", async () => {
+    const found = await diagnosticsOf(
+      {
+        "rec.js":
+          "export function canonical(value) { const serialize = current => Array.isArray(current) ? current.map(serialize).join() : String(current); return serialize(value); }",
+        "block.js":
+          "export function outer(x) { if (x) { const inner = function recur() { return inner(); }; return inner; } }",
+        "decl.js": "export function outer() { function helper() { return helper(); } return helper; }",
+        "plain.js": "export function outer() { const helper = () => 1; return helper; }",
+        "ref.js": "const a = useRef(undefined);",
+        "ref.ts": "const b = React.useRef<string | undefined>(undefined);",
+        "other.js": "other(undefined);",
+      },
+      {
+        plugins: ["unicorn"],
+        categories: { correctness: "off" },
+        rules: { "unicorn/consistent-function-scoping": "error", "unicorn/no-useless-undefined": "error" },
+      },
+    );
+    expect(Object.entries(found).map(([file, errors]) => [file, ...errors.map(error => error.code)])).toEqual([
+      ["rec.js"],
+      ["block.js"],
+      ["decl.js", "unicorn(consistent-function-scoping)"],
+      ["plain.js", "unicorn(consistent-function-scoping)"],
+      ["ref.js"],
+      ["ref.ts"],
+      ["other.js", "unicorn(no-useless-undefined)"],
+    ]);
+  });
+
   // These are oxlint 1.87's labels.
   test("no-unused-vars labels a name as written, including its escapes", async () => {
     const files = {

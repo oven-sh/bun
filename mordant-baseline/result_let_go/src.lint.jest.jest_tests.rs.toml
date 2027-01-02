@@ -1,0 +1,2 @@
+[bun_lint_jest]
+"result_let_go:src/lint/jest/jest_tests.rs" = 1

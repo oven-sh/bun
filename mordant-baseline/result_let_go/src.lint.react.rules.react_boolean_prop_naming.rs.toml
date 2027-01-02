@@ -1,0 +1,2 @@
+[bun_lint_react]
+"result_let_go:src/lint/react/rules/react_boolean_prop_naming.rs" = 1

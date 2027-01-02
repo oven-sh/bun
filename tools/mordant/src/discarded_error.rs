@@ -6,8 +6,8 @@ use rustc_lint::{LateContext, LateLintPass};
 rustc_lint::declare_lint! {
     /// Flags `.ok();` as a statement: it converts the `Result` to an
     /// `Option` and drops it, so the error disappears in a line that looks
-    /// like handling. A deliberate discard is written `let _ = ...`, which
-    /// states the intent and survives review.
+    /// like handling. `result_let_go` judges `let _ = ...` for the errors
+    /// in `let-go-errors`.
     pub DISCARDED_ERROR,
     Warn,
     "statement-position .ok() drops the error in a line that looks like handling"
@@ -37,7 +37,7 @@ impl<'tcx> LateLintPass<'tcx> for DiscardedError {
             format!(
                 "`.ok();` converts this `Result` to an `Option` and drops it, so the `{err_ty}` error disappears in a line that looks like handling"
             ),
-            "handle the `Err` or pass it on with `?`. If dropping it is intended, write `let _ = ...;` to say so",
+            "handle the `Err` or pass it on with `?`. If dropping it is intended, allow this lint here with the reason",
         );
     }
 }

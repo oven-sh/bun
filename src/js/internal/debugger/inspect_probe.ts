@@ -1150,6 +1150,7 @@ async function runProbeMode(stdout, probeOptions) {
 }
 
 export default {
+  ProbeInspectorSession,
   parseProbeTokens,
   runProbeMode,
 };

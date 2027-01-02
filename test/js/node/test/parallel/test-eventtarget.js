@@ -439,20 +439,20 @@ let asyncTest = Promise.resolve();
   const event = new Event('');
   assert.strictEqual(event.toString(), '[object Event]');
 }
-if (typeof Bun === "undefined") { // Node internal
+{
   const target = new EventTarget();
   defineEventHandler(target, 'foo');
   target.onfoo = common.mustCall();
   target.dispatchEvent(new Event('foo'));
 }
 
-if (typeof Bun === "undefined") { // Node internal
+{
   const target = new EventTarget();
   defineEventHandler(target, 'foo');
   assert.strictEqual(target.onfoo, null);
 }
 
-if (typeof Bun === "undefined") { // Node internal
+{
   const target = new EventTarget();
   defineEventHandler(target, 'foo');
   let count = 0;
@@ -461,7 +461,7 @@ if (typeof Bun === "undefined") { // Node internal
   target.dispatchEvent(new Event('foo'));
   assert.strictEqual(count, 1);
 }
-if (typeof Bun === "undefined") { // Node internal
+{
   const target = new EventTarget();
   defineEventHandler(target, 'foo');
   let count = 0;
@@ -470,7 +470,7 @@ if (typeof Bun === "undefined") { // Node internal
   target.dispatchEvent(new Event('foo'));
   assert.strictEqual(count, 2);
 }
-if (typeof Bun === "undefined") { // Node internal
+{
   const target = new EventTarget();
   defineEventHandler(target, 'foo');
   const fn = common.mustNotCall();
@@ -493,7 +493,8 @@ if (typeof Bun === "undefined") { // Node internal
     {},
     [],
     1,
-    // Bun: null and undefined stand for the global object, as WebIDL says.
+    null,
+    undefined,
     false,
     Symbol(),
     /a/,
@@ -608,14 +609,14 @@ if (typeof Bun === "undefined") { // Node internal
   }));
   target.dispatchEvent(new Event('foo'));
 }
-if (typeof Bun === "undefined") { // Node internal
+{
   const target = new EventTarget();
   defineEventHandler(target, 'foo');
   const descriptor = Object.getOwnPropertyDescriptor(target, 'onfoo');
   assert.strictEqual(descriptor.configurable, true);
   assert.strictEqual(descriptor.enumerable, true);
 }
-if (typeof Bun === "undefined") { // Node internal
+{
   const target = new EventTarget();
   defineEventHandler(target, 'foo');
   const output = [];
@@ -627,7 +628,7 @@ if (typeof Bun === "undefined") { // Node internal
   target.dispatchEvent(new Event('foo'));
   assert.deepStrictEqual(output, [1, 2, 3, 4]);
 }
-if (typeof Bun === "undefined") { // Node internal
+{
   const target = new EventTarget();
   defineEventHandler(target, 'foo', 'bar');
   const output = [];

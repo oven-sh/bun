@@ -954,6 +954,22 @@ describe("inspect of an error", () => {
   });
 });
 
+it("stripVTControlCharacters() removes what the pattern of Node.js matches", () => {
+  const ansi =
+    /\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c)|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g;
+  const texts = [];
+  for (let code = 0; code < 0xa0; code++) {
+    const [narrow, wide] = String.fromCharCode(code, code + 0x100);
+    texts.push(`\x1b${narrow}1m`, `\x9b1${narrow}2m`, `\x1b]x${narrow}y`, `${wide}m\x1b${wide}m\x1b]x${wide}`);
+  }
+  for (const start of ["\x1b", "\x9b", "\x1b[?", "\x1b]", "\x9b]", "\ud800\x1b["]) {
+    for (const middle of ["", ":", "1234", "12345", "1;;", "1:2;", "1;123456", "\x1b]"]) {
+      for (const end of ["", "m!", "!", "\x07!", "\x1b\\!", "\x1b"]) texts.push(start + middle + end);
+    }
+  }
+  expect(texts.filter(text => util.stripVTControlCharacters(text) !== text.replace(ansi, ""))).toEqual([]);
+});
+
 it("stripVTControlCharacters() takes linear time", () => {
   const text = Buffer.alloc(160_000, "\x1b]").toString();
   expect(util.stripVTControlCharacters("\x1b]0;title\x07" + text + "\x1b[0m")).toBe(text);
@@ -998,4 +1014,35 @@ describe("inspect() names the class that made an object whose prototype is now n
     );
     expect(labels).toEqual([name, name, "Object", "Object"].map(label => `[${label}: null prototype]`));
   });
+});
+
+describe("util.inspect", () => {
+  it("does not line up the entries of a stack that is not a string", () => {
+    const error = Object.assign(new Error(), { stack: [1, 2], other: [1, 2] });
+    expect(util.inspect(error)).toBe("[Error\n    [\n      1,\n      2\n    ]] {\n  other: [ 1, 2 ]\n}");
+  });
+});
+
+it.each([
+  ["ERR_INVALID_ARG_TYPE", () => util.promisify(1)],
+  ["ERR_OUT_OF_RANGE", () => util.getSystemErrorName(1)],
+])("for-in over an %s only finds its code", (code, fail) => {
+  const found = {};
+  try {
+    fail();
+  } catch (error) {
+    for (const key in error) found[key] = error[key];
+  }
+  expect(found).toEqual({ code });
+});
+
+it("inspect shows the start of a long array with holes", () => {
+  const array = new Array(1000).fill(1, 1);
+  delete array[2];
+  expect(util.inspect(array, { maxArrayLength: 4 })).toBe(
+    "[ <1 empty item>, 1, <1 empty item>, 1, ... 996 more items ]",
+  );
+  expect(util.inspect(new Array(1000).fill(1, 500), { maxArrayLength: 2 })).toBe(
+    "[ <500 empty items>, 1, ... 499 more items ]",
+  );
 });

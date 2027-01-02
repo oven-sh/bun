@@ -63,6 +63,7 @@ pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
     let environment_data = environment_data.unwrap_or_else(|| heap.create_map().as_seen());
     let environment_data = environment_data.as_value();
     GlobalScope::set_environment_data(heap, environment_data);
+    GlobalScope::did_load_worker_threads(heap);
 
     let name = worker.and_then(|it| it.options.name.as_ref());
     let name = name.map(|it| heap.adopt_shared_string(SharedString::clone(it)));
@@ -201,8 +202,12 @@ pub(crate) fn receive_message_on_port<'a>(
     }
 }
 
-pub(crate) fn is_message_port_active(port: JsLocal<'_>) -> bool {
-    (port.as_wrapper::<MessagePortRef>()).is_some_and(|it| it.payload_guard().is_active())
+pub(crate) fn is_message_port_active(port: JsLocal<'_>) -> Option<bool> {
+    let Some(port) = port.as_wrapper::<MessagePortRef>() else {
+        return Some(false);
+    };
+    let port = port.payload_guard();
+    (!port.is_gone()).then(|| port.is_active())
 }
 
 pub(crate) fn mark_as_untransferable<'a>(heap: &JsHeap<'a>, value: Option<JsLocal<'a, JSObject>>) {

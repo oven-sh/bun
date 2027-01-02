@@ -705,15 +705,12 @@ const nativeCalls = [
       {
         file: "src/jsc/webcore/EventTarget.rs",
         caller: "warn_of_missing_listener",
-        onBehalfOf: ["EventTarget.prototype.addEventListener", "addEventListener"],
+        onBehalfOf: ["EventTarget.prototype.addEventListener", "addEventListener", ...messagePortSources],
       },
       {
         file: "src/jsc/webcore/EventTarget.rs",
         caller: "emit_max_listeners_warning",
-        onBehalfOf: [
-          "EventTarget.prototype.addEventListener",
-          "native:Bindgen:EventTarget.bind.ts:addNodeStyleListener",
-        ],
+        onBehalfOf: ["EventTarget.prototype.addEventListener", ...messagePortSources],
       },
       {
         file: "src/jsc/webcore/MessagePort.rs",

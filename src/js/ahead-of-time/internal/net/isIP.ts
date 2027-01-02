@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/isIP.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 afd9632f8708493915bcf780cc21b12f01fab4b2bb80ce479a58d16786fef788.
+// Written against that file with the SHA-256 5de9b8eef4900873d07d0945c14e9751d5d54c29aacf5ba5d3dabb846a4d0fb0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Both patterns are written out. An ahead-of-time build compiles a pattern that is written, and works out no text for the library.
 // They are node's (lib/internal/net.js), put together of
@@ -18,6 +18,7 @@ function isIPv4(s: string | null | undefined) {
   return IPv4Reg.test(s!);
 }
 
+// The pattern is compiled already, so a host name needs no early return here.
 function isIPv6(s: string | null | undefined) {
   return IPv6Reg.test(s!);
 }

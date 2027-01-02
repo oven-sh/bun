@@ -124,6 +124,7 @@ extern "C" fn us_internal_loop_wait(
     loop_: &Loop,
     timeout: Option<&CTimespec>,
     now_ns: u64,
+    entered_ns: u64,
     _will_idle: c_int,
 ) {
     let timeout_ns = timeout.map(|timeout| {
@@ -136,7 +137,8 @@ extern "C" fn us_internal_loop_wait(
         }
     });
     let start_ns = (now_ns != NOW_NS_UNKNOWN).then_some(now_ns);
-    let ready_count = loop_.port().wait(timeout_ns, start_ns);
+    let entered_ns = (entered_ns != NOW_NS_UNKNOWN).then_some(entered_ns);
+    let ready_count = loop_.port().wait_at(entered_ns, timeout_ns, start_ns);
     loop_.num_ready_polls.set(ready_count as c_int);
 }
 

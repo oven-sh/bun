@@ -630,6 +630,13 @@ function nodeGetValidStdio(stdio, sync?: boolean) {
   return { stdio, ipc, ipcFd };
 }
 
+// Node's `target[kEvents]`, read from the native listeners.
+const kEvents = Symbol("kEvents");
+function getListenerCounts(this: EventTarget) {
+  const types: string[] = require("internal/event_target").eventNames(this);
+  return new Map(types.map(type => [type, { size: require("node:events").listenerCount(this, type) }]));
+}
+
 let cachedInternalChildProcess;
 
 // Userland access to node-internal modules for vendored node tests that
@@ -671,38 +678,16 @@ export const exposedInternals = {
   // Bun's real implementations, under the names node's tests import them by.
   "internal/validators": require("internal/validators"),
   "internal/util/inspect": require("internal/util/inspect"),
-  "internal/options": require("internal/options"),
+  "internal/options": {
+    ...require("internal/options"),
+    parseNodeOptionsEnvVar: $bindgen("node_options_binding.bind.ts", "splitNodeOptionsForTesting"),
+  },
   "internal/freelist": require("internal/freelist"),
   // Node's internal/fixed_queue module IS the FixedQueue class.
   "internal/fixed_queue": require("internal/fixed_queue").FixedQueue,
   "internal/assert/myers_diff": { myersDiff: require("internal/util/diff").myersDiff },
-  // The ERR_* hierarchy is native: `codes` has the ones that vendored tests make.
   get "internal/errors"() {
-    const { SystemError, kIsNodeError } = require("internal/system_error");
-    const codes: Record<string, Function> = {
-      ERR_INVALID_ARG_TYPE: function (name, expected, actual) {
-        return $ERR_INVALID_ARG_TYPE(name, expected, actual);
-      },
-      ERR_IPC_CHANNEL_CLOSED: function () {
-        return $ERR_IPC_CHANNEL_CLOSED();
-      },
-      ERR_OUT_OF_RANGE: function (name, range, value) {
-        return $ERR_OUT_OF_RANGE(name, range, value);
-      },
-    };
-    return {
-      ...require("internal/errors"),
-      DNSException: require("internal/dns").DNSException,
-      AbortError: function (message, options) {
-        return $makeAbortError(message, options);
-      },
-      SystemError,
-      kIsNodeError,
-      codes,
-      E(code: string, prefix: string) {
-        codes[code] = SystemError.bind(undefined, code, prefix);
-      },
-    };
+    return require("internal/test/exposed/errors");
   },
   "internal/encoding": { getEncodingFromLabel: $bindgen("TextDecoder.bind.ts", "getEncodingFromLabel") },
   "internal/socket_list": require("internal/socket_list"),
@@ -711,6 +696,7 @@ export const exposedInternals = {
   // webstream adapters call; the rest are node's own JS helpers, ported
   // verbatim from lib/internal/util.js where Bun has no native equivalent.
   "internal/util": {
+    ...require("internal/test/exposed/util"),
     normalizeEncoding: nodeNormalizeEncoding,
     // Bun always has crypto support compiled in.
     assertCrypto() {},
@@ -730,7 +716,37 @@ export const exposedInternals = {
   },
   "internal/perf/observe": { hasObserver: require("internal/shared").hasObserver },
   get "internal/event_target"() {
-    return require("internal/event_target");
+    const eventTarget = require("internal/event_target");
+    Object.defineProperty(EventTarget.prototype, kEvents, { __proto__: null, get: getListenerCounts });
+    return {
+      ...eventTarget,
+      kEvents,
+      defineEventHandler(target: EventTarget, name: string, type = name) {
+        const { get, set } = eventTarget.eventHandlerAccessors(target, type);
+        Object.defineProperty(target, `on${name}`, { __proto__: null, configurable: true, enumerable: true, get, set });
+      },
+    };
+  },
+  get "internal/trace_events"() {
+    const agent = require("internal/trace_events");
+    return { ...agent, categoryEnabledChecker: (category: string) => () => agent.isCategoryGroupEnabled(category) };
+  },
+  // The parser of fetch(), import() and new Worker().
+  "internal/data_url": {
+    dataURLProcessor({ href }: URL) {
+      const mimeType = $bindgen("node_util_binding.bind.ts", "mimeTypeFromDataURL")(href);
+      if (mimeType === undefined) return "failure";
+      return {
+        mimeType,
+        body: new Uint8Array($bindgen("node_util_binding.bind.ts", "bodyFromDataURL")(href) as Buffer),
+      };
+    },
+  },
+  "internal/socketaddress": {
+    // Node makes one of these for a clone.
+    InternalSocketAddress: function (handle: object) {
+      return structuredClone(handle);
+    },
   },
   get "internal/worker/js_transferable"() {
     require("internal/worker/transfer_streams");
@@ -740,10 +756,10 @@ export const exposedInternals = {
   // tests can monkeypatch its prototype; getValidStdio is ported from node.
   // A getter so loading this module does not eagerly pull in child_process.
   get "internal/child_process"() {
-    return (cachedInternalChildProcess ??= {
+    return (cachedInternalChildProcess ??= Object.assign(require("internal/shared").childProcessInternals, {
       ChildProcess: require("node:child_process").ChildProcess,
       getValidStdio: nodeGetValidStdio,
-    });
+    }));
   },
   get "internal/crypto/keys"() {
     return { getCryptoKeyHandle: require("node:crypto").KeyObject.from };

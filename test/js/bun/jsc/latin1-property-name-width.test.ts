@@ -81,6 +81,16 @@ test.each<[string, (name: string) => URLSearchParams | FormData | Promise<FormDa
   }
 });
 
+test.each([URLSearchParams, FormData])("%p makes no 8-bit copy of a long name", List => {
+  const areCopied = [128, 129].map(length => {
+    const name = Buffer.alloc(2 * length, "a", "utf16le").toString("utf16le");
+    const [key] = add(new List(), "append", name).keys();
+    expect(key).toBe(name);
+    return jscDescribe(key).includes("8Bit:(1)");
+  });
+  expect(areCopied).toEqual([true, false]);
+});
+
 test("the names of a 16-bit query string are decoded", () => {
   const params = new URLSearchParams("a+b=\u540d&%2B+%C3%BF=&=x&\u012b+\u0125=&100%");
   expect([...params.keys()]).toEqual(["a b", "+ \u00ff", "", "\u012b \u0125", "100%"]);

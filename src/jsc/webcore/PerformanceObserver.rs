@@ -6,12 +6,14 @@ use std::rc::Rc;
 use bun_sort::SortByNumber as _;
 
 use super::active_object::{ActiveObject, OwnerContext};
+use super::global_scope::GlobalScope;
 use super::performance::Performance;
 use super::performance_entry::{Name, PerformanceEntry};
 use super::transfer_list::as_sequence;
 use crate::bindgen::{
     Callable, JsHeap, JsLocal, JsPayload as _, JsScope, JsStructure, JsWrapper, Result,
 };
+use crate::generated_bindgen::global_scope::js_GlobalScope;
 use crate::generated_bindgen::performance::{
     PerformanceEntryType as EntryType, PerformanceObserverInit, js_PerformanceObserver as js,
 };
@@ -282,9 +284,14 @@ impl PerformanceObserver {
     pub(crate) fn get_supported_entry_types<'a>(
         heap: &JsHeap<'a>,
     ) -> Result<'a, JsLocal<'a, JSArray>> {
+        let scope = GlobalScope::of(heap);
+        if let Some(names) = js_GlobalScope::supported_entry_types(scope, heap) {
+            return Ok(names);
+        }
         let kinds = [EntryType::Mark, EntryType::Measure, EntryType::Resource];
         let names = heap.create_array(kinds, |heap, it| it.to_js(heap))?;
         names.freeze(heap)?;
+        js_GlobalScope::set_supported_entry_types(scope, heap, names);
         Ok(names)
     }
 }

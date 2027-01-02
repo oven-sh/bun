@@ -594,7 +594,7 @@ describe.concurrent("WriteStream with a custom _write()", () => {
     expect(await run(script)).toEqual({ stdout: "[a]bcd", log: ["a ok", "b ok", "d ok"], exitCode: 0 });
   });
 
-  it.each(["undefined", "tty.WriteStream.prototype._writev"])(
+  it.each(["undefined", "tty.WriteStream.prototype._writev", "tty.WriteStream.prototype._writev.bind(stream)"])(
     "emits one 'drain' for a backlog when _writev is %s",
     async writev => {
       const script = `

@@ -161,7 +161,7 @@ function createLock(internalLock) {
 
 function convertLockError(error) {
   if (error?.message === locks.LOCK_STOLEN_ERROR) {
-    return $makeAbortError("The operation was aborted");
+    return new DOMException("The operation was aborted", "AbortError");
   }
   return error;
 }
@@ -247,7 +247,7 @@ class LockManager {
 
         const abortListener = () => {
           if (!lockGranted) {
-            reject(signal.reason || $makeAbortError("The operation was aborted"));
+            reject(signal.reason || new DOMException("The operation was aborted", "AbortError"));
           }
         };
 

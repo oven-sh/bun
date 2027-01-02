@@ -3,12 +3,14 @@
 #include <openssl/cipher.h>
 #include <optional>
 #include <span>
+#include <string_view>
 
 // The ciphers of OpenSSL that BoringSSL has no EVP_CIPHER for, made of the primitives that it does have.
 namespace Bun::CipherModes {
 
 struct Name {
-    const char* name;
+    // A literal, so data() ends with a NUL.
+    std::string_view name;
     const EVP_CIPHER* cipher;
 };
 std::span<const Name> names();

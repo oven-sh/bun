@@ -81,6 +81,17 @@ pub static HAS_PRELOAD: AtomicBool = AtomicBool::new(false);
 
 pub static ENTRY_URL: AtomicBool = AtomicBool::new(false);
 
+/// As `node`, without `--no-global-search-paths`.
+pub static GLOBAL_SEARCH_PATHS: AtomicBool = AtomicBool::new(false);
+
+/// As `node`, without `--no-experimental-detect-module`.
+pub static DETECT_MODULE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn detects_module() -> bool {
+    DETECT_MODULE.load(Ordering::Relaxed)
+}
+
 /// The executable was started as `node`. Set before the command line is parsed.
 #[unsafe(export_name = "Bun__pretendsToBeNode")]
 pub static PRETEND_TO_BE_NODE: AtomicBool = AtomicBool::new(false);

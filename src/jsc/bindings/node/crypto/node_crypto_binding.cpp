@@ -134,7 +134,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCiphers, (JSC::JSGlobalObject * lexicalGlobalObjec
     },
         &names);
     for (auto& item : CipherModes::names())
-        names.append(String::fromLatin1(item.name));
+        names.append(String::fromLatin1(item.name.data()));
     RELEASE_AND_RETURN(scope, toSortedArray(lexicalGlobalObject, names));
 }
 

@@ -1,5 +1,8 @@
-import { beforeEach, expect, test } from "bun:test";
-import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import { beforeEach, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import { symlinkSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 globalThis.importQueryFixtureOrder = [];
 const resolvedPath = require.resolve("./import-query-fixture.ts");
 const resolvedURL = Bun.pathToFileURL(resolvedPath).href;
@@ -248,4 +251,86 @@ test.each([
   for (const url of [`data:text/javascript,${text}`, `data:text/javascript,${encodeURIComponent(text)}`]) {
     expect({ ...(await import(url)) }).toEqual({ value });
   }
+});
+
+describe.concurrent("an absolute path from an importer without a directory", () => {
+  const dataURL = (text: string) => `data:text/javascript,${encodeURIComponent(text)}`;
+  const reexport = (path: string) => `export { default } from ${JSON.stringify(path)};`;
+
+  describe.each([
+    ["import in a data: module", (path: string) => import(dataURL(reexport(Bun.pathToFileURL(path).href)))],
+    [
+      "require() in a data: module",
+      (path: string) => import(dataURL(`export default require(${JSON.stringify(path)}).default;`)),
+    ],
+    [
+      "import in a blob: module",
+      (path: string) => {
+        const url = URL.createObjectURL(new Blob([reexport(path)], { type: "text/javascript" }));
+        return import(url).finally(() => URL.revokeObjectURL(url));
+      },
+    ],
+    ["Bun.resolveSync()", async (path: string) => import(Bun.resolveSync(path, "."))],
+  ])("%s", (label, load) => {
+    test("finds a file written after its directory was read", async () => {
+      using dir = tempDir("import-new-file", {});
+      for (const name of ["a.mjs", "b.mjs", "lib/c.mjs", "lib/d.mjs"]) {
+        await Bun.write(join(String(dir), name), `export default "${name}";`);
+        expect((await load(join(String(dir), name))).default).toBe(name);
+      }
+      const code = await load(join(String(dir), "missing.mjs")).catch(error => error.code);
+      expect(code).toBe(label.startsWith("require()") ? "MODULE_NOT_FOUND" : "ERR_MODULE_NOT_FOUND");
+    });
+  });
+
+  // Creating a symlink needs a privilege on Windows.
+  test.skipIf(isWindows)("follows a link in the working directory to its new target", async () => {
+    using dir = tempDir("import-new-target", { "a/a.mjs": "", "b/b.mjs": "" });
+    symlinkSync("a", join(String(dir), "link"));
+    const source = `const fs = require("fs");
+      for (const name of ["a", "b"]) {
+        fs.rmSync("link", { force: true });
+        fs.symlinkSync(name, "link");
+        const found = Bun.resolveSync(process.cwd() + "/link/" + name + ".mjs", "data:text/javascript,");
+        console.log(require("path").relative(process.cwd(), found));
+      }`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "a/a.mjs\nb/b.mjs\n", stderr: "", exitCode: 0 });
+  });
+});
+
+test("nothing is found in a directory with a NUL in its name", async () => {
+  using dir = tempDir("import-nul-directory", {});
+  const source = `const { join } = require("path"), nul = join(process.cwd(), "a\\0b");
+    for (const args of [[join(nul, "c.js"), "."], [join(nul, "c.js"), process.cwd()], ["missing", nul]])
+      try { Bun.resolveSync(...args); } catch (error) { console.log(error.code); }`;
+  const cmd = [bunExe(), "--no-install", "-e", source];
+  await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ERR_MODULE_NOT_FOUND\n".repeat(3), stderr: "", exitCode: 0 });
+});
+
+test.each(["?from=/a/b", "?from=/../../a", "#/a/b"])("a module imported with %s finds its imports", async suffix => {
+  using dir = tempDir("import-query-slash", {
+    "lib/a.mjs": `import b from "./b.cjs"; import p from "p"; export default b + p;`,
+    "lib/a.cjs": `module.exports = require("./b.cjs") + require("p");`,
+    "lib/b.cjs": `module.exports = "b";`,
+    "lib/node_modules/p/index.js": `module.exports = "p";`,
+    "node_modules/p/index.js": `module.exports = "outer";`,
+  });
+  for (const file of ["lib/a.mjs", "lib/a.cjs"]) {
+    expect((await import(Bun.pathToFileURL(join(String(dir), file)).href + suffix)).default).toBe("bp");
+  }
+});
+
+// Windows allows no "?" in a name.
+test.skipIf(isWindows)("a question mark in the name of the importer's folder starts no query", () => {
+  using dir = tempDir("import-query-folder", { "a": "", "c.js": "", "a?b/c.js": "" });
+  expect(createRequire(join(String(dir), "a?b/main.js")).resolve("./c.js")).toBe(join(String(dir), "a?b/c.js"));
+});
+
+test.skipIf(isWindows)("a question mark in the name of a missing folder starts no query", () => {
+  using dir = tempDir("import-query-missing", { "c.js": "", "lib/c.js": "" });
+  expect(createRequire(join(String(dir), "lib/a?b/main.js")).resolve("../c.js")).toBe(join(String(dir), "lib/c.js"));
 });

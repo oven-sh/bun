@@ -2603,6 +2603,18 @@ pub mod formatter {
 
     const INDENTATION_BUF: [u8; 64] = [b' '; 64];
 
+    /// The last index of the run of holes at `index`, if that is too long to print. Otherwise `index`.
+    fn end_of_long_gap(list: JSValue, index: usize, length: u64) -> usize {
+        const MAX_PRINTED_HOLES: usize = 100;
+        let next = list.next_present_index(index as u32);
+        let end = next.map_or(length, |next| length.min(next.into())) as usize;
+        if end - index > MAX_PRINTED_HOLES {
+            end - 1
+        } else {
+            index
+        }
+    }
+
     /// Free-function indent writer for callsites where a `WrappedWriter`
     /// already holds `&mut self.estimated_line_length`, which would otherwise
     /// conflict with the `&self` borrow `Formatter::write_indent` takes.
@@ -4108,7 +4120,7 @@ pub mod formatter {
             value: JSValue,
             js_type: jsc::JSType,
         ) -> JsResult<()> {
-            let len = value.get_length(self.global_this)?;
+            let len = value.get_length(self.global_this)?.min(u32::MAX.into());
             if len != 0 && self.depth > self.max_depth {
                 self.print_depth_exceeded_marker::<C>(writer_, "Array");
                 return Ok(());
@@ -4192,19 +4204,12 @@ pub mod formatter {
                         if empty_start.is_none() {
                             empty_start = Some(i);
                         }
-                        if js_type.is_array() {
-                            // Skip the whole run of holes at once: probing each
-                            // index is O(length), and a sparse array's length
-                            // can be 2^32 - 1 with no elements at all.
-                            match value.next_present_index(i + 1) {
-                                Some(next) if (next as u64) < len => i = next,
-                                _ => break,
-                            }
-                        } else {
-                            // Arguments objects store their elements outside
-                            // the butterfly; their length is small, so probe
-                            // each index like before.
-                            i += 1;
+                        // Skip the whole run of holes at once: probing each
+                        // index is O(length), and a sparse array's length
+                        // can be 2^32 - 1 with no elements at all.
+                        match value.next_present_index(i + 1) {
+                            Some(next) if (next as u64) < len => i = next,
+                            _ => break,
                         }
                         continue;
                     }
@@ -5026,7 +5031,9 @@ pub mod formatter {
                                             .expect("unreachable");
                                     }
                                     Tag::Array => {
-                                        let length = children.get_length(self.global_this)?;
+                                        let length = children
+                                            .get_length(self.global_this)?
+                                            .min(u32::MAX.into());
                                         if length == 0 {
                                             break 'print_children;
                                         }
@@ -5038,10 +5045,16 @@ pub mod formatter {
 
                                             let mut j: usize = 0;
                                             while (j as u64) < length {
-                                                let child = children.get_index(
-                                                    self.global_this,
-                                                    u32::try_from(j).expect("int cast"),
-                                                )?;
+                                                let index = u32::try_from(j).expect("int cast");
+                                                let child =
+                                                    children.get_index(global_this, index)?;
+                                                if child.is_undefined()
+                                                    && children
+                                                        .get_direct_index(global_this, index)?
+                                                        .is_empty()
+                                                {
+                                                    j = end_of_long_gap(children, j, length);
+                                                }
                                                 if writer.failed {
                                                     self.failed = true;
                                                 }

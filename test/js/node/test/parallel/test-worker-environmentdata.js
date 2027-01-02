@@ -9,9 +9,7 @@ const {
   threadId,
 } = require('worker_threads');
 
-// BUN: internal/worker (--expose-internals) is not available; assignEnvironmentData
-// is exercised indirectly (it is a no-op setup helper for this test's keys).
-// const { assignEnvironmentData } = require('internal/worker');
+const { assignEnvironmentData } = require('internal/worker');
 
 const assert = require('assert');
 
@@ -28,7 +26,7 @@ if (!process.env.HAS_STARTED_WORKER) {
   assert.strictEqual(getEnvironmentData('foo'), 'bar');
   assert.deepStrictEqual(getEnvironmentData('hello'), { value: 'world' });
   assert.strictEqual(getEnvironmentData(1), undefined);
-  // BUN: skipped (internal): assignEnvironmentData(undefined); // It won't setup any key.
+  assignEnvironmentData(undefined); // It won't setup any key.
   assert.strictEqual(getEnvironmentData(undefined), undefined);
 
   // Recurse to make sure the environment data is inherited

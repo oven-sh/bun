@@ -15,6 +15,7 @@
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/JSCast.h>
 #include <JavaScriptCore/MarkedSpaceInlines.h>
+#include <JavaScriptCore/PreventCollectionScope.h>
 #include <JavaScriptCore/SubspaceInlines.h>
 
 #include "BunClientData.h"
@@ -48,16 +49,64 @@ namespace Bun {
 
 using namespace WebCore;
 
-void invalidateLiveDateInstanceCaches(JSC::VM& vm)
+template<typename Cell>
+static void forEachLiveCellIn(JSC::Subspace& space, NOESCAPE const auto& function)
 {
     // HeapIterationScope stops every allocator, and resuming one leaves the address of its next cell on the stack.
-    auto& space = vm.heap.dateInstanceSpace;
     space.forEachDirectory([](JSC::BlockDirectory& directory) { directory.stopAllocating(); });
-    space.forEachLiveCell([](JSC::HeapCell* cell, JSC::HeapCell::Kind) -> IterationStatus {
-        static_cast<JSC::DateInstance*>(static_cast<JSC::JSCell*>(cell))->invalidateCachedLocalGregorianDateTime();
+    space.forEachLiveCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) -> IterationStatus {
+        function(*static_cast<Cell*>(static_cast<JSC::JSCell*>(cell)));
         return IterationStatus::Continue;
     });
     space.forEachDirectory([](JSC::BlockDirectory& directory) { directory.resumeAllocating(); });
+}
+
+void invalidateLiveDateInstanceCaches(JSC::VM& vm)
+{
+    forEachLiveCellIn<JSC::DateInstance>(vm.heap.dateInstanceSpace, [](auto& date) { date.invalidateCachedLocalGregorianDateTime(); });
+}
+
+// What toLocaleString() and its siblings use without arguments. Each keeps the time zone of its first use.
+static constexpr std::array defaultDateFormats { &JSGlobalObject::m_defaultDateTimeFormat, &JSGlobalObject::m_defaultDateFormat, &JSGlobalObject::m_defaultTimeFormat };
+
+// An unused LazyProperty holds only its initializer, which is the same in every realm.
+static auto& unusedDefaultDateFormats()
+{
+    static std::array<LazyProperty<JSGlobalObject, IntlDateTimeFormat>, defaultDateFormats.size()> formats;
+    return formats;
+}
+
+void rememberUnusedDefaultDateFormats(JSGlobalObject& newRealm)
+{
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        for (size_t i = 0; i < defaultDateFormats.size(); i++)
+            unusedDefaultDateFormats()[i] = newRealm.*defaultDateFormats[i];
+    });
+}
+
+static void resetDefaultDateFormats(JSC::VM& vm)
+{
+    auto forEachUsedFormat = [&](const auto& function) {
+        auto& spaces = WebCore::clientData(vm)->heapData().subspaces();
+        for (auto* space : { spaces.m_subspaceForWorkerGlobalScope, spaces.m_subspaceForNodeVMGlobalObject, spaces.m_subspaceForBakeGlobalScope }) {
+            if (!space)
+                continue;
+            forEachLiveCellIn<JSGlobalObject>(*space, [&](auto& realm) {
+                for (size_t i = 0; i < defaultDateFormats.size(); i++) {
+                    if (auto& format = realm.*defaultDateFormats[i]; format.isInitialized())
+                        function(format, unusedDefaultDateFormats()[i]);
+                }
+            });
+        }
+    };
+    bool isAnyUsed = false;
+    forEachUsedFormat([&](auto&, auto&) { isAnyUsed = true; });
+    if (!isAnyUsed)
+        return;
+    // LazyProperty::visit() tests the tag and then loads the pointer again.
+    PreventCollectionScope preventCollection(vm.heap);
+    forEachUsedFormat([](auto& format, auto& unused) { format = unused; });
 }
 
 void resetDateCachesAfterTimeZoneChange(JSC::VM& vm)
@@ -67,6 +116,7 @@ void resetDateCachesAfterTimeZoneChange(JSC::VM& vm)
     WTF::timeZoneDidChange();
     vm.dateCache.clearForTimeZoneChange();
     invalidateLiveDateInstanceCaches(vm);
+    resetDefaultDateFormats(vm);
 }
 
 const JSC::ClassInfo JSEnvironmentVariableMap::s_info = { "ProcessEnv"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSEnvironmentVariableMap) };
@@ -733,7 +783,9 @@ static void applyTZFromString(JSGlobalObject* globalObject, const String& value)
 {
     if (!shouldApplyTZSideEffect(globalObject))
         return;
-    if (value.length() < 32 && callRemovable<RemovableFeature::Date, RemovedFeatureStub::ReturnDefault, WTF::setTimeZoneOverride>(value))
+    // POSIX allows a colon before the name. The longest name is America/Argentina/ComodRivadavia.
+    String name = value.startsWith(':') ? value.substring(1) : value;
+    if (name.length() <= 32 && callRemovable<RemovableFeature::Date, RemovedFeatureStub::ReturnDefault, WTF::setTimeZoneOverride>(name))
         resetDateCachesAfterTimeZoneChange(JSC::getVM(globalObject));
 }
 extern "C" void Bun__VM__restoreTestTimeZone(void* bunVM);

@@ -27,6 +27,17 @@ pub(crate) fn has_drive<U: CodeUnit>(path: &[U]) -> bool {
     byte_at(path, 1) == COLON && path[0].to_u8_saturating().is_ascii_alphabetic()
 }
 
+/// `CON:`, `COM1:` and the like: <https://github.com/nodejs/node/blob/v26.12.1/lib/path.js#L73-L84>
+#[inline(always)]
+fn has_reserved_device<U: CodeUnit>(path: &[U]) -> bool {
+    let name = || [0, 1, 2].map(|at| byte_at(path, at).to_ascii_uppercase());
+    match (byte_at(path, 3), byte_at(path, 4)) {
+        (COLON, _) => matches!(&name(), b"CON" | b"PRN" | b"AUX" | b"NUL"),
+        (b'1'..=b'9' | 0xb9 | 0xb2 | 0xb3, COLON) => matches!(&name(), b"COM" | b"LPT"),
+        _ => false,
+    }
+}
+
 #[inline(always)]
 fn drive_len<U: CodeUnit>(path: &[U]) -> usize {
     if has_drive(path) { DRIVE_LEN } else { 0 }
@@ -181,7 +192,7 @@ pub fn normalize<'s, U: CodeUnit>(path: &[U], scratch: &'s mut Scratch) -> Resul
     let mut buffer = scratch.buffer(path.len() + PADDING)?;
     buffer.unfilled().append(&DOT_PREFIX.map(U::from_u8));
     buffer.unfilled().append(path);
-    let normalized = Padded::close(buffer).normalize();
+    let normalized = Padded::close(buffer).normalize_with(has_reserved_device(path));
     Ok(if normalized == path {
         Output::Arg(0)
     } else {
@@ -211,9 +222,14 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
         &self.0[Self::START..self.0.len() - 1]
     }
 
+    #[inline(always)]
+    pub(crate) fn normalize(self) -> &'s [U] {
+        self.normalize_with(false)
+    }
+
     /// <https://github.com/nodejs/node/blob/v26.12.1/lib/path.js#L350-L481>
     #[inline(never)]
-    pub(crate) fn normalize(self) -> &'s [U] {
+    fn normalize_with(self, prefixes_reserved_device: bool) -> &'s [U] {
         let padded = self.0;
         let end = padded.len() - 1;
         let path = &mut padded[Self::START..end];
@@ -272,7 +288,10 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
             padded[written] = backslash;
             written += 1;
         }
-        if !has_root && needs_dot_prefix(&padded[Self::START..written], had_colon_at_segment_end) {
+        if !has_root
+            && (needs_dot_prefix(&padded[Self::START..written], had_colon_at_segment_end)
+                || (prefixes_reserved_device && has_reserved_device(&padded[Self::START..written])))
+        {
             start = 0;
             padded[..Self::START].copy_from_slice(&DOT_PREFIX.map(U::from_u8));
         }
@@ -716,6 +735,30 @@ pub(crate) fn relative_latin1(from: &[u8], to: &[u8]) -> Relative {
     relative_ignoring_case(from, to)
 }
 
+/// Node's `toLowerCase()`, limited to the pairs in NTFS's `$UpCase`. Windows keeps the others apart, such as "k" and U+212A.
+#[cold]
+#[inline(never)]
+fn fold_case(unit: u16) -> u16 {
+    match unit {
+        0x130 | 0x1C5 | 0x1C8 | 0x1CB | 0x1F2 | 0x37F | 0x3F4 | 0x1E9E | 0x2C2F | 0x2C70
+        | 0x2C7E | 0x2C7F | 0xA660 => unit,
+        0xC0..=0xD6 | 0xD8..=0xDE | 0x391..=0x3A1 | 0x3A3..=0x3AB | 0x410..=0x42F => unit + 0x20,
+        0x100..=0x38F
+        | 0x3CF..=0x40F
+        | 0x460..=0x522
+        | 0x531..=0x556
+        | 0x10A0..=0x10C5
+        | 0x1E00..=0x1FFC
+        | 0x2132..=0x2CE2
+        | 0xA640..=0xA696
+        | 0xA722..=0xA78B
+        | 0xFF21..=0xFF3A => char::from_u32(unit.into())
+            .and_then(|it| it.to_lowercase().next())
+            .map_or(unit, |it| it as u16),
+        _ => unit,
+    }
+}
+
 #[inline(always)]
 fn relative_ignoring_case<U: CodeUnit>(from: &[U], to: &[U]) -> Relative {
     relative_units(from, to, |from, to| {
@@ -724,8 +767,12 @@ fn relative_ignoring_case<U: CodeUnit>(from: &[U], to: &[U]) -> Relative {
             common += scan::common_prefix_length(&from[common..], &to[common..]);
             let pairs = from[common..].iter().zip(&to[common..]);
             let differing_in_case = pairs.take_while(|&(&a, &b)| {
-                let (a, b) = (a.to_u8_saturating(), b.to_u8_saturating());
-                a != b && a.eq_ignore_ascii_case(&b)
+                let (a, b): (u16, u16) = (a.into(), b.into());
+                if (a | b) < 0x80 {
+                    a != b && (a as u8).eq_ignore_ascii_case(&(b as u8))
+                } else {
+                    a != b && fold_case(a) == fold_case(b)
+                }
             });
             match differing_in_case.count() {
                 0 => return common,

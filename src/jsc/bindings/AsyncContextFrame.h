@@ -5,7 +5,7 @@
 #include <JavaScriptCore/CallData.h>
 #include <wtf/Noncopyable.h>
 
-class AsyncContextFrame : public JSC::JSNonFinalObject {
+class AsyncContextFrame final : public JSC::JSNonFinalObject {
 public:
     using Base = JSC::JSNonFinalObject;
     static constexpr unsigned StructureFlags = Base::StructureFlags;

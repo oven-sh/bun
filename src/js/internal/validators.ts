@@ -4,14 +4,22 @@ const RegExpPrototypeExec = RegExp.prototype.exec;
 const ArrayIsArray = Array.isArray;
 const StringPrototypeIncludes = String.prototype.includes;
 
-const tokenRegExp = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
+// 0x21 to 0x7e, with a space for each character that a token cannot have.
+const tokenCharacters =
+  "! #$%&'  *+ -. 0123456789       ABCDEFGHIJKLMNOPQRSTUVWXYZ   ^_`abcdefghijklmnopqrstuvwxyz | ~";
 /**
  * Verifies that the given val is a valid HTTP token
  * per the rules defined in RFC 7230
  * See https://tools.ietf.org/html/rfc7230#section-3.2.6
  */
 function checkIsHttpToken(val: string): boolean {
-  return RegExpPrototypeExec.$call(tokenRegExp, val) !== null;
+  const text = `${val}`;
+  const length = text.length;
+  for (let i = 0; i < length; i++) {
+    const code = text.$charCodeAt(i);
+    if (code < 0x21 || code > 0x7e || tokenCharacters.$charCodeAt(code - 0x21) !== code) return false;
+  }
+  return length !== 0;
 }
 
 /*
@@ -87,7 +95,10 @@ function validateStringWithoutNullBytes(value: unknown, name: string): void {
 
 function validateStringArray(value: string[], name: string): void {
   if (!$isArray(value)) throw $ERR_INVALID_ARG_TYPE(name, "Array", value);
-  for (let i = 0; i < value.length; i++) validateString(value[i], `${name}[${i}]`);
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    if (typeof item !== "string") validateString(item, `${name}[${i}]`);
+  }
 }
 
 function validateFunction(value: unknown, name: string): void {

@@ -1,14 +1,14 @@
 // What the compiler reads in place of src/js/internal/stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5b3c7ace5d3d9cbb6f1fa8287ed9fd58b271b7bf73166f5d8bbc8c1ef5779b01.
+// Written against that file with the SHA-256 643948c91f2c417378fbf5cda1f0ded7bff76783408c26f70e5b7d56981ac07b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
 
-const ObjectKeys = Object.keys;
 const ObjectDefineProperty = Object.defineProperty;
 
 const customPromisify = Symbol.for("nodejs.util.promisify.custom");
-const { streamReturningOperators, promiseReturningOperators } = require("internal/streams/operators");
+// Loaded now, so that it takes the built-in functions it uses before a program can replace them.
+require("internal/streams/operators");
 const compose = require("internal/streams/compose");
 const { setDefaultHighWaterMark, getDefaultHighWaterMark } = require("internal/streams/state");
 const { pipeline } = require("internal/streams/pipeline");
@@ -25,47 +25,6 @@ Stream.isReadable = utils.isReadable;
 Stream.isWritable = utils.isWritable;
 
 Stream.Readable = require("internal/streams/readable");
-const streamKeys = ObjectKeys(streamReturningOperators);
-for (let i = 0; i < streamKeys.length; i++) {
-  const key = streamKeys[i];
-  const op: (this: $Node.Readable, ...args: any[]) => AsyncIterable<unknown> = streamReturningOperators[key];
-  // The name that both functions `fn` of this file have in what `bun run` evaluates, until the line below gives each its own.
-  const fn2 = function (this: $Node.Readable, ...args: unknown[]) {
-    if (new.target) {
-      throw $ERR_ILLEGAL_CONSTRUCTOR();
-    }
-    return Stream.Readable.from(op.$apply(this, args));
-  };
-  ObjectDefineProperty(fn2, "name", { __proto__: null, value: op.name });
-  ObjectDefineProperty(fn2, "length", { __proto__: null, value: op.length });
-  ObjectDefineProperty(Stream.Readable.prototype, key, {
-    __proto__: null,
-    value: fn2,
-    enumerable: false,
-    configurable: true,
-    writable: true,
-  });
-}
-const promiseKeys = ObjectKeys(promiseReturningOperators);
-for (let i = 0; i < promiseKeys.length; i++) {
-  const key = promiseKeys[i];
-  const op: (this: $Node.Readable, ...args: any[]) => Promise<unknown> = promiseReturningOperators[key];
-  const fn2 = function (this: $Node.Readable, ...args: unknown[]) {
-    if (new.target) {
-      throw $ERR_ILLEGAL_CONSTRUCTOR();
-    }
-    return Promise.$resolve().then(() => op.$apply(this, args));
-  };
-  ObjectDefineProperty(fn2, "name", { __proto__: null, value: op.name });
-  ObjectDefineProperty(fn2, "length", { __proto__: null, value: op.length });
-  ObjectDefineProperty(Stream.Readable.prototype, key, {
-    __proto__: null,
-    value: fn2,
-    enumerable: false,
-    configurable: true,
-    writable: true,
-  });
-}
 Stream.Writable = require("internal/streams/writable");
 Stream.Duplex = require("internal/streams/duplex");
 Stream.Transform = require("internal/streams/transform");

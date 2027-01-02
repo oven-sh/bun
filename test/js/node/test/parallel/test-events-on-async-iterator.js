@@ -3,7 +3,11 @@
 
 const common = require('../common');
 const assert = require('assert');
-const { on, EventEmitter, listenerCount } = require('events');
+const { on, EventEmitter } = require('events');
+const {
+  NodeEventTarget,
+  kEvents
+} = require('internal/event_target');
 
 async function basic() {
   const ee = new EventEmitter();
@@ -40,7 +44,7 @@ async function invalidArgType() {
 
   const ee = new EventEmitter();
 
-  [1, 'hi', null, false, () => {}, Symbol(), 1n].map((options) => {
+  [1, 'hi', null, false, () => {}, Symbol(), 1n].forEach((options) => {
     return assert.throws(() => on(ee, 'foo', options), common.expectsError({
       code: 'ERR_INVALID_ARG_TYPE',
       name: 'TypeError',
@@ -200,6 +204,8 @@ async function iterableThrow() {
     // No argument
     iterable.throw();
   }, {
+    message: 'The "EventEmitter.AsyncIterator" property must be' +
+    ' an instance of Error. Received undefined',
     name: 'TypeError',
   });
 
@@ -241,21 +247,21 @@ async function errorListenerCount() {
   assert.strictEqual(et.listenerCount('error'), 1);
 }
 
-// async function nodeEventTarget() {
-//   const et = new NodeEventTarget();
-//   const tick = () => et.dispatchEvent(new Event('tick'));
-//   const interval = setInterval(tick, 0);
-//   let count = 0;
-//   for await (const [ event] of on(et, 'tick')) {
-//     count++;
-//     assert.strictEqual(event.type, 'tick');
-//     if (count >= 5) {
-//       break;
-//     }
-//   }
-//   assert.strictEqual(count, 5);
-//   clearInterval(interval);
-// }
+async function nodeEventTarget() {
+  const et = new NodeEventTarget();
+  const tick = () => et.dispatchEvent(new Event('tick'));
+  const interval = setInterval(tick, 0);
+  let count = 0;
+  for await (const [ event] of on(et, 'tick')) {
+    count++;
+    assert.strictEqual(event.type, 'tick');
+    if (count >= 5) {
+      break;
+    }
+  }
+  assert.strictEqual(count, 5);
+  clearInterval(interval);
+}
 
 async function abortableOnBefore() {
   const ee = new EventEmitter();
@@ -377,21 +383,21 @@ async function abortListenerRemovedAfterComplete() {
 
     // Return case
     const endedIterator = on(ee, 'foo', { signal: ac.signal });
-    assert.ok(listenerCount(ac.signal, 'abort') > 0);
+    assert.ok(ac.signal[kEvents].get('abort').size > 0);
     endedIterator.return();
-    assert.strictEqual(listenerCount(ac.signal, 'abort') ?? listenerCount(ac.signal), 0);
+    assert.strictEqual(ac.signal[kEvents].get('abort')?.size ?? ac.signal[kEvents].size, 0);
 
     // Throw case
     const throwIterator = on(ee, 'foo', { signal: ac.signal });
-    assert.ok(listenerCount(ac.signal, 'abort') > 0);
+    assert.ok(ac.signal[kEvents].get('abort').size > 0);
     throwIterator.throw(new Error());
-    assert.strictEqual(listenerCount(ac.signal, 'abort') ?? listenerCount(ac.signal), 0);
+    assert.strictEqual(ac.signal[kEvents].get('abort')?.size ?? ac.signal[kEvents].size, 0);
 
     // Abort case
     on(ee, 'foo', { signal: ac.signal });
-    assert.ok(listenerCount(ac.signal, 'abort') > 0);
+    assert.ok(ac.signal[kEvents].get('abort').size > 0);
     ac.abort(new Error());
-    assert.strictEqual(listenerCount(ac.signal, 'abort') ?? listenerCount(ac.signal), 0);
+    assert.strictEqual(ac.signal[kEvents].get('abort')?.size ?? ac.signal[kEvents].size, 0);
   } finally {
     clearInterval(i);
   }
@@ -409,7 +415,7 @@ async function run() {
     iterableThrow,
     eventTarget,
     errorListenerCount,
-    // nodeEventTarget,
+    nodeEventTarget,
     abortableOnBefore,
     abortableOnAfter,
     eventTargetAbortableOnBefore,

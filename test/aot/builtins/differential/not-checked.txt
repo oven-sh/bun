@@ -143,7 +143,6 @@ FrameworkFileSystemRouterPrototypeToJSON/0: no set of operands selects it
 HTMLBundlePrototypeIndex/0: no set of operands selects it
 ImportMetaResolve/0: it is not called: this realm does not have it
 ImportMetaResolveSync/0: it is not called: this realm does not have it
-MessagePortPrototypeClose/0: it is not called: node:worker_threads lays a function of its own over it, and this realm has that one
 MysqlBindingCreateConnection/0: it differs in parameters
 NativeBindgenBake_pluginsBindTsRestartProcess/0: the process ended or did not come back
 NativeBindgenBake_pluginsBindTsSetPages/0: it is not called: it changes how modules are loaded

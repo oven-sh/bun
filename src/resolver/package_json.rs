@@ -138,6 +138,18 @@ pub struct PackageJSON {
 
     pub(crate) exports: Option<ExportsMap>,
     pub(crate) imports: Option<ExportsMap>,
+
+    /// Set if it can stand in for a later parse of the same bytes with these options.
+    pub(crate) reusable_with: std::sync::OnceLock<Box<ParseOptions>>,
+}
+
+/// All that [`PackageJSON::parse`] depends on, apart from the file system and the package manager.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ParseOptions {
+    pub(crate) includes_dependencies: bool,
+    pub(crate) includes_scripts: bool,
+    pub(crate) main_fields: Box<[Box<[u8]>]>,
+    pub(crate) log_level: bun_ast::Level,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -398,6 +410,7 @@ impl PackageJSON {
             browser_map,
             exports,
             imports,
+            reusable_with: _,
         } = self;
         source.path.text == other.source.path.text
             && *source_contents == other.source_contents
@@ -524,6 +537,7 @@ impl PackageJSON {
             side_effects: SideEffects::Unspecified,
             exports: None,
             imports: None,
+            reusable_with: std::sync::OnceLock::new(),
         };
         // shadow as `&Source`; the owned value is reconstructed at the bottom.
         let json_source = &json_source;
@@ -918,7 +932,7 @@ impl PackageJSON {
 pub struct ExportsMap {
     pub(crate) root: Entry,
     /// The stack did not have room for all of it.
-    is_cut_off: bool,
+    pub(crate) is_cut_off: bool,
 }
 
 impl ExportsMap {

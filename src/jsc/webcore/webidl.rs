@@ -15,7 +15,8 @@ use crate::bindgen::{
 use crate::js_final_object::{OtherProperties, OwnProperty, StringFields};
 use crate::js_object::{Identifier, Writable};
 use crate::{
-    ErrorCode, JSArray, JSCompiledObject, JSFinalObject, JSObject, JSString, JsResult, MarkedList,
+    BuiltinName, ErrorCode, JSArray, JSCompiledObject, JSFinalObject, JSObject, JSString, JsResult,
+    MarkedList,
 };
 
 pub type Pair = (WTFString, WTFString);
@@ -49,6 +50,13 @@ pub fn try_push<T>(list: &mut BabyVec<T>, element: T) -> core::result::Result<()
 
 /// The first element, and the others.
 pub type Removed<T> = (Option<T>, Vec<T>);
+
+#[inline]
+pub fn size_of_text<'p>(pairs: impl Iterator<Item = &'p Pair>) -> usize {
+    pairs
+        .map(|it| it.0.byte_length() + it.1.byte_length())
+        .sum()
+}
 
 /// Of what is at `start` or after it.
 #[inline]
@@ -169,19 +177,44 @@ pub(super) fn for_each_in_sequence<'a>(
     })
 }
 
-/// As [`for_each_in_sequence`], once `sequence[Symbol.iterator]` has been read.
-pub(super) fn for_each_in_sequence_with<'a>(
+/// `createSequenceConverter` of Node's lib/internal/webidl.js, which does not close the iterator.
+pub(super) fn for_each_in_sequence_or<'a>(
     cx: &mut JsScope<'a>,
-    sequence: JsLocal<'a, JSObject>,
-    iterator_method: JsLocal<'a, Callable>,
+    sequence: JsLocal<'a>,
     element_size: usize,
-    mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
-) -> JsResult<()> {
+    error: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
+    each: &mut dyn FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
+) -> Result<'a, ()> {
     let mut room = Room::for_elements_of(element_size);
-    sequence.try_for_each_with(cx, iterator_method, |cx, element| {
-        each(cx, element).map_err(|error| error.into_js_error(cx.global()))?;
-        room.take(cx)
-    })
+    let array = sequence.downcast::<JSArray>();
+    if let Some(array) = array.filter(|it| it.is_iterated_unobservably()) {
+        let mut index = 0;
+        while index < array.length() {
+            let element = sequence.to_js().get_index(cx.global(), index)?;
+            let element = JsLocal::new(&cx.heap, element);
+            each(cx, element)?;
+            room.take(cx)?;
+            index += 1;
+        }
+        return Ok(());
+    }
+    let missing = |cx: &JsScope<'a>| error(&cx.heap);
+    let iterable = sequence.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
+    let method = iterable.get(cx, BuiltinName::iterator)?.as_callable();
+    let method = method.ok_or_else(|| missing(cx))?;
+    let iterator = method.call_in_loop(cx, iterable, [])?;
+    let iterator = iterator.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
+    let next = iterator.get(cx, BuiltinName::next)?.as_callable();
+    let next = next.ok_or_else(|| missing(cx))?;
+    loop {
+        let result = next.call_in_loop(cx, iterator, [])?.downcast::<JSObject>();
+        let result = result.ok_or_else(|| missing(cx))?;
+        let Some(element) = result.value_of_iterator_result(cx)? else {
+            return Ok(());
+        };
+        each(cx, element)?;
+        room.take(cx)?;
+    }
 }
 
 fn convert_pair<'a>(
@@ -205,8 +238,10 @@ fn convert_pair<'a>(
         room.take(cx)
     };
     let (object, is_query) = (item.downcast::<JSObject>(), string_type == StringType::Usv);
+    let is_plain_array =
+        || (item.downcast::<JSArray>()).is_some_and(|it| it.is_iterated_unobservably());
     match object {
-        Some(object) if is_query => {
+        Some(object) if is_query && !is_plain_array() => {
             if let Some(method) = object.iterator_property(cx)?.and_then(JsLocal::as_callable) {
                 object.try_for_each_with(cx, method, each)?;
             }

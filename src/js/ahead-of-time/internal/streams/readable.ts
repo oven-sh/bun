@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8dadfa0d5d5e47097610a35b57c0a4995fbe3581c552ab126d6f987b7ecd324f.
+// Written against that file with the SHA-256 1c38f6a00d48798635c3548379841f182f683948372862a02eaf6fd4d564b39f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -32,6 +32,7 @@ const isStandardOutputStream: (value: unknown) => boolean | undefined = $newCppF
   1,
 );
 
+const ObjectDefineProperty = Object.defineProperty;
 const ObjectDefineProperties = Object.defineProperties;
 const SymbolAsyncDispose = Symbol.asyncDispose;
 const NumberIsNaN = Number.isNaN;
@@ -40,6 +41,7 @@ const NumberParseInt = Number.parseInt as (value: unknown, radix?: number) => nu
 const ArrayPrototypeIndexOf = Array.prototype.indexOf;
 const ObjectKeys = Object.keys;
 const SymbolAsyncIterator = Symbol.asyncIterator;
+const kMaxBufferIndex = 1024;
 const TypedArrayPrototypeSet = Uint8Array.prototype.set;
 
 const { errorOrDestroy } = destroyImpl;
@@ -376,13 +378,34 @@ const pushingMethod = (Readable.prototype.push = function (this: $Node.Readable,
 
   const state: ReadableState =
     IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable) ? this._readableState : this._readableState;
-  return (state[kState] & Flag.ObjectMode) === 0
-    ? readableAddChunkPushByteMode(this, state, chunk, encoding)
-    : readableAddChunkPushObjectMode(this, state, chunk, encoding);
+  return push(this, state, chunk, encoding);
 });
 
 function push(stream: $Node.Readable, state: ReadableState, chunk, encoding): boolean {
-  return (state[kState] & Flag.ObjectMode) === 0
+  const bits = state[kState];
+  // From inside _read(), with nothing to emit or to schedule, a Buffer is only queued.
+  if (
+    (bits &
+      (Flag.Sync |
+        Flag.ReadingMore |
+        Flag.NeedReadable |
+        Flag.ObjectMode |
+        Flag.Decoder |
+        Flag.Ended |
+        Flag.Destroyed |
+        Flag.Errored)) ===
+      (Flag.Sync | Flag.ReadingMore) &&
+    chunk instanceof Buffer
+  ) {
+    const { length } = chunk;
+    if (length > 0) {
+      state[kState] = bits & ~Flag.Reading;
+      state.length += length;
+      state.buffer.push(chunk);
+      return state.length < state.highWaterMark;
+    }
+  }
+  return (bits & Flag.ObjectMode) === 0
     ? readableAddChunkPushByteMode(stream, state, chunk, encoding)
     : readableAddChunkPushObjectMode(stream, state, chunk, encoding);
 }
@@ -830,6 +853,55 @@ const finishRead = IS_COMPILED_AHEAD_OF_TIME
   : undefined;
 
 function read(this: $Node.Readable, state: ReadableState, n: number) {
+  // readFirstChunk() of the other text. In the steady state of pipe(), 'data' and `for await`, a whole chunk is waiting.
+  if (n !== n && state.length > 0 && (state[kState] & (Flag.Decoder | Flag.Ended)) === 0) {
+    const bits = (state[kState] &= ~(Flag.EmittedReadable | Flag.EofReadablePending));
+    const objectMode = bits & Flag.ObjectMode;
+    const amount = objectMode !== 0 ? 1 : firstChunkLength(state);
+
+    const doRead =
+      (bits & (Flag.Reading | Flag.Destroyed | Flag.Errored | Flag.Constructed)) === Flag.Constructed &&
+      ((bits & Flag.NeedReadable) !== 0 || state.length - amount < state.highWaterMark);
+    if (doRead) {
+      state[kState] = bits | Flag.Reading | Flag.Sync;
+      try {
+        this._read(state.highWaterMark);
+      } catch (err) {
+        errorOrDestroy(this, err as Error);
+      }
+      state[kState] &= ~Flag.Sync;
+    }
+
+    const { buffer, bufferIndex, length } = state;
+    // _read() may have done anything to the stream.
+    if (
+      amount > 0 &&
+      amount < length &&
+      bufferIndex + 1 < buffer.length &&
+      bufferIndex < kMaxBufferIndex &&
+      (state[kState] & (Flag.ObjectMode | Flag.Decoder | Flag.MultiAwaitDrain)) === objectMode
+    ) {
+      const chunk = buffer[bufferIndex];
+      if (objectMode !== 0 || chunk.length === amount) {
+        buffer[bufferIndex] = null;
+        state.bufferIndex = bufferIndex + 1;
+        state.length = length - amount;
+        state.awaitDrainWriters = null;
+        if (chunk !== null && (state[kState] & (Flag.ErrorEmitted | Flag.CloseEmitted)) === 0) {
+          state[kState] |= Flag.DataEmitted;
+          emitData(this, chunk);
+        }
+        return chunk;
+      }
+    }
+    return finishRead!(
+      this,
+      state,
+      NaN,
+      doRead && (state[kState] & Flag.Reading) === 0 ? howMuchToRead(NaN, state) : amount,
+    );
+  }
+
   if (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(Number, "isNaN") && internals.isPlainReadableState!(state)) {
     const held = state[kState];
     const length = state.length;
@@ -2085,7 +2157,7 @@ function advanceBuffer(state: ReadableState, idx: number, len: number): void {
   if (idx === len) {
     state.buffer.length = 0;
     state.bufferIndex = 0;
-  } else if (idx > 1024) {
+  } else if (idx > kMaxBufferIndex) {
     state.buffer.splice(0, idx);
     state.bufferIndex = 0;
   } else {
@@ -2265,6 +2337,46 @@ Readable.from = function (
 ) {
   return from(Readable as $Node.ReadableConstructor, iterable, opts);
 };
+
+// Node adds these in node:stream, which sockets, hashes and the stdio of workers and children do not load here.
+const operators: [name: string, length: number, returnsStream: boolean][] = [
+  ["drop", 1, true],
+  ["filter", 2, true],
+  ["flatMap", 2, true],
+  ["map", 2, true],
+  ["take", 1, true],
+  ["every", 1, false],
+  ["forEach", 2, false],
+  ["reduce", 3, false],
+  ["toArray", 1, false],
+  ["some", 1, false],
+  ["find", 2, false],
+];
+// Keep this a top-level loop, or the compiler loses the fast paths of test/aot/parallel/the-questions-of-the-library-say-yes.
+for (let i = 0; i < operators.length; i++) {
+  const { 0: name, 1: length, 2: returnsStream } = operators[i];
+  let op: ((this: $Node.Readable, ...args: any[]) => any) | undefined;
+  const fn = function (this: $Node.Readable, ...args: unknown[]) {
+    if (new.target) {
+      throw $ERR_ILLEGAL_CONSTRUCTOR();
+    }
+    if (returnsStream) {
+      op ??= require("internal/streams/operators").streamReturningOperators[name];
+      return (Stream.Readable ?? Readable).from(op!.$apply(this, args));
+    }
+    op ??= require("internal/streams/operators").promiseReturningOperators[name];
+    return Promise.$resolve().then(() => op!.$apply(this, args));
+  };
+  ObjectDefineProperty(fn, "name", { __proto__: null, value: name });
+  ObjectDefineProperty(fn, "length", { __proto__: null, value: length });
+  ObjectDefineProperty(Readable.prototype, name, {
+    __proto__: null,
+    value: fn,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
 
 // Lazy to avoid circular references
 Readable.fromWeb = function (readableStream, options?) {

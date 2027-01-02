@@ -10,6 +10,7 @@ const closeFd: (fd: number) => void = $bindgen("node_cluster_binding.bind.ts", "
 const isUnconnected: (fd: number) => boolean = $bindgen("node_cluster_binding.bind.ts", "isUnconnectedStream");
 const { UV_EACCES, UV_EBADF, UV_EINVAL, UV_ENAMETOOLONG, UV_ENOENT, UV_ENOTSUP } = process.binding("uv");
 const UV_TCP_REUSEPORT = 2;
+const { afterClose } = require("internal/handle_wrap");
 const { owner_symbol } = require("internal/async_hooks_tick").symbols;
 
 // libuv removes the file of a path that it bound when it closes the handle.
@@ -53,7 +54,7 @@ class SharedListener {
   close(callback?: () => void) {
     if (this.#server() !== undefined) this.#acceptor.handle.stop(false);
     this.#acceptor.isClosed = true;
-    if (typeof callback === "function") setImmediate(callback);
+    if (typeof callback === "function") afterClose(callback);
   }
 
   getsockname(out: object) {
@@ -81,9 +82,28 @@ class BoundHandle {
   port = -1;
   /** The handle of a listening `net.Server` that `fd` is a duplicate of. */
   listener: any = undefined;
+  #hasRef = true;
+  /** The server that listens on it. In Node this is the handle of that server. */
+  #server: any = undefined;
+
+  ref() {
+    this.#hasRef = true;
+    this.#server?.ref();
+  }
+
+  unref() {
+    this.#hasRef = false;
+    this.#server?.unref();
+  }
+
+  hasRef() {
+    return this.#hasRef;
+  }
 
   didListen(server: any) {
     this.fd = -1;
+    this.#server = server;
+    if (!this.#hasRef) server.unref();
     const { listener } = this;
     if (listener === undefined) return;
     this.listener = undefined;
@@ -100,9 +120,11 @@ class BoundHandle {
     if (process.platform === "win32") releasePipeName(this);
     this.fd = -1;
     this.path = undefined;
+    this.#server = undefined;
+    this.#hasRef = false;
     closeFd(fd);
     if (path !== undefined) unlinkBoundPath(path);
-    if (typeof callback === "function") setImmediate(callback);
+    if (typeof callback === "function") afterClose(callback);
   }
 }
 

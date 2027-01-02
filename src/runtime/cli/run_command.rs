@@ -1114,6 +1114,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let defines_ok = vm.transpiler.with_mut(|b| {
             Self::transpiler_configuration(ctx)(b);
             b.options.env.behavior = api::DotEnvBehavior::LoadAllWithoutInlining;
+            // Before the defines, which decide from it whether an unused `Symbol.for()` is dropped.
+            if cli::node_options::is_node() {
+                b.options.minify_syntax = false;
+            }
             b.configure_defines().is_ok()
         });
         if !defines_ok {
@@ -1121,7 +1125,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         }
         if cli::node_options::is_node() {
             vm.transpiler.with_mut(|b| {
-                b.options.minify_syntax = false;
                 if !cli::node_options::process().flag("--strip-types") {
                     (bun_core::node_module_flags::NO_STRIP_TYPES)
                         .store(true, ::core::sync::atomic::Ordering::Relaxed);
@@ -1593,7 +1596,8 @@ impl Run<'_> {
                 !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };
-        let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
+        let on_settled = crate::generated_bindgen::hw_exports::Bun__onEntryPointSettled;
+        let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry, on_settled));
         match loaded {
             None => {}
             Some(Ok(promise)) => {
@@ -2886,7 +2890,8 @@ impl RunCommand {
         ])));
         let href = bun_url::join(&base, &core::String::clone_utf8(target));
         let url = href.to_utf8();
-        if !url.starts_with(b"file:") {
+        let local: &[u8] = if cfg!(windows) { b"file:" } else { b"file:///" };
+        if !url.starts_with(local) || bun_resolver::node_error::refuses_encoded_separator(&url) {
             return Self::boot_and_handle_error(ctx, &url, None);
         }
         let path = bun_url::path_from_file_url(&href);
@@ -3101,6 +3106,10 @@ impl RunCommand {
             Output::println(format_args!("{}", cli::node_options::bash_completion()));
             Global::exit(0);
         }
+        if options.flag("--v8-options") {
+            cli::node_options::print_v8_options();
+            Global::exit(0);
+        }
 
         let first = ctx.positionals.first().map_or(&b""[..], |it| it);
         let has_file_arg = !first.is_empty() && first != b"-";
@@ -3136,6 +3145,9 @@ impl RunCommand {
             return Self::exec_vfs_load(ctx, source);
         }
         if !has_file_arg {
+            if first.is_empty() && !interactive {
+                cli::node_options::reject_unsupported_modes();
+            }
             if interactive || Output::is_stdin_tty() {
                 ctx.passthrough.splice(..0, ctx.positionals.drain(..));
                 return Self::exec_node_repl(ctx);

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "async_hooks";
 import { fakeLibraryTimers, setSocketOptions } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { afterEach, describe, expect, it, jest } from "bun:test";
@@ -308,6 +309,29 @@ it("should be able to grab the JSStreamSocket constructor", () => {
   //@ts-ignore
   expect(socket._handle._parentWrap.constructor).toBeFunction();
 });
+
+it("a JSStreamSocket reads in the async context that made it, and completes a write in that of the write", async () => {
+  const transport = new stream.PassThrough();
+  const wrap = (new tls.TLSSocket(transport) as any)._handle._parentWrap;
+  expect(wrap.stream).toBe(transport);
+
+  const storage = new AsyncLocalStorage();
+  const socket: net.Socket = storage.run("made", () => new wrap.constructor(new stream.PassThrough()));
+  const log: string[] = [];
+  socket.on("data", chunk => log.push(`${chunk} ${storage.getStore()}`));
+  await new Promise(setImmediate);
+  storage.run("wrote", () => socket.write("echo", () => log.push(`callback ${storage.getStore()}`)));
+  expect(() => socket.resetAndDestroy()).toThrow(expect.objectContaining({ code: "ERR_INVALID_HANDLE_TYPE" }));
+  await once(socket.end(), "close");
+  expect(log).toEqual(["echo made", "callback wrote"]);
+});
+
+it("setDefaultCACertificates() describes a missing argument as Node does", () => {
+  expect(() => (tls as any).setDefaultCACertificates()).toThrow(
+    'The "certs" argument must be an instance of Array. Received undefined',
+  );
+});
+
 // A TLS record that fails after the handshake is a fatal protocol error. Node
 // reports it as the socket's ERR_SSL_<REASON> 'error' and keeps the socket, so
 // a clean 'end' follows when the connection goes away. The cases that use

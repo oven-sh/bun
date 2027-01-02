@@ -528,6 +528,13 @@ EXPORTS
   ?IsMap@Value@v8@@QEBA_NXZ
   ?IsUint32@Value@v8@@QEBA_NXZ
   ?Uint32Value@Value@v8@@QEBA?AV?$Maybe@I@2@V?$Local@VContext@v8@@@2@@Z
+  ?GetCreationContextChecked@Object@v8@@QEAA?AV?$Local@VContext@v8@@@2@PEAVIsolate@2@@Z
+  ?Enter@Context@v8@@QEAAXXZ
+  ?Exit@Context@v8@@QEAAXXZ
+  ?HasBuffer@ArrayBufferView@v8@@QEBA_NXZ
+  ?IntegerValue@Value@v8@@QEBA?AV?$Maybe@_J@2@V?$Local@VContext@v8@@@2@@Z
+  ?IsArrayBufferView@Value@v8@@QEBA_NXZ
+  ?Value@Uint32@v8@@QEBAIXZ
   ?IsUndefined@Value@v8@@QEBA_NXZ
   ?IsNull@Value@v8@@QEBA_NXZ
   ?IsNullOrUndefined@Value@v8@@QEBA_NXZ

@@ -1,0 +1,9 @@
+{
+  "name": "eslint-tools",
+  "private": true,
+  "description": "What Node.js's test-eslint-* files and ../eslint-rules load, at the versions in its tools/eslint/package-lock.json.",
+  "dependencies": {
+    "eslint": "10.11.0",
+    "esutils": "2.0.3"
+  }
+}

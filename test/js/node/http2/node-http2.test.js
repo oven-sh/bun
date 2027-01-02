@@ -3178,6 +3178,24 @@ it("http2 request.close() validates input and manages stream state", async done 
   });
 });
 
+it("request() takes a :method in an array of one", async () => {
+  const server = http2.createServer((req, res) => res.end(req.method));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  try {
+    await once(client, "connect");
+    expect(() => client.request({ ":method": ["GET", "PUT"] })).toThrow(
+      'Header field ":method" must only have a single value',
+    );
+    const request = client.request({ ":method": ["PUT"] });
+    request.end();
+    expect((await request.toArray()).join("")).toBe("PUT");
+  } finally {
+    client.close();
+    server.close();
+  }
+});
+
 it("http2 client.setNextStreamID validates input", async () => {
   const server = http2.createServer();
 
@@ -10521,6 +10539,30 @@ it("session.socket is undefined after the session is destroyed", async () => {
     for (const proxy of proxies) {
       expect(() => proxy instanceof net.Socket).toThrow(expect.objectContaining({ code: "ERR_HTTP2_SOCKET_UNBOUND" }));
     }
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it.each([
+  ["localhost", 443, "https://localhost"],
+  ["LocalHost", 8443, "https://localhost:8443"],
+  // Node throws ERR_INVALID_URL.
+  ["no host", 443, "https://no host:443"],
+])("originSet has the serialized origin of %s, port %d, until a 421", async (servername, remotePort, origin) => {
+  const server = http2.createSecureServer(TLS_CERT);
+  server.on("stream", stream => stream.respond({ ":status": 421 }, { endStream: true }));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address();
+  const socket = tls.connect({ ...TLS_OPTIONS, port, host: "127.0.0.1", ALPNProtocols: ["h2"] });
+  const client = http2.connect(`https://localhost:${remotePort}`, { createConnection: () => socket });
+  try {
+    await once(client, "connect");
+    Object.defineProperties(socket, { servername: { value: servername }, remotePort: { value: remotePort } });
+    expect(client.originSet).toEqual([origin]);
+    await once(client.request(), "response");
+    expect(client.originSet).toEqual(servername === "no host" ? [origin] : []);
   } finally {
     client.destroy();
     server.close();

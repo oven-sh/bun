@@ -174,6 +174,10 @@ const FileHandle = {
   isFileHandle(value) {
     return value instanceof FileHandleImpl;
   },
+  // Async, so that a 'close' listener that throws can't cut a teardown short.
+  async close(handle: $Node.FileHandle) {
+    await handle.close();
+  },
 };
 
 const { drainableProtocol, kValidatedSource } = require("internal/streams/iter/types");
@@ -1418,7 +1422,7 @@ function configureOutbound(handle: StreamHandle, stream: QuicStream, body) {
     body[kFileLocked] = true;
     // Node attaches a FileHandle or a Blob natively, which drops it on a receive-only stream.
     if (isReceiveOnlyQuicStream(stream)) {
-      markPromiseAsHandled(body.close());
+      markPromiseAsHandled(FileHandle.close(body));
       return;
     }
     consumeAsyncSource(handle, stream, body.createReadStream());
@@ -2759,7 +2763,7 @@ class QuicStream {
     this.#handle = undefined;
     this[kDrain]?.();
     if (inner.fileHandle !== undefined) {
-      markPromiseAsHandled(inner.fileHandle.close());
+      markPromiseAsHandled(FileHandle.close(inner.fileHandle));
       inner.fileHandle = undefined;
     }
   }

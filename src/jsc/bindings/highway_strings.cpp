@@ -3134,7 +3134,20 @@ void highway_fill_with_skip_mask(
     size_t length, // Length of input/output
     bool skip_mask) // Whether to skip masking
 {
-    BUN_HWY_DISPATCH(FillWithSkipMaskImpl)(mask, mask_len, output, input, length, skip_mask);
+    // The kernel goes byte by byte after its last whole vector, which is all of a short frame.
+    size_t i = skip_mask ? length : length - length % 64;
+    if (i)
+        BUN_HWY_DISPATCH(FillWithSkipMaskImpl)(mask, mask_len, output, input, i, skip_mask);
+
+    uint32_t key;
+    std::memcpy(&key, mask, sizeof(key));
+    for (uint64_t word; length - i >= sizeof(word); i += sizeof(word)) {
+        std::memcpy(&word, input + i, sizeof(word));
+        word ^= uint64_t { key } << 32 | key;
+        std::memcpy(output + i, &word, sizeof(word));
+    }
+    for (; i < length; ++i)
+        output[i] = input[i] ^ mask[i % 4];
 }
 
 void highway_bswap16(uint8_t* data, size_t len)

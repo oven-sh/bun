@@ -55,8 +55,12 @@ function bindGlobalConsole(
   const withoutColors = { __proto__: null };
   console[symbols.kGetInspectOptions] = (fd: number) => (hasColors(fd) ? withColors : withoutColors);
   function hasColors(fd: number) {
-    if (readOption(Bun.env, "FORCE_COLOR") !== undefined) return Bun.enableANSIColors;
     const isTTY = isUntouchedStreamTTY(fd);
+    if (!isTTY && readOption(Bun.env, "FORCE_COLOR") !== undefined) {
+      if (isTTY === false || !readOption(fd === 1 ? console._stdout : console._stderr, "isTTY"))
+        return Bun.enableANSIColors;
+      return require("internal/tty").getColorDepth(process.env) > 2;
+    }
     if (isTTY !== undefined) return isTTY && require("internal/tty").getColorDepth(process.env) > 2;
     const stream = fd === 1 ? console._stdout : console._stderr;
     return readOption(stream, "isTTY") && (typeof stream.getColorDepth !== "function" || stream.getColorDepth() > 2);

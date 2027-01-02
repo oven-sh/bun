@@ -152,7 +152,12 @@ if (process.argv.length === 2 &&
   let flagsTriggerSpawn = false;
   for (const flag of flags) {
     if (flag === "--expose-internals" && process.versions.bun) {
-      // Bun accepts the flag but it does not expose internals, so install the
+      // The shim has only some of the modules, and is not in Workers. The variable implies the flag.
+      if (!process.execArgv.includes(flag) && !process.env.BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING) {
+        flagsTriggerSpawn = true;
+        break;
+      }
+      // The flag does not expose all that tests need, so install the
       // shim even in a re-spawned child that already has it in execArgv. Keep
       // scanning so a later --expose-gc on the same Flags line still applies.
       process.env.SKIP_FLAG_CHECK = "1";
@@ -178,6 +183,7 @@ if (process.argv.length === 2 &&
           if (options?.execution === 'async') return Promise.resolve();
         };
         require('v8').setFlagsFromString('--expose-gc'); // For workers and vm contexts.
+        if (flags.indexOf('--expose-internals') > flags.indexOf(flag)) continue;
         break;
       }
       if ((flag === "--expose-externalize-string" || flag === "--expose_externalize_string") && process.versions.bun) {

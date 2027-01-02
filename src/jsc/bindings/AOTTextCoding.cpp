@@ -4,6 +4,7 @@
 
 #include "BunString.h"
 #include "ConvertUTF8.h"
+#include "DecodedString.h"
 #include "GeneratedTextDecoder.h"
 #include "GeneratedTextEncoder.h"
 #include <JavaScriptCore/JSCInlines.h>
@@ -293,7 +294,7 @@ JSC_DEFINE_HOST_FUNCTION(AOT__TextDecoder__decode, (JSC::JSGlobalObject * global
         JSC::JSString* text = Bun::tryDecodeUTF8(JSC::getVM(globalObject), bytes, replacesInvalidBytes);
         JSC::ensureStillAliveHere(view);
         if (text)
-            return JSC::JSValue::encode(text);
+            return JSC::JSValue::encode(Bun::didDecodeString(JSC::getVM(globalObject), text));
     }
     return jsTextDecoderPrototypeFunction_decode(globalObject, callFrame);
 }

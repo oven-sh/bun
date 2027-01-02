@@ -276,3 +276,62 @@ console.log(JSON.stringify(originalColumns));`,
   expect(JSON.parse(stdout)).toEqual([0, 1, count - 1]);
   expect(exitCode).toBe(0);
 });
+
+test("SourceMap does not walk a list that is not an array without end", () => {
+  const stoppingRunaway = object =>
+    Object.defineProperty(object, 1000, {
+      get() {
+        throw new Error("read index 1000");
+      },
+    });
+  const lookUp = lists => {
+    const entry = new SourceMap({ sources: ["a.js"], names: ["x"], mappings: "AAAAA", ...lists }).findEntry(0, 0);
+    return [entry.originalSource, entry.name];
+  };
+  for (const list of [{}, { length: 2 ** 32 - 1 }, { length: "many" }, { length: -1 }].map(stoppingRunaway)) {
+    expect(lookUp({ sources: list })).toEqual([undefined, "x"]);
+    expect(lookUp({ names: list })).toEqual(["a.js", undefined]);
+  }
+  expect(lookUp({ sections: {} })).toEqual([undefined, undefined]);
+  expect(lookUp({ sources: 1n })).toEqual([undefined, "x"]);
+  expect(lookUp({ sources: { 0: "b.js", length: 1 } })).toEqual(["b.js", "x"]);
+  expect(lookUp({ sources: [undefined, "b.js"], mappings: "ACAAA" })).toEqual(["b.js", "x"]);
+});
+
+test("SourceMap reads every base64 digit, and any other character as a zero", () => {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const line = vlq => new SourceMap({ sources: ["a.js"], mappings: `AA${vlq}A;` }).findEntry(0, 0).originalLine;
+  // "g" is a zero that continues, so the digit behind it counts 16 times.
+  const lines = Array.from(alphabet, (digit, i) => line(`g${digit}${i < 32 ? "" : "B"}`));
+  expect(lines).toEqual(Array.from(alphabet, (_, i) => i * 16));
+  expect(Array.from("*-.:=@[_`{", other => line(`i${other}`))).toEqual(Array(10).fill(1));
+});
+
+test.each([
+  ["a Latin-1 character", "AA\u00e9C"],
+  ["a character whose low byte is a digit", "AA\u0143C"],
+  ["a character whose low byte is a separator", "A\u4e2c\u4e3bC"],
+  ["a lone surrogate", "AA\ud83dC"],
+  ["a surrogate pair", "A\u{1f600}C"],
+])("SourceMap reads %s as one zero for each code unit", (_, segment) => {
+  const map = new SourceMap({ sources: ["a.js"], mappings: `${segment},CACA;` });
+  expect([map.findEntry(0, 0), map.findEntry(0, 1)]).toEqual([
+    { generatedLine: 0, generatedColumn: 0, originalSource: "a.js", originalLine: 0, originalColumn: 1 },
+    { generatedLine: 0, generatedColumn: 1, originalSource: "a.js", originalLine: 1, originalColumn: 1 },
+  ]);
+});
+
+test.each([
+  ["in order", "AAAA,EACA,EACA;", [0, 1, 2]],
+  ["out of order at the start", "EAAA,FACA,IACA;", [1, 0, 2]],
+  ["out of order at the end", "AAAA,IACA,FACA;", [0, 2, 1]],
+  ["at the same column", "AAAA,EACA,AACA;", [0, 2, 2]],
+])("SourceMap finds segments that are %s", (_, mappings, lines) => {
+  const map = new SourceMap({ sources: ["a.js"], mappings });
+  expect([0, 2, 4].map(column => map.findEntry(0, column).originalLine)).toEqual(lines);
+});
+
+test("SourceMap reads a long run of the shortest segments", () => {
+  const map = new SourceMap({ sources: [], mappings: Buffer.alloc(2000, "C,").toString() + "C;" });
+  expect([1, 128, 129, 5000].map(column => map.findEntry(0, column).generatedColumn)).toEqual([1, 128, 129, 1001]);
+});

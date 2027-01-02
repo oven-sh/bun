@@ -231,6 +231,50 @@ describe.skipIf(isWindows).concurrent("locale variables in the environment", () 
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);
   });
+
+  async function runAsNode(script: string, vars: Record<string, string>) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      argv0: "node",
+      env: { ...bunEnv, LANG: undefined, LC_ALL: undefined, LC_MESSAGES: undefined, ...vars },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  test.each<[Record<string, string>, string]>([
+    [{ LANG: "de_DE.UTF-8" }, "de-DE"],
+    [{ LANG: "de_DE@euro" }, "de-DE"],
+    [{ LANG: "es_419" }, "es-419"],
+    [{ LANG: "zh-Hant-TW" }, "zh-Hant-TW"],
+    [{ LC_MESSAGES: "fil", LANG: "de" }, "fil"],
+    [{ LC_ALL: "fr_FR", LC_MESSAGES: "es", LANG: "de" }, "fr-FR"],
+    [{ LC_ALL: "", LANG: "de" }, "de"],
+    [{ LC_ALL: "C.UTF-8", LANG: "de" }, "en-US"],
+    [{ LC_NUMERIC: "de" }, "en-US"],
+    [{ LANG: "POSIX" }, "en-US"],
+    [{ LANG: "en_US_POSIX" }, "en-US"],
+    [{ LANG: "UTF-8" }, "en-US"],
+    [{ LANG: "abcdefghijkl" }, "en-US"],
+  ])("as node, %j is %s", async (vars, locale) => {
+    expect((await runAsNode(script, vars)).slice(1)).toEqual([-1, (1234.5).toLocaleString(locale), locale]);
+  });
+
+  test.each(["tr_TR.UTF-8", "az", "lt_LT"])("as node, the case of ASCII letters is the usual one in %s", async LANG => {
+    const script = `console.log(JSON.stringify(["ID".toLocaleLowerCase(), "id".toLocaleUpperCase()]))`;
+    expect(await runAsNode(script, { LANG })).toEqual(["id", "ID"]);
+  });
+
+  test("as node, the locale applies to sorting, navigator, contexts and workers", async () => {
+    const script = `
+      const locale = "Intl.NumberFormat().resolvedOptions().locale";
+      new (require("worker_threads").Worker)(\`require("worker_threads").parentPort.postMessage(\${locale})\`, { eval: true })
+        .on("message", inWorker => console.log(JSON.stringify(
+          ["\\xe4".localeCompare("z"), navigator.language, require("vm").runInNewContext(locale), inWorker])));`;
+    expect(await runAsNode(script, { LANG: "sv_SE.UTF-8" })).toEqual([1, "sv-SE", "sv-SE", "sv-SE"]);
+  });
 });
 
 // ---------------------------------------------------------------------------

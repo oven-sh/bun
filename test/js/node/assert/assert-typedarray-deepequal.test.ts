@@ -211,3 +211,36 @@ test.each([
     ]),
   );
 });
+
+describe("partialDeepStrictEqual finds the expected elements in order", () => {
+  test.each([
+    ["Uint8Array", (values: number[]) => Uint8Array.from(values)],
+    ["Int32Array", (values: number[]) => Int32Array.from(values)],
+    ["Float64Array", (values: number[]) => Float64Array.from(values)],
+    ["DataView", (values: number[]) => new DataView(Uint8Array.from(values).buffer)],
+  ])("%s", (_, make) => {
+    const actual = make([1, 2, 3, 4]);
+    for (const expected of [[], [1], [1, 2, 3], [1, 2, 3, 4], [2, 3, 4], [1, 2, 4], [2, 4], [4]]) {
+      assert.partialDeepStrictEqual(actual, make(expected));
+    }
+    for (const expected of [[0], [1, 1], [2, 1], [4, 0], [1, 2, 3, 5], [1, 2, 3, 4, 0]]) {
+      assert.throws(() => assert.partialDeepStrictEqual(actual, make(expected)), { code: "ERR_ASSERTION" });
+    }
+  });
+});
+
+describe("partialDeepStrictEqual on the properties of a DataView", () => {
+  const view = (properties = {}) => Object.assign(new DataView(new ArrayBuffer(1)), properties);
+
+  test.each(["0", "5", "4294967294"])("ignores the index %s", key => {
+    assert.partialDeepStrictEqual(view(), view({ [key]: 1 }));
+    assert.partialDeepStrictEqual(view({ [key]: 2 }), view({ [key]: 1 }));
+  });
+
+  test.each(["name", "-1", "1.5", "4294967295", Symbol("key")])("compares %p", key => {
+    assert.partialDeepStrictEqual(view({ [key]: 1, more: 2 }), view({ [key]: 1 }));
+    for (const actual of [view(), view({ [key]: 2 })]) {
+      assert.throws(() => assert.partialDeepStrictEqual(actual, view({ [key]: 1 })), { code: "ERR_ASSERTION" });
+    }
+  });
+});

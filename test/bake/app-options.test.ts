@@ -19,6 +19,7 @@ test("Bun.serve({ app }) rejects wrong-typed framework options", async () => {
         "serverComponents.serverRuntimeImportSource": {
           framework: { ...framework, serverComponents: { separateSSRGraph: false, serverRuntimeImportSource: 5 } },
         },
+        "plugins": { framework, plugins: { name: "p", setup() {} } },
         "plugins[].name": { framework, plugins: [{ name: 42, setup() {} }] },
         "plugins[].setup": { framework, plugins: [{ name: "p", setup: "nope" }] },
       };
@@ -50,6 +51,7 @@ test("Bun.serve({ app }) rejects wrong-typed framework options", async () => {
     fileSystemRouterTypes[].ignoreUnderscores -> ERR_INVALID_ARG_TYPE: The "ignoreUnderscores" property must be of type boolean, got string
     fileSystemRouterTypes[].layouts -> ERR_INVALID_ARG_TYPE: The "layouts" property must be of type boolean, got number
     serverComponents.serverRuntimeImportSource -> ERR_INVALID_ARG_TYPE: The "serverRuntimeImportSource" property must be of type string, got number
+    plugins -> ERR_INVALID_ARG_TYPE: Expected plugins to be an array
     plugins[].name -> ERR_INVALID_ARG_TYPE: The "name" property must be of type string, got number
     plugins[].setup -> ERR_INVALID_ARG_TYPE: setup must be a function
     "

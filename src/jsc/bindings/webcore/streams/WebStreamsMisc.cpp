@@ -11,6 +11,7 @@
 #include "JSDOMConvertNumbers.h"
 #include "ErrorCode.h"
 #include "JSStreamsRuntime.h"
+#include "TryEnterCode.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/Exception.h>
@@ -401,13 +402,23 @@ JSValue invokeOptionalMethod(JSGlobalObject* globalObject, JSObject* object, con
     RELEASE_AND_RETURN(scope, JSC::call(globalObject, method, object, args, "method is not a function"_s));
 }
 
+static ALWAYS_INLINE JSValue callUnderlyingMethod(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* callback, JSValue thisValue, const MarkedArgumentBuffer& args)
+{
+    auto callData = JSC::getCallDataInline(callback);
+    ASSERT(callData.type != JSC::CallData::Type::None);
+    std::optional<JSValue> returned;
+    if (args.size() == 1)
+        returned = WebCore::tryEnterCode<vmEntryToJavaScriptWith1Arguments>(globalObject, scope, callback, callData, JSValue::encode(thisValue), JSValue::encode(args.at(0)));
+    else if (args.size() == 2)
+        returned = WebCore::tryEnterCode<vmEntryToJavaScriptWith2Arguments>(globalObject, scope, callback, callData, JSValue::encode(thisValue), JSValue::encode(args.at(0)), JSValue::encode(args.at(1)));
+    return returned ? *returned : JSC::call(globalObject, callback, callData, thisValue, args);
+}
+
 JSPromise* invokeCallbackReturningPromise(JSGlobalObject* globalObject, JSObject* callback, JSValue thisValue, const MarkedArgumentBuffer& args)
 {
     return promiseFromSteps(globalObject, [&] -> JSPromise* {
         auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
-        auto callData = JSC::getCallData(callback);
-        ASSERT(callData.type != JSC::CallData::Type::None);
-        JSValue result = JSC::call(globalObject, callback, callData, thisValue, args);
+        JSValue result = callUnderlyingMethod(globalObject, scope, callback, thisValue, args);
         RETURN_IF_EXCEPTION(scope, nullptr);
         RELEASE_AND_RETURN(scope, promiseResolvedWith(globalObject, result));
     });
@@ -417,9 +428,7 @@ JSPromise* invokeCallbackReturningPromiseFast(JSGlobalObject* globalObject, JSOb
 {
     return promiseFromSteps(globalObject, [&] -> JSPromise* {
         auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
-        auto callData = JSC::getCallData(callback);
-        ASSERT(callData.type != JSC::CallData::Type::None);
-        JSValue result = JSC::call(globalObject, callback, callData, thisValue, args);
+        JSValue result = callUnderlyingMethod(globalObject, scope, callback, thisValue, args);
         RETURN_IF_EXCEPTION(scope, nullptr);
         RELEASE_AND_RETURN(scope, promiseResolvedWithFast(globalObject, result));
     });

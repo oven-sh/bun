@@ -4,12 +4,9 @@ use std::sync::Arc;
 
 use bun_alloc::AllocError;
 use bun_core::WTFString;
-use bun_webcrypto::{Details, ErrorKind, Hash, Key, KeyType};
+use bun_webcrypto::{Attributes, Details, ErrorKind, Hash, Key, KeyType};
 
-use super::NewKey;
-use super::convert::{
-    Member, ascii, invalid_this, object, strict_usages, type_error, usages_to_js,
-};
+use super::convert::{Member, Place, ascii, invalid_this, object, type_error, usages_to_js};
 use super::normalize::Identifier;
 use super::settle::{Failure, Fallible, error_to_js};
 use crate::bindgen::{Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
@@ -162,12 +159,7 @@ impl CryptoKey {
         usages: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
         let key_object = key_object.downcast().ok_or_else(|| type_error(&cx.heap))?;
-        let new_key = NewKey {
-            algorithm: Identifier::new(cx, algorithm)?,
-            is_extractable: extractable.to_boolean(),
-            usages: strict_usages(cx, usages)?,
-        };
-        match import_key_object(cx, key_object, new_key) {
+        match import_key_object(cx, key_object, algorithm, extractable, usages) {
             Ok(key) => Ok(Self::create(&cx.heap, key)),
             Err(Failure::Js(error)) => Err(error),
             Err(Failure::Crypto(error)) => Err(Error::from_value(error_to_js(cx, &error)?)),
@@ -178,10 +170,17 @@ impl CryptoKey {
 fn import_key_object<'a>(
     cx: &mut JsScope<'a>,
     key_object: JsLocal<'a, JSKeyObject>,
-    new_key: NewKey<'a>,
+    algorithm: JsLocal<'a>,
+    extractable: JsLocal<'a>,
+    usages: JsLocal<'a>,
 ) -> Fallible<'a, Key> {
-    let import = new_key.normalize(cx)?;
-    let (attributes, params) = (import.attributes, import.params);
+    // Unlike `importKey()`, Node normalizes the algorithm before it reads the usages.
+    let (algorithm, params) = Identifier::new(cx, algorithm)?.for_import(cx)?;
+    let attributes = Attributes {
+        algorithm,
+        is_extractable: extractable.to_boolean(),
+        usages: super::convert::usages(cx, usages, Place::Unnamed)?,
+    };
     let key = match key_object.key_type() {
         KeyType::Secret => {
             (key_object.export()).map(|it| Key::from_secret(attributes, params, it.bytes()))

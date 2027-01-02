@@ -495,6 +495,10 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
+        // The thread's own store would keep the nodes until it next transpiles a module.
+        let arena = bun_alloc::Arena::new();
+        let mut store = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+        let _scope = store.enter();
         let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
 

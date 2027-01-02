@@ -184,6 +184,7 @@ using namespace JSC;
     macro(redirect) \
     macro(relative) \
     macro(releaseLoop) \
+    macro(removeEventListener) \
     macro(requestListener) \
     macro(require) \
     macro(requireCacheCompiledEntry) \

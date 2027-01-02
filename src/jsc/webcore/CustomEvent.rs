@@ -7,6 +7,17 @@ use crate::generated_bindgen::event::{CustomEventInit, js_CustomEvent as js};
 pub struct CustomEvent;
 
 impl CustomEvent {
+    pub(super) fn create<'a>(
+        heap: &JsHeap<'a>,
+        kind: EventType<'a>,
+        detail: JsLocal<'a>,
+    ) -> JsWrapper<'a, Self> {
+        let this = js::create(heap, Event::untrusted_with_defaults(), Self);
+        Event::fill(this.base(), heap, kind);
+        js::set_detail(this, heap, or_null(detail));
+        this
+    }
+
     pub(crate) fn constructor<'a>(
         heap: &JsHeap<'a>,
         structure: JsStructure<'a, Self>,

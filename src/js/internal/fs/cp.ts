@@ -12,6 +12,8 @@ const {
   fsEisdirError,
   areIdentical,
   isSrcSubdir,
+  canCopyNewTreeNatively,
+  newTreeError,
 } = require("internal/fs/cp-sync");
 
 const {
@@ -376,6 +378,13 @@ function mkdirAsRequest(path: string) {
 }
 
 async function mkDirAndCopy(srcMode: number, src: string, dest: string, opts: CpOptions) {
+  if (canCopyNewTreeNatively(opts) && require("internal/shared").asyncWrap.hooks === undefined) {
+    try {
+      return await require("internal/fs/binding").cp(src, dest, true, true, false, 0, true);
+    } catch (err) {
+      throw newTreeError(err);
+    }
+  }
   // Where Node hands the tree to one request, which async hooks are told of.
   if (!opts.filter && !opts.dereference) await mkdirAsRequest(dest);
   else await mkdir(dest);

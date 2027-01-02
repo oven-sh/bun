@@ -32,12 +32,7 @@ function evalModule(source: string, print: boolean, mayBeTypeScript: boolean) {
   }
   const { evaluateModule } = $cpp("ModuleHooks.cpp", "Bun::createEvaluateSourceBinding") as any;
   return evaluateModule(path, source).$then(undefined, (error: any) => {
-    const scopedMessage = require("internal/util/syntax_error").getModuleScopeErrorMessage(error);
-    if (scopedMessage !== undefined) {
-      const { message, stack } = error;
-      error.message = scopedMessage;
-      error.stack = stack.replace(message, () => scopedMessage);
-    }
+    require("internal/util/syntax_error").explainMissingCommonJSGlobal(error);
     throw error;
   });
 }

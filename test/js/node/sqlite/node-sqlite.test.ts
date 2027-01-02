@@ -3250,3 +3250,31 @@ test("the iterator of createModule() may drop its table while it is closed", asy
   });
   expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["closed\nno such table: t\n", 0]);
 });
+
+test.concurrent("short TEXT values count towards the next collection", async () => {
+  const fixture = `
+    const db = new (require("node:sqlite").DatabaseSync)(":memory:");
+    db.function("ignores", text => 0);
+    // The share of the strings' bytes that the heap was told about, to the nearest quarter.
+    function share(sql) {
+      const statement = db.prepare(sql);
+      statement.get();
+      const before = process.memoryUsage().external;
+      for (let i = 0; i < 4096; i++) statement.get();
+      return Math.round((4 * (process.memoryUsage().external - before)) / (4096 * 250)) / 4;
+    }
+    console.log(JSON.stringify({
+      column: share("SELECT hex(zeroblob(125))"),
+      argument: share("SELECT ignores(hex(zeroblob(125)))"),
+    }));
+  `;
+  // A collection resets the count.
+  const env = { ...bunEnv, BUN_JSC_useGC: "0" };
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+    stdout: { column: 0.25, argument: 0.25 },
+    stderr: "",
+    exitCode: 0,
+  });
+});

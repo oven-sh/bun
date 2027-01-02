@@ -167,6 +167,13 @@ JSC_DEFINE_HOST_FUNCTION(jsHmacProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
             return JSValue::encode(wrappedHmac);
         }
 
+        if (inputView->is8Bit() && (encoding == WebCore::BufferEncodingType::latin1 || encoding == WebCore::BufferEncodingType::ascii)) {
+            if (!hmac->update(byteCast<uint8_t>(inputView->span8()))) {
+                return Bun::ERR::CRYPTO_HASH_UPDATE_FAILED(scope, globalObject);
+            }
+            return JSValue::encode(wrappedHmac);
+        }
+
         JSValue converted = JSValue::decode(WebCore::constructFromEncoding(globalObject, inputView, encoding));
         RETURN_IF_EXCEPTION(scope, {});
 

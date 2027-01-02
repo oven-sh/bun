@@ -5,7 +5,7 @@ use bun_paths::Path;
 use bun_threading::work_pool::{OwnedTask, WorkPool};
 
 use crate::node::PathLike;
-use crate::node::fs::{CpOwner, ShellAsyncCpTask, args};
+use crate::node::fs::{CpOwner, ShellAsyncCpTask, args, same_inode};
 use crate::shell::ShellErr;
 use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
@@ -219,11 +219,6 @@ impl ShellCpTask {
         }
     }
 
-    fn same_inode(a: &bun_sys::Stat, b: &bun_sys::Stat) -> bool {
-        // A filesystem without inode numbers reports `st_ino == 0`.
-        a.st_ino != 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev
-    }
-
     /// Runs the src/dest checks `fs.cp` does up front (node's `checkPaths` and
     /// `checkParentPaths`), so copying a directory into itself fails before
     /// anything is created. `appended` is the source basename if it was joined
@@ -254,7 +249,7 @@ impl ShellCpTask {
             if self.opts.no_clobber && !src_is_dir {
                 return Err(Stop::Skip);
             }
-            if Self::same_inode(&src_stat, &tgt_stat) || src.as_bytes() == tgt.as_bytes() {
+            if same_inode(&src_stat, &tgt_stat) || src.as_bytes() == tgt.as_bytes() {
                 // Only the same operand twice is an error. Scripts rely on `cp file .` exiting 0.
                 if self.opts.no_clobber || appended.is_some() || src.as_bytes() != tgt.as_bytes() {
                     return Err(Stop::Skip);
@@ -297,7 +292,7 @@ impl ShellCpTask {
         let is_below_src = (bun_paths::ancestors(t).skip(1))
             .take_while(|&parent| Some(parent) != src_parent)
             .filter_map(|parent| bun_sys::stat(&Path::from(parent)).ok())
-            .any(|stat| Self::same_inode(&src_stat, &stat));
+            .any(|stat| same_inode(&src_stat, &stat));
         if is_below_src { into_itself() } else { Ok(()) }
     }
 
@@ -375,7 +370,7 @@ impl ShellCpTask {
             args::CpFlags {
                 recursive: self.opts.recursive,
                 force: !self.opts.no_clobber,
-                error_on_exist: false,
+                ..Default::default()
             },
         ))
     }

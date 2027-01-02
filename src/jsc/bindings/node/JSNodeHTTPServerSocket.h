@@ -115,7 +115,7 @@ public:
 
     /* The socket's handle gets the bytes of every read before the HTTP parser does (Node's parser.unconsume()). */
     void setRawReads(bool enabled);
-    void onRawRead(const char* data, int length);
+    void onRawRead(const char* data, int length, bool holdsCheckpoint);
     void onReadParsed();
     void onUnheardRead();
     bool onPeerEnded();

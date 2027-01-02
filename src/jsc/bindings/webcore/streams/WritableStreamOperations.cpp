@@ -240,7 +240,7 @@ JSPromise* writableStreamAddWriteRequest(JSGlobalObject* globalObject, JSWritabl
     ASSERT(stream->m_state == WritableStreamState::Writable);
     auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
     {
-        WTF::Locker locker { stream->cellLock() };
+        LockerDuringMarking locker { vm, stream };
         stream->m_writeRequests.append(WriteBarrier<JSPromise>(vm, stream, promise));
     }
     return promise;
@@ -419,7 +419,7 @@ void writableStreamMarkFirstWriteRequestInFlight(VM& vm, JSWritableStream* strea
     ASSERT(!stream->m_writeRequests.isEmpty());
     JSPromise* writeRequest = nullptr;
     {
-        WTF::Locker locker { stream->cellLock() };
+        LockerDuringMarking locker { vm, stream };
         writeRequest = stream->m_writeRequests.takeFirst().get();
     }
     stream->m_inFlightWriteRequest.set(vm, stream, writeRequest);

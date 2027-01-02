@@ -57,6 +57,7 @@ export const timingSafeEqual = b.fn(equal);
 export const Crypto = b.class({
   rustPath: "crate::webcore::crypto::Crypto",
   construct: "illegal",
+  configurable: true,
   proto: {
     /** The IDL type is `ArrayBufferView`, which no type here is. The body refuses what is not a view and a view on a shared or resizable buffer, then a view that is not an integer typed array with WebCrypto's `TypeMismatchError`. */
     getRandomValues: { args: { array: b.any }, returns: b.any, capability: "js", throws: true, requiredArguments: 1 },

@@ -598,3 +598,39 @@ console.log(found !== null && path.basename(found).toLowerCase() === (name + ".e
   assert.strictEqual(stdout.split(/\r?\n/).filter(Boolean).join("\n"), "null\ntrue");
   assert.strictEqual(exitCode, 0);
 });
+
+describe("the share of a short result's bytes that counts towards the next collection", () => {
+  test.concurrent.each([
+    [`posix.join("/b", short)`, 0.25],
+    [`win32.join("C:/b", short)`, 0.25],
+    [`posix.resolve(short, "b")`, 0.25],
+    [`posix.resolve(sliceOfLong)`, 0.25],
+    [`posix.relative("/b", short)`, 0.25],
+    [`posix.join("/b", short.slice(0, 62))`, 0],
+    [`posix.join("/b", short.slice(0, 63))`, 0.25],
+    // Two bytes for each character.
+    [`posix.join("/\\u20ac", short.slice(0, 40))`, 0.5],
+    [`posix.relative("/b", "/\\u20ac" + short.slice(0, 60))`, 0.5],
+    [`posix.normalize(short + "/./b")`, 0.25],
+    [`posix.normalize(short)`, 0],
+    [`posix.resolve(short)`, 0],
+  ])("%s", async (call, share) => {
+    const fixture = `
+      const path = require("node:path");
+      const absolute = length => Buffer.alloc(length, "a").fill("/", 0, 1).toString();
+      const short = absolute(240);
+      const sliceOfLong = absolute(1024 * 1024).slice(0, 240);
+      const run = () => path.${call};
+      run();
+      const before = process.memoryUsage().external;
+      let size = 0;
+      while (size < 1024 * 1024) size += run().length;
+      console.log(Math.round((4 * (process.memoryUsage().external - before)) / size) / 4);
+    `;
+    // A collection resets the count.
+    const env = { ...bunEnv, BUN_JSC_useGC: "0" };
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${share}\n`, stderr: "", exitCode: 0 });
+  });
+});

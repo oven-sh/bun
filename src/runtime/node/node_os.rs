@@ -39,7 +39,9 @@ mod _impl {
     use super::*;
     use bun_core::env_var;
     #[cfg(not(windows))]
-    use bun_core::{fmt as bun_fmt, strings};
+    use bun_core::fmt as bun_fmt;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use bun_core::strings;
     use bun_jsc::{StringJsc as _, SysErrorJsc as _, SystemError};
 
     #[cfg(not(windows))]
@@ -691,11 +693,13 @@ mod _impl {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let result: [f64; 3] = 'loadavg: {
             if let Ok(info) = bun_sys::posix::sysinfo() {
-                break 'loadavg [
-                    ((info.loads[0] as f64 / 65536.0) * 100.0).ceil() / 100.0,
-                    ((info.loads[1] as f64 / 65536.0) * 100.0).ceil() / 100.0,
-                    ((info.loads[2] as f64 / 65536.0) * 100.0).ceil() / 100.0,
-                ];
+                // Rounds as the kernel does for /proc/loadavg, which Node reads (fs/proc/loadavg.c).
+                const SI_LOAD_SHIFT: u32 = 16;
+                const FSHIFT: u32 = 11;
+                break 'loadavg info.loads.map(|load| {
+                    let fixed = (load >> (SI_LOAD_SHIFT - FSHIFT)) + (1 << FSHIFT) / 200;
+                    ((fixed * 100) >> FSHIFT) as f64 / 100.0
+                });
             }
             [0.0, 0.0, 0.0]
         };
@@ -733,17 +737,19 @@ mod _impl {
                 return Ok(JSValue::create_empty_object(global_this, 0));
             }
             Err(err) => {
+                // Node looks up the positive errno among libuv's negative codes, so it never finds a name.
+                let label = crate::node::node_util_binding::internal_error_name(err.errno.into());
                 let err = SystemError {
-                    message: BunString::static_(
-                        "A system error occurred: getifaddrs returned an error",
-                    ),
-                    code: BunString::static_("ERR_SYSTEM_ERROR"),
+                    message: label.clone(),
+                    code: label,
                     errno: err.errno.into(),
-                    syscall: BunString::static_("getifaddrs"),
+                    syscall: BunString::static_("uv_interface_addresses"),
                     ..Default::default()
                 };
 
-                return Err(global_this.throw_value(err.to_error_instance(global_this)));
+                return Err(
+                    global_this.throw_value(err.to_error_instance_with_info_object(global_this))
+                );
             }
         };
 
@@ -858,14 +864,12 @@ mod _impl {
                             continue;
                         };
 
-                        let ll_name = ll_iface.name();
-                        if !strings::has_prefix(ll_name, interface_name) {
-                            continue;
-                        }
-                        if ll_name.len() > interface_name.len()
-                            && ll_name[interface_name.len()] != b':'
-                        {
-                            continue;
+                        match interface_name.strip_prefix(ll_iface.name()) {
+                            Some([]) => {}
+                            // On Linux, "eth0:1" is an alias of "eth0".
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            Some([b':', ..]) => {}
+                            _ => continue,
                         }
 
                         // This is the correct link-layer interface entry for the current interface

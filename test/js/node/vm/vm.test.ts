@@ -21,6 +21,43 @@ import {
 
 function capture(_: any, _1?: any) {}
 
+test("measureMemory() has an entry for each context that createContext() has made", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--no-warnings",
+      "-e",
+      `const vm = require("node:vm");
+       globalThis.kept = [vm.createContext(), vm.createContext(vm.constants.DONT_CONTEXTIFY)];
+       vm.createContext(kept[0]);
+       for (let i = 0; i < 3; i++) new vm.Script("1").runInNewContext();
+       vm.measureMemory({ mode: "detailed", execution: "eager" }).then(result => console.log(result.other.length));`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
+});
+
+// The limit forces the collections. Bun.gc() would also release what a WeakRef keeps until the end of the job.
+test("a context can be collected in the job that made it", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `new (require("node:worker_threads").Worker)(
+         "for (let i = 0; i < 40; i++) require('node:vm').createContext({ twoMegabytes: new Array(1 << 18).fill(i) })",
+         { eval: true, resourceLimits: { maxOldGenerationSizeMb: 32 } },
+       ).on("error", error => console.log(error.code)).on("exit", code => console.log("exit " + code));`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 0\n", stderr: "", exitCode: 0 });
+});
+
 describe("vm", () => {
   describe("runInContext()", () => {
     testRunInContext({ fn: runInContext, isIsolated: true });
@@ -185,13 +222,8 @@ describe("vm", () => {
       expect(exitCode).toBe(0);
     });
 
-    // compileFunction() leaves its context extension on the realm it compiles for. In a Script, an indirect eval or a
-    // Function that the realm runs from then on, a bare call of a function found on the extension has the extension
-    // as `this`. The engine compiles such code another way than code for a realm without an extension, so each source
-    // here runs in both kinds of realm, in both orders. cachedData is code of the kind of the realm that produced it,
-    // and it is accepted (cachedDataRejected is false) in a realm of the other kind too, which then runs code of its
-    // own kind. A process of its own: the realm must start without an extension.
-    test.concurrent("code that runs in a realm with a context extension is compiled for it", async () => {
+    // As in Node, except for functionFromPlainCachedData, where Node throws a ReferenceError.
+    test.concurrent("only its own function is compiled for a context extension", async () => {
       await using proc = Bun.spawn({
         cmd: [
           bunExe(),
@@ -208,11 +240,10 @@ describe("vm", () => {
           const sources = [
             call("getThis"),
             call("getThisStrict"),
-            // The second compile of a Script's source skips the bodies of its functions.
             "(function () { return (() => " + call("getThis") + ")(); })()",
           ];
 
-          // Before the realm has an extension.
+          // Before any function has an extension.
           const early = sources.map(source => new vm.Script(source));
           const before = {
             scripts: early.map(run),
@@ -222,8 +253,8 @@ describe("vm", () => {
           const earlyCachedData = early.map(script => script.createCachedData());
 
           // A function with a context extension for another realm, made from the cachedData of such a function.
-          // The data is produced for the realm of the function, and it is taken in this realm, which has no
-          // extension yet. Then the same from data that was produced without the extension.
+          // The data is produced for the realm of the function, and it is taken in this realm.
+          // Then the same from data that was produced without the extension.
           const functionOptions = { parsingContext: vm.createContext({}), contextExtensions: [extension] };
           const fromCachedData = (source, producerOptions) => {
             const { cachedData } = vm.compileFunction(source, [], { ...producerOptions, produceCachedData: true });
@@ -240,7 +271,7 @@ describe("vm", () => {
           const result = {
             before,
             // Sources that the realm has not seen.
-            first: ["getThis()", "getThisStrict()"].map(source => run(new vm.Script(source))),
+            first: ["typeof getThis", "typeof getThisStrict"].map(source => run(new vm.Script(source))),
             // What ran before: the same Script objects, new ones of their sources, the texts of the eval and of the
             // Function, and Scripts made with the cachedData of before.
             sameScripts: early.map(run),
@@ -253,7 +284,6 @@ describe("vm", () => {
             }),
           };
 
-          // The other way round: with the extension first, then in a new context, which has none.
           const late = sources.map(source => new vm.Script(source + " // late"));
           result.late = late.map(script => [run(script), name(script.runInNewContext()), run(script)]);
           result.fromLateCachedData = late.map((script, i) => {
@@ -275,34 +305,31 @@ describe("vm", () => {
           functionFromCachedData: [false, "extension"],
           functionFromPlainCachedData: [false, "extension"],
         },
-        first: ["extension", "extension"],
-        sameScripts: ["extension", "extension", "extension"],
-        sameSources: ["extension", "extension", "extension"],
-        eval: "extension",
-        Function: "extension",
+        first: ["undefined", "undefined"],
+        sameScripts: ["no extension", "no extension", "no extension"],
+        sameSources: ["no extension", "no extension", "no extension"],
+        eval: "no extension",
+        Function: "no extension",
         fromEarlyCachedData: [
-          [false, "extension"],
-          [false, "extension"],
-          [false, "extension"],
+          [false, "no extension"],
+          [false, "no extension"],
+          [false, "no extension"],
         ],
         late: [
-          ["extension", "no extension", "extension"],
-          ["extension", "no extension", "extension"],
-          ["extension", "no extension", "extension"],
+          ["no extension", "no extension", "no extension"],
+          ["no extension", "no extension", "no extension"],
+          ["no extension", "no extension", "no extension"],
         ],
         fromLateCachedData: [
-          [false, "no extension", "extension"],
-          [false, "no extension", "extension"],
-          [false, "no extension", "extension"],
+          [false, "no extension", "no extension"],
+          [false, "no extension", "no extension"],
+          [false, "no extension", "no extension"],
         ],
       });
       expect(exitCode).toBe(0);
     });
 
-    // The bytecode of `bun build --bytecode` is code for a realm without a context extension. A realm that has one
-    // does not take it: it compiles the module from its source, for the extension. compileFunction() without context
-    // extensions leaves the realm without one, so its modules keep running their bytecode.
-    test.concurrent("a module built with --bytecode is compiled for the context extension of its realm", async () => {
+    test.concurrent("a module built with --bytecode runs its bytecode after compileFunction()", async () => {
       using dir = tempDir("vm-context-extension-bytecode", {
         "module.js": `module.exports = function (extension) {
   const name = value => (value === extension ? "extension" : value === globalThis ? "globalThis" : String(value));
@@ -314,9 +341,8 @@ const extension = {
   getThis() { return this; },
   getThisStrict() { "use strict"; return this; },
 };
-// Without the extension the two functions are globals.
+Object.assign(globalThis, extension);
 if (process.argv[2] === "extension") vm.compileFunction("return 1", [], { contextExtensions: [extension] });
-else Object.assign(globalThis, extension);
 if (process.argv[2] === "no-extension") vm.compileFunction("return 1");
 console.log(require("./out/module.js")(extension));
 `,
@@ -340,17 +366,15 @@ console.log(require("./out/module.js")(extension));
       const [plain, afterCompileFunction, extended] = await Promise.all([
         run(["main.cjs"], { BUN_JSC_verboseDiskCache: "1" }),
         run(["main.cjs", "no-extension"], { BUN_JSC_verboseDiskCache: "1" }),
-        run(["main.cjs", "extension"]),
+        run(["main.cjs", "extension"], { BUN_JSC_verboseDiskCache: "1" }),
       ]);
-      // A realm without an extension runs the bytecode, also after a compileFunction() without context extensions.
-      for (const result of [plain, afterCompileFunction]) {
+      for (const result of [plain, afterCompileFunction, extended]) {
         expect(result.stderr).toContain("[Disk Cache] Cache hit for sourceCode");
         expect({ stdout: result.stdout, exitCode: result.exitCode }).toEqual({
           stdout: "globalThis undefined\n",
           exitCode: 0,
         });
       }
-      expect(extended).toEqual({ stdout: "extension extension\n", stderr: "", exitCode: 0 });
     });
 
     // Security tests
@@ -3948,6 +3972,57 @@ test("SourceTextModule applies lineOffset and columnOffset to reported positions
   }
 });
 
+describe.each(["lineOffset", "columnOffset"])("%s", name => {
+  // In each, `Error` is at line 1, column 16.
+  const code = (start: string) => start.padEnd(15) + "Error().stack";
+  describe.each([
+    ["Script", options => new Script(code(""), options).runInThisContext()],
+    ["runInNewContext", options => runInNewContext(code(""), {}, options)],
+    ["compileFunction", options => compileFunction(code("return"), [], options)()],
+    [
+      "SourceTextModule",
+      async options => {
+        const module = new SourceTextModule(code("export default"), options);
+        await module.link(() => expect.unreachable());
+        await module.evaluate();
+        return (module.namespace as any).default;
+      },
+    ],
+  ])("of %s", (_, stackOf) => {
+    async function position(offset: number) {
+      const stack = await stackOf({ [name]: offset, filename: "offset.js", identifier: "offset.js" });
+      return /offset\.js:(-?\d+:-?\d+)/.exec(stack)![1];
+    }
+    const asDouble = (value: number) => new Float64Array([value])[0];
+
+    test("takes an integer stored as a double", async () => {
+      expect(await position(asDouble(0))).toBe("1:16");
+      expect(await position(asDouble(5))).toBe(name === "lineOffset" ? "6:16" : "1:21");
+    });
+
+    test.each([-5, -(2 ** 31)])("accepts %d", async offset => {
+      expect(await position(asDouble(offset))).toMatch(name === "lineOffset" ? /:16$/ : /^1:/);
+    });
+
+    // Reports 1:16, because JSC's positions are unsigned and providerStartPosition() clamps at zero.
+    test.todo("applies a negative offset", async () => {
+      expect(await position(-5)).toBe(name === "lineOffset" ? "-4:16" : "1:11");
+    });
+
+    test.each([
+      [2 ** 31, ">= -2147483648 && <= 2147483647"],
+      [-(2 ** 31) - 1, ">= -2147483648 && <= 2147483647"],
+      [1.5, "an integer"],
+      [NaN, "an integer"],
+    ])("rejects %p", async (offset, range) => {
+      await expect(position(offset)).rejects.toMatchObject({
+        code: "ERR_OUT_OF_RANGE",
+        message: `The value of "options.${name}" is out of range. It must be ${range}. Received ${offset}`,
+      });
+    });
+  });
+});
+
 describe("node:vm lineOffset/columnOffset at the edge of int32", () => {
   // Node's validator accepts any int32 here. JSC stores positions as ints,
   // converts the offset to one-based and counts the source's own lines on top
@@ -5328,6 +5403,64 @@ describe("runInNewContext() with an object that has a context", () => {
     expect(runInNewContext("typeof a", object)).toBe("undefined");
   });
 
+  describe.each([
+    ["vm", (source: string, ...args: any[]) => runInNewContext(source, ...args)],
+    ["Script", (source: string, ...args: any[]) => new Script(source).runInNewContext(...args)],
+  ])("%s", (_, run) => {
+    const generate = `[
+      () => eval("1"),
+      () => Function("1"),
+      () => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+    ].map(f => { try { f(); return "ok"; } catch (e) { return e.name; } }).join()`;
+    const outcome = (strings: boolean, wasm: boolean) =>
+      `${strings ? "ok,ok" : "EvalError,EvalError"},${wasm ? "ok" : "CompileError"}`;
+    const settings = [true, false].flatMap(strings => [true, false].map(wasm => ({ strings, wasm })));
+
+    test("sees what the host changes between calls", () => {
+      const object: any = {};
+      expect([1, 2, 3].map(i => ((object.input = i), run("var out = input * 2", object), object.out))).toEqual([
+        2, 4, 6,
+      ]);
+      run("var a = 1; function f() {} b = 1", object);
+      Object.assign(object, { a: 5, f: () => "stub" });
+      delete object.b;
+      expect(run("[a, f(), typeof b].join()", object)).toBe("5,stub,undefined");
+    });
+
+    test("does not keep the importModuleDynamically of an earlier call", async () => {
+      const object = {};
+      run("1", object, { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+      const source = `Promise.resolve('import("node:fs")').then(eval).catch(e => e.code)`;
+      expect(await run(source, object)).toBe("ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING");
+    });
+
+    test.each(settings)("forbids what the call or a context with %j forbids", own => {
+      const object = createContext({}, { codeGeneration: own });
+      for (const call of settings) {
+        expect(run(generate, object, { contextCodeGeneration: call })).toBe(
+          outcome(own.strings && call.strings, own.wasm && call.wasm),
+        );
+      }
+      expect(run(generate, object, { microtaskMode: "afterEvaluate" })).toBe(outcome(own.strings, own.wasm));
+      expect(run(generate, object)).toBe(outcome(own.strings, own.wasm));
+    });
+
+    test("leaves a later microtask for the next evaluation", () => {
+      const object = createContext({}, { microtaskMode: "afterEvaluate" });
+      run("new Promise(r => { resolve = r }).then(() => { ran = true })", object);
+      object.resolve();
+      expect(object.ran).toBeUndefined();
+      runInContext("", object);
+      expect(object.ran).toBe(true);
+    });
+
+    test.each([{}, { contextCodeGeneration: { strings: false } }])("keeps its microtaskMode with %j", options => {
+      const object = createContext({}, { microtaskMode: "afterEvaluate" });
+      run("Promise.resolve().then(() => { ran = true })", object, options);
+      expect(object).toEqual({ ran: true });
+    });
+  });
+
   test.each([
     ["vm", (source: string, ...args: any[]) => runInNewContext(source, ...args)],
     ["Script", (source: string, ...args: any[]) => new Script(source).runInNewContext(...args)],
@@ -5340,6 +5473,106 @@ describe("runInNewContext() with an object that has a context", () => {
       options,
     );
     expect(object).toEqual({ error: "EvalError", ran: true });
+  });
+});
+
+test("createContext() can restrict an object that Script#runInNewContext() has used", () => {
+  const object = {};
+  new Script("1").runInNewContext(object);
+  createContext(object, { codeGeneration: { strings: false } });
+  expect(runInContext("try { eval('1') } catch (e) { e.name }", object)).toBe("EvalError");
+});
+
+test.each([
+  ["/*", "*/ ){ return 1"],
+  ["a){ return 1; if(0", "return 2 }"],
+  ["a){ return 1 //", ""],
+  ["a){}, function(", ""],
+  ["a){}) //", "(function () {"],
+  ["a //", ", b = 42) { return b"],
+  ["a b", ""],
+])("compileFunction() refuses the parameter %j", (param, body) => {
+  expect(() => compileFunction(body, [param])).toThrow(SyntaxError);
+  expect(() => compileFunction(body, ["first", param])).toThrow(SyntaxError);
+});
+
+describe.each([[[]], [["a", "b"]]])("compileFunction() with the parameters %j", (params: string[]) => {
+  test.each([
+    ["let x = ;", "Unexpected token ';'", ["f.js:1", "let x = ;", "        ^"]],
+    ["return;\nlet x = ;", "Unexpected token ';'", ["f.js:2", "let x = ;", "        ^"]],
+    ["f();\n}\ng();", "Unexpected token '}'", ["f.js:2", "}", "^"]],
+    ["}); (function () {", "Unexpected token '}'", ["f.js:1", "}); (function () {", "^"]],
+    ["return }, function () {", "Unexpected token '}'", ["f.js:1", "return }, function () {", "       ^"]],
+    ["if (1) {\nreturn", "Unexpected end of script", ["f.js:2", "return"]],
+    ["f(", "Unexpected end of script", ["f.js:1", "f("]],
+    ["return f(", "Unexpected end of script", ["f.js:1", "return f("]],
+    ["return (1", "Unexpected end of script", ["f.js:1", "return (1"]],
+    ["return 1 + ()", "Unexpected token ')'", ["f.js:1", "return 1 + ()"]],
+    ["if (a) return;\n1 +", "Unexpected end of script", ["f.js:2", "1 +"]],
+    ["export default 1", "Unexpected token 'export'", ["f.js:1", "export default 1"]],
+    ["break", "'break' is only valid inside a switch or loop statement.", ["f.js:1", "break"]],
+  ])("reports the SyntaxError of %j", (code, message, header) => {
+    let error: any;
+    try {
+      compileFunction(code, params, { filename: "f.js" });
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(SyntaxError);
+    expect([error.message, error.stack.split("\n", header.length)]).toEqual([message, header]);
+  });
+
+  test.each(["return }", "return 1 } +", "return }, f(", "return }); f("])("reports the stray brace of %j", code => {
+    expect(() => compileFunction(code, params)).toThrow("Unexpected token '}'");
+  });
+
+  test("reports the stray brace of a parameter before an empty body", () => {
+    expect(() => compileFunction("", [...params, "c){}, function("])).toThrow("Unexpected token '}'");
+  });
+
+  test("accepts a hashbang and new.target", () => {
+    expect(compileFunction("#!/usr/bin/env node\nreturn 1", params)()).toBe(1);
+    expect(String(compileFunction("#!/bin/x", params))).toContain("#!/bin/x");
+    expect(compileFunction("const target = new.target; return typeof target", params)()).toBe("undefined");
+  });
+});
+
+describe("the scope of compileFunction()", () => {
+  test("has the global lexical declarations, also later ones", () => {
+    runInThisContext("const lexicalForCompileFunction = 1");
+    expect(compileFunction("return lexicalForCompileFunction")()).toBe(1);
+
+    const parsingContext = createContext({});
+    runInContext("let a = 1; class B {}", parsingContext);
+    const f = compileFunction("return [a++, B.name, typeof c].join()", [], { parsingContext });
+    expect(f()).toBe("1,B,undefined");
+    runInContext("const c = 1", parsingContext);
+    expect(f()).toBe("2,B,number");
+  });
+
+  test("keeps contextExtensions from other code", () => {
+    const extension = {
+      onlyInExtension() {
+        return this;
+      },
+    };
+    const f = compileFunction("return onlyInExtension()", [], { contextExtensions: [extension] });
+    expect(runInThisContext("typeof onlyInExtension")).toBe("undefined");
+    expect(f()).toBe(extension);
+  });
+
+  test("takes its own cachedData with contextExtensions", () => {
+    const contextExtensions = [{ a: 1 }];
+    const { cachedData } = compileFunction("return a", [], { contextExtensions, produceCachedData: true });
+    const f = compileFunction("return a", [], { contextExtensions, cachedData });
+    expect([f.cachedDataRejected, f()]).toEqual([false, 1]);
+  });
+
+  test("is in the realm of parsingContext", () => {
+    const parsingContext = createContext({}, { codeGeneration: { strings: false } });
+    const f = compileFunction("return arguments.callee.constructor('1')", [], { parsingContext });
+    expect(f).toThrow(runInContext("EvalError", parsingContext));
+    expect(() => compileFunction("%", [], { parsingContext })).toThrow(runInContext("SyntaxError", parsingContext));
   });
 });
 

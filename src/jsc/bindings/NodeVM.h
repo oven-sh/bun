@@ -25,7 +25,7 @@ class NodeVMScriptFetcher;
 
 namespace NodeVM {
 
-RefPtr<JSC::CachedBytecode> getBytecode(JSGlobalObject* globalObject, JSC::SourceCodeType, const JSC::SourceCode& source);
+RefPtr<JSC::CachedBytecode> getBytecode(JSGlobalObject* globalObject, JSC::SourceCodeType, const JSC::SourceCode& source, bool isInWithScope = false);
 bool extractCachedData(JSValue cachedDataValue, WTF::Vector<uint8_t>& outCachedData);
 JSC::JSUint8Array* createCachedDataBuffer(JSGlobalObject* globalObject, std::span<const uint8_t> bytecode);
 // Returns null unless `cachedData` is intact output from createCachedDataBuffer().
@@ -71,6 +71,8 @@ bool isOutsideOfContext(JSC::JSGlobalObject* realm, JSObject* function);
 // Returns false for an invalid `contextArg`. `contextifiedObject` is null for vm.constants.DONT_CONTEXTIFY.
 bool getContextArg(JSC::JSGlobalObject* globalObject, JSValue contextArg, JSObject*& contextifiedObject);
 bool isUseMainContextDefaultLoaderConstant(JSC::JSGlobalObject* globalObject, JSValue value);
+// So that coverage reports `source`, which has been parsed, after its code is collected.
+void keepForCoverage(JSC::VM&, const JSC::SourceCode& source);
 
 } // namespace NodeVM
 
@@ -115,6 +117,14 @@ public:
     String name;
     String origin;
     bool isShadowRealm = false;
+
+    // An own queue counts, since it is what makes `timeout` apply to microtasks.
+    void addRestrictionsOf(const NodeVMContextOptions& other)
+    {
+        allowStrings &= other.allowStrings;
+        allowWasm &= other.allowWasm;
+        ownMicrotaskQueue |= other.ownMicrotaskQueue;
+    }
 };
 
 // This class represents a sandboxed global object for vm contexts
@@ -142,6 +152,7 @@ public:
     JSObject* contextifiedObject() const { return m_sandbox.get(); }
     // The object vm.createContext() returns for this context.
     JSObject* contextObject() const { return m_sandbox ? m_sandbox.get() : globalThis(); }
+    const NodeVMContextOptions& contextOptions() const { return m_contextOptions; }
     bool isShadowRealm() const { return m_contextOptions.isShadowRealm; }
     bool hasOwnMicrotaskQueue() const { return m_contextOptions.ownMicrotaskQueue; }
     // Performs a microtask checkpoint on this context's own queue

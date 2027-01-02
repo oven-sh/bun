@@ -83,6 +83,8 @@ public:
     WTF::HashMap<void*, EscapeReservation>& escapeReservations() { return m_escapeReservations; }
     void purgeEscapeReservations(HandleScopeBuffer* buffer)
     {
+        if (m_escapeReservations.isEmpty())
+            return;
         m_escapeReservations.removeIf([buffer](auto& entry) { return entry.value.buffer == buffer; });
     }
 

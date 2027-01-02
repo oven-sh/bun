@@ -588,6 +588,7 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--trace-env-js-stack"),
     parse_param!("--trace-env-native-stack"),
     parse_param!("--trace-exit"),
+    parse_param!("--trace-sigint"),
     parse_param!("--trace-sync-io"),
     parse_param!("--report-compact"),
     parse_param!("--report-dir <STR>"),
@@ -862,6 +863,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"trace-env-js-stack"), WholeRuntime),
         (Long(b"trace-env-native-stack"), Nothing),
         (Long(b"trace-exit"), WholeRuntime),
+        (Long(b"trace-sigint"), WholeRuntime),
         (Long(b"trace-sync-io"), WholeRuntime),
         (Long(b"use-largepages"), Nothing),
         (Long(b"diagnostic-dir"), Nothing),
@@ -1694,7 +1696,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 true => node_options::FLAGS,
                 // These ignore such a flag, and the next argument is theirs.
                 false => clap::NodeFlags {
-                    takes_value: |_| false,
+                    takes_value: match cmd {
+                        CommandTag::TestCommand => |name| name == b"env-file-if-exists",
+                        _ => |_| false,
+                    },
                     accepts_underscores: takes_node_options,
                     ..node_options::FLAGS
                 },
@@ -2053,6 +2058,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
         if node_options::is_node() {
             bun_resolve_builtins::resolve_bare_ffi_as_package();
+            bun_resolve_builtins::set_resolves_internal_as_package(
+                !bun_jsc::module_loader::is_allowed_to_use_internal_testing_apis(),
+            );
         }
         if node_options::is_node() && !has_node_flag("--experimental-quic") {
             bun_resolve_builtins::Gate::Quic.close();
@@ -4147,17 +4155,43 @@ fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
             || env_var::NODE_PRESERVE_SYMLINKS_MAIN.get().unwrap_or(false),
         Relaxed,
     );
+    // Behind the guard below, `process_flag` would make --trim keep NodeOptions for RuntimeTranspiler.
+    if bun_core::node_module_flags::pretends_to_be_node() {
+        use crate::cli::node_options::{Flag, process_flag};
+        let is_on = process_flag("--global-search-paths") == Flag::On;
+        bun_core::node_module_flags::GLOBAL_SEARCH_PATHS.store(is_on, Relaxed);
+        let is_on = process_flag("--experimental-detect-module") == Flag::On;
+        bun_core::node_module_flags::DETECT_MODULE.store(is_on, Relaxed);
+    }
+    let require_module = match (
+        args.flag(b"--require-module") || args.flag(b"--experimental-require-module"),
+        args.flag(b"--no-require-module") || args.flag(b"--no-experimental-require-module"),
+    ) {
+        (false, false) => RequireModule::Default,
+        (true, false) => RequireModule::LikeNode,
+        (true, true)
+            if node_options::process_flag("--require-module") == node_options::Flag::On =>
+        {
+            RequireModule::LikeNode
+        }
+        (_, true) => RequireModule::Disabled,
+    };
     bun_removable_features::call_removable!(
         RuntimeTranspiler,
         ReturnDefault,
         parse_flags_for_uncompiled_code,
         args,
-        cwd
+        cwd,
+        require_module
     );
 }
 
 #[inline(never)]
-fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
+fn parse_flags_for_uncompiled_code(
+    args: &clap::Args<clap::Help>,
+    cwd: &[u8],
+    require_module: bun_core::node_module_flags::RequireModule,
+) {
     use bun_core::node_module_flags::*;
     use core::sync::atomic::Ordering::Relaxed;
 
@@ -4166,12 +4200,9 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
     }
     let prints_tla = args.flag(b"--experimental-print-required-tla");
     Bun__Node__PrintRequiredTLA.store(prints_tla, Relaxed);
-    if args.flag(b"--no-require-module") || args.flag(b"--no-experimental-require-module") {
+    if require_module == RequireModule::Disabled {
         RequireModule::Disabled.set();
-    } else if prints_tla
-        || args.flag(b"--require-module")
-        || args.flag(b"--experimental-require-module")
-    {
+    } else if prints_tla || require_module == RequireModule::LikeNode {
         RequireModule::LikeNode.set();
     }
     match args.option(b"--trace-require-module") {

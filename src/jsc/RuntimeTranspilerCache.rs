@@ -114,7 +114,10 @@ bun_core::declare_scope!(cache, visible);
 /// Version 79: Source maps count lines after a malformed byte, and map a macro's JSON to its call.
 /// Version 80: In TypeScript, an arrow function between `?` and `:` is read as tsc reads it.
 /// Version 81: An entry has the place of the URL of the source's `sourceMappingURL` comment. As `node`, "ffi" is printed as it is written.
-const EXPECTED_VERSION: u32 = 81;
+/// Version 82: As `node`, a file with `const require` or the like is an ES module.
+/// Version 83: As `node`, the main thread keeps an unused call of `Symbol.for()`.
+/// Version 84: As `node`, an enum member without an initializer counts on from a computed one.
+const EXPECTED_VERSION: u32 = 84;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -634,6 +637,7 @@ pub struct RuntimeTranspilerCache {
 
 #[derive(Default)]
 struct Key {
+    variant: u64,
     input_hash: u64,
     input_byte_length: u64,
     /// For a file that transpiles the same with and without `bun test`.
@@ -882,7 +886,11 @@ impl RuntimeTranspilerCache {
             .encode(&mut bun_io::FixedBufferStream::new_mut(&mut metadata[..]))
             .map_err(|_| bun_js_printer::Error::WriteFailed)?;
             let bytes = [&metadata[..], output_code, sourcemap, &esm_record].concat();
-            crate::node_compile_cache::save_transpiled(path, bytes.into_boxed_slice());
+            crate::node_compile_cache::save_transpiled(
+                path,
+                self.key.variant,
+                bytes.into_boxed_slice(),
+            );
             return Ok(());
         }
         let result = Self::to_file(
@@ -941,17 +949,25 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
         // The hash names the file. `bun lint` and `bun run` would take turns to overwrite it.
         let features = &parser_options.features;
         let defers_more = features.defers_requires && has_react_compiler(source.path.text);
-        let variant = u64::from(features.lists_loads) + u64::from(defers_more);
+        let mut variant = u64::from(features.lists_loads) + u64::from(defers_more);
+        // So would `node`, and its workers, which minify syntax where its main thread does not.
+        if bun_core::node_module_flags::pretends_to_be_node() {
+            variant += if features.minify_syntax { 8 } else { 4 };
+        }
         let input_hash = hash(&source.contents).wrapping_add(variant);
 
         let mut features_hasher = Wyhash::init(SEED);
         parser_options.hash_for_runtime_transpiler(&mut features_hasher, used_jsx);
+        if parser_options.is_always_esm(source.path.text) {
+            features_hasher.update(b"mjs");
+        }
         let features_hash = features_hasher.final_();
         parser_options.hash_test_features_for_runtime_transpiler(&mut features_hasher);
         let test_features_hash = features_hasher.final_();
         features_hasher.update(b"vitest");
         let vitest_features_hash = features_hasher.final_();
         self.key = Key {
+            variant,
             input_hash,
             input_byte_length: source.contents.len() as u64,
             features_hash,
@@ -961,10 +977,12 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
 
         let feature_hashes = [features_hash, test_features_hash, vitest_features_hash];
         if let Some(path) = &self.node_compile_cache_path {
-            self.entry =
-                crate::node_compile_cache::fetch_transpiled(path, &source.contents, |bytes| {
-                    Entry::from_bytes(bytes, &self.key, feature_hashes)
-                });
+            self.entry = crate::node_compile_cache::fetch_transpiled(
+                path,
+                variant,
+                &source.contents,
+                |bytes| Entry::from_bytes(bytes, &self.key, feature_hashes),
+            );
             return match self.entry {
                 Some(_) => CacheLookup::Hit,
                 None => self.miss(),

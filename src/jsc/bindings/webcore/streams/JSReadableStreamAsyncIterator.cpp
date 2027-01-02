@@ -152,7 +152,7 @@ static JSPromise* runAsyncIteratorNextSteps(JSC::VM& vm, JSGlobalObject* globalO
         auto* resultObject = createIteratorResultObject(globalObject, chunk, false);
         if (scope.exception()) [[unlikely]]
             return clearOngoingIfOurs();
-        queueStreamsMicrotask(globalObject, JSStreamsRuntime::from(globalObject)->onAsyncIteratorResolveMicrotask(), resultObject, result);
+        JSStreamsRuntime::from(globalObject)->queueJob(globalObject, JSStreamsRuntime::Job::onAsyncIteratorResolveMicrotask, resultObject, result);
         return result;
     }
     auto* domGlobalObject = defaultGlobalObject(globalObject);
@@ -285,11 +285,10 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onAsyncIteratorReturnAfterOngoingSe
 
 // The spec settles next()'s promise from a queued microtask; these two are that job
 // ([reaction-convention]: argument(0) = value, argument(1) = the promise).
-JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onAsyncIteratorResolveMicrotask, (JSGlobalObject * globalObject, CallFrame* callFrame))
+void webStreamsJob_onAsyncIteratorResolveMicrotask(JSGlobalObject* globalObject, JSValue value, JSValue context)
 {
-    auto* promise = uncheckedDowncast<JSPromise>(callFrame->argument(1));
-    resolvePromise(globalObject, promise, callFrame->argument(0));
-    return JSValue::encode(jsUndefined());
+    auto* promise = uncheckedDowncast<JSPromise>(context);
+    resolvePromise(globalObject, promise, value);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onAsyncIteratorRejectMicrotask, (JSGlobalObject * globalObject, CallFrame* callFrame))

@@ -814,6 +814,8 @@ each read. With `ignoresAssignment: true`, assigning to a getter without a sette
 With `alsoOnPrototype: true`, in a class with `nodeInvalidThis`, the prototype has a getter of `own` too, and it returns
 `false` for what is no instance.
 
+With `writable: true` and `configurable: true`, a constant is only the first value of an ordinary property.
+
 With `staticAfterPrototype: true` on the class, the properties of `static` come after `prototype`, as in JavaScript.
 
 `{ function: createObjectURL }` in `static` is a function that a `b.fn` declares. It can be of a crate that depends on the
@@ -896,6 +898,9 @@ that has no capability. `payload.into_js(heap)` makes an instance of the base.
 The base has `final: false`. The subclass declares `proto`, `construct: "illegal"`, `final`,
 `rustTraits` and the three attributes, which it does not inherit. The rest is the base's: how it is created and
 collected, its internal fields, which no member of the subclass names, and the memory it reports.
+
+With `webIDL` it can also declare `static`, and repeat a `construct` of the base that has `passStructure: true`, as
+`NodeEventTarget` does. It can stand between the base and a subclass with a `rustPath`.
 
 The subclass of a `refCounted` base, which extends nothing itself, can add `internalFields`, as `BunRequest` does to
 `Request`. It is final then. `create` takes a `RefPtr` to the struct, an instance is a
@@ -1166,6 +1171,8 @@ When the size grows, the member that grew it calls `heap.report_extra_memory(thi
 `ownClocks: ["now"]` gives each instance a function of its own, which optimized code calls directly. In Rust it is
 `fn now() -> f64`. It keeps the promises of a [`pure`](#what-the-compiler-reads) getter, except that two calls give two
 results, and it does not return NaN. The class has `extends`, a `rustPath` and `construct: "illegal"`.
+When Bun runs as `node`, the function is on the prototype instead, and throws unless `this` is an instance, or a
+proxy or a copy of one.
 
 ### `forBind`
 

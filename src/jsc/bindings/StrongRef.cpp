@@ -54,6 +54,8 @@ extern "C" StrongRefImpl* Bun__StrongRef__new(JSC::JSGlobalObject* globalObject,
     unsigned index;
     auto* block = StrongRootBlock::acquire(clientDataFast(vm), vm, index);
     block->set(vm, index, JSC::JSValue::decode(encodedValue));
+    if (block->isFull()) [[unlikely]]
+        block->unlistAsHavingRoom(clientDataFast(vm));
     return encodeStrongRef(block, index);
 }
 
@@ -72,14 +74,16 @@ extern "C" void Bun__StrongRef__delete(StrongRefImpl* _Nonnull ref)
     auto* block = decodeStrongRefBlock(ref);
     auto& vm = block->vm();
     auto* clientData = clientDataFast(vm);
+    if (block->isFull()) [[unlikely]]
+        block->listAsHavingRoom(clientData);
     bool empty = block->clear(decodeStrongRefIndex(ref));
-    // Mid-sweep (a JSCell destructor) only the slot may change; acquire() reclaims empties later.
-    if (vm.heap.mutatorState() == JSC::MutatorState::Sweeping) [[unlikely]]
+    if (!empty) [[likely]]
         return;
-    // This block just freed a slot, so the next acquire() should try it first
-    // (covers the FIFO pattern where the oldest-armed block gets room while
-    // the cursor sits at a full head).
-    clientData->m_strongRootBlockCursor = block;
-    if (empty) [[unlikely]]
-        StrongRootBlock::release(clientData, vm, block);
+    // Mid-sweep (a JSCell destructor) m_next must not change. Move the block to where acquire() reclaims it.
+    if (vm.heap.mutatorState() == JSC::MutatorState::Sweeping) {
+        block->unlistAsHavingRoom(clientData);
+        block->listAsHavingRoom(clientData);
+        return;
+    }
+    StrongRootBlock::release(clientData, vm, block);
 }

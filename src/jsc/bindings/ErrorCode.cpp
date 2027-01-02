@@ -163,12 +163,14 @@ static JSC::JSObject* createErrorPrototype(JSC::VM& vm, JSC::JSGlobalObject* glo
         break;
     }
 
-    prototype->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, String(name).releaseImpl()), 0);
+    constexpr unsigned dontEnum = static_cast<unsigned>(PropertyAttribute::DontEnum);
+    // Node assigns a name that is not that of the type.
+    prototype->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, String(name).releaseImpl()), name == errorTypeName(type) ? dontEnum : 0);
     prototype->putDirect(vm, WebCore::builtinNames(vm).codePublicName(), jsString(vm, String(code).releaseImpl()), 0);
     // Node's UnhandledPromiseRejection is no NodeError.
     if (code == "ERR_UNHANDLED_REJECTION"_s || isNodeNativeCryptoErrorCode(code))
         return prototype;
-    prototype->putDirect(vm, JSC::Identifiers::toStringAtom(), JSC::JSFunction::create(vm, globalObject, 0, "toString"_s, NodeError_proto_toString, JSC::ImplementationVisibility::Private), 0);
+    prototype->putDirect(vm, JSC::Identifiers::toStringAtom(), JSC::JSFunction::create(vm, globalObject, 0, "toString"_s, NodeError_proto_toString, JSC::ImplementationVisibility::Private), dontEnum);
 
     return prototype;
 }

@@ -439,6 +439,7 @@ export const calls: Record<string, string[]> = {
   "%BlockList%": ['import { BlockList } from "node:net";\nnew BlockList()'],
   "%MIMEParams%": ['import { MIMEParams } from "node:util";\nnew MIMEParams()'],
   "%MIMEType%": ['import { MIMEType } from "node:util";\nnew MIMEType("text/plain;a=b")'],
+  "%NodeEventTarget%": ["new (Object.getPrototypeOf(MessagePort))()"],
   "%ChannelWrap%": ['import { Resolver } from "node:dns";\nnew (new Resolver()._handle.constructor)(-1, 4, 0)'],
   "%SocketAddress%": [
     'import { SocketAddress } from "node:net";\nnew SocketAddress({ address: "127.0.0.1", port: 1 })',
@@ -700,7 +701,6 @@ export const notCalled: Record<string, string> = {
   "%DTLSContext%": ofOneModule("node:dtls"),
   "native:Bindgen:node_cluster_binding.bind.ts:clusterSockName": ofOneModule("internal/net/bound_handle"),
   "native:Bindgen:node_module_binding.bind.ts:stripTypeScriptTypes": ofOneModule("internal/modules/typescript"),
-  "native:Bindgen:node_timing.bind.ts:loopCounters": ofOneModule("node:perf_hooks"),
   "native:Bindgen:node_timing.bind.ts:loopTimes": ofOneModule("node:perf_hooks"),
   "native:Bindgen:node_tls_binding.bind.ts:getCertificateCompressionAlgorithms": ofOneModule("node:tls"),
   "native:Bindgen:DOMURL.bind.ts:previewURLSearchParamsIterator": ofOneModule("internal/util/inspect"),

@@ -146,6 +146,7 @@ export default b.declarations(
   bagOfFunctions(vmBinding, {
     createContext: undeclaredFunction,
     isContext: answering(b.bool),
+    countContexts: answering(b.f64),
     compileFunction: undeclaredFunction,
     kLinked: b.property(b.f64),
     kEvaluated: b.property(b.f64),

@@ -600,6 +600,8 @@ pub mod store {
     enum Storage {
         Heap(Vec<u8>),
         Static(&'static [u8]),
+        /// All the bytes of a store that is not itself `Shared`.
+        Shared(RefPtr<Store>),
         #[cfg(unix)]
         Mapped(bun_sys::Mmap),
     }
@@ -653,17 +655,18 @@ pub mod store {
             match &self.storage {
                 Storage::Heap(bytes) => bytes,
                 Storage::Static(bytes) => bytes,
+                Storage::Shared(owner) => owner.shared_view(),
                 // SAFETY: the contract of `from_mapping`.
                 #[cfg(unix)]
                 Storage::Mapped(mapping) => unsafe { mapping.as_slice() },
             }
         }
 
-        /// `None` for the bytes of [`Self::init_static`], which are read-only.
+        /// `None` for static or shared bytes, which are read-only.
         pub fn as_mut_ptr(&mut self) -> Option<*mut u8> {
             match &mut self.storage {
                 Storage::Heap(bytes) => Some(bytes.as_mut_ptr()),
-                Storage::Static(_) => None,
+                Storage::Static(_) | Storage::Shared(_) => None,
                 #[cfg(unix)]
                 Storage::Mapped(mapping) => Some(mapping.as_ptr()),
             }
@@ -916,6 +919,30 @@ pub mod store {
             self.ref_count.has_one_ref()
         }
 
+        /// A new store with the same bytes and name, without copying the bytes. `None` unless they are in memory.
+        pub fn share_bytes(this: &RefPtr<Store>) -> Option<RefPtr<Store>> {
+            let Data::Bytes(bytes) = &this.data else {
+                return None;
+            };
+            // Sharing would keep the descriptor open.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if bytes.memfd().is_some() {
+                return None;
+            }
+            let owner = match &bytes.storage {
+                Storage::Shared(owner) => owner,
+                _ => this,
+            };
+            let data = Data::Bytes(Bytes {
+                stored_name: bytes.stored_name.clone(),
+                ..Bytes::new(Storage::Shared(owner.clone()))
+            });
+            Some(RefPtr::new(Store::new(
+                data,
+                bun_http_types::MimeType::NONE,
+            )))
+        }
+
         /// As `Arc::get_mut`.
         #[inline]
         pub fn get_mut(this: &mut RefPtr<Store>) -> Option<&mut Data> {
@@ -953,6 +980,10 @@ pub mod serializable {
     /// What an object and its clones have in common.
     pub trait Shared: Send + Sync {
         fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a>;
+
+        fn memory_cost(&self) -> usize {
+            0
+        }
     }
 
     bun_core::declare_linked! {
@@ -977,7 +1008,7 @@ pub mod serializable {
         }
     }
 
-    /// `None` unless it is a `BlockList`, a `Histogram` or a `SocketAddress`.
+    /// `None` unless it is a `BlockList`, a `Histogram`, a `SocketAddress` or a `Blob` that is worth sharing.
     pub(crate) fn share(value: JSValue) -> Option<Box<dyn Shared>> {
         __bun_share_with_clones(value)
     }

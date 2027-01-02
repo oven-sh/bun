@@ -54,6 +54,11 @@ impl Event {
         Self::new(flags)
     }
 
+    /// For one that script has native code create, with no options.
+    pub(super) fn untrusted_with_defaults() -> Self {
+        Self::new(Flags::empty())
+    }
+
     /// For one that native code fires.
     pub(super) fn trusted() -> Self {
         Self::new(Flags::TRUSTED)

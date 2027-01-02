@@ -49,8 +49,7 @@ public:
         // Operation state.
         // The promise pipeTo() returned. Roots nothing by itself; kept so finalize can settle it.
         Promise,
-        // The promise of the write we are currently reacting to (the pipe reacts to EVERY
-        // write-request promise).
+        // The promise of the newest write, which a shutdown waits for.
         CurrentWrite,
         // "shutdown with an action": the action's promise while it is pending.
         ShutdownActionPromise,
@@ -117,8 +116,7 @@ public:
     void onDestClosedFulfilled(JSC::JSGlobalObject*);
     void onDestClosedRejected(JSC::JSGlobalObject*, JSC::JSValue error);
     void onWriterReadyFulfilled(JSC::JSGlobalObject*);
-    // Registered as BOTH the fulfillment and the rejection handler of every write promise.
-    void onWriteSettled(JSC::JSGlobalObject*);
+    void onChunkDeferredWrite(JSC::JSGlobalObject*, JSC::JSValue chunk);
     void onWritesFinishedForShutdown(JSC::JSGlobalObject*);
     void onShutdownActionFulfilled(JSC::JSGlobalObject*);
     void onShutdownActionRejected(JSC::JSGlobalObject*, JSC::JSValue error);
@@ -164,6 +162,10 @@ public:
     bool m_finalized : 1 { false };
     // a read has been issued and its read request has not settled yet.
     bool m_readInFlight : 1 { false };
+    // a chunk may have been read whose write is not currentWrite yet.
+    bool m_holdsChunk : 1 { false };
+    // the shutdown stopped at m_holdsChunk; whoever clears that resumes it.
+    bool m_shutdownAwaitsChunk : 1 { false };
     bool m_preventClose : 1 { false };
     bool m_preventAbort : 1 { false };
     bool m_preventCancel : 1 { false };

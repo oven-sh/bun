@@ -943,6 +943,8 @@ bitflags::bitflags! {
         const HTTP_RESPONSE_PENDING         = 8;
         const HTTP_CONNECTION_CLOSE         = 16;
         const HTTP_REQUEST_BODY_TOO_LARGE   = 128;
+        const HTTP_BODY_CHUNKED             = 1 << 9;
+        const HTTP_BODY_UNTIL_CLOSE         = 2 << 9;
         const HTTP_BODY_MASK                = 3 << 9;
         const HTTP_NODE_RECEIVED_FIN        = 1 << 15;
         const HTTP_NODE_CLOSE_AFTER_MESSAGE = 1 << 20;
@@ -975,6 +977,17 @@ impl State {
     #[inline]
     pub fn is_body_counted_by_length(self) -> bool {
         !self.intersects(State::HTTP_BODY_MASK)
+    }
+
+    #[inline]
+    pub fn is_body_chunked(self) -> bool {
+        self.bits() & State::HTTP_BODY_MASK.bits() == State::HTTP_BODY_CHUNKED.bits()
+    }
+
+    /// The peer can't tell such a body from one that was cut short.
+    #[inline]
+    pub fn is_body_ended_by_close(self) -> bool {
+        self.bits() & State::HTTP_BODY_MASK.bits() == State::HTTP_BODY_UNTIL_CLOSE.bits()
     }
 
     #[inline]

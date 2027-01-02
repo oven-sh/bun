@@ -264,7 +264,7 @@ JSValue JSReadableStreamDefaultController::dequeueChunkForRead(JSGlobalObject* g
     ASSERT(!m_queue.isEmpty());
     JSValue chunk;
     {
-        WTF::Locker locker { cellLock() };
+        LockerDuringMarking locker { scope.vm(), this };
         chunk = m_queue.dequeueValue(locker);
     }
     if (m_closeRequested && m_queue.isEmpty()) {
@@ -328,20 +328,19 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSDefaultControllerStartRejected,
     return JSValue::encode(jsUndefined());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSDefaultControllerPullFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))
+void webStreamsJob_onRSDefaultControllerPullFulfilled(JSGlobalObject* globalObject, JSValue, JSValue context)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* controller = dynamicDowncast<JSReadableStreamDefaultController>(callFrame->argument(1));
+    auto* controller = dynamicDowncast<JSReadableStreamDefaultController>(context);
     if (!controller) [[unlikely]]
-        return JSValue::encode(jsUndefined());
+        return;
     controller->m_pulling = false;
     if (controller->m_pullAgain) {
         controller->m_pullAgain = false;
         readableStreamDefaultControllerCallPullIfNeeded(globalObject, controller, MayDefer::No);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, );
     }
-    return JSValue::encode(jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSDefaultControllerPullRejected, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -423,7 +422,7 @@ void readableStreamDefaultControllerCallPullIfNeeded(JSGlobalObject* globalObjec
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (!readableStreamDefaultControllerShouldCallPull(controller))
+    if (controller->m_algorithms.isJavaScriptWithoutPull() || !readableStreamDefaultControllerShouldCallPull(controller))
         return;
     if (controller->m_pulling) {
         controller->m_pullAgain = true;
@@ -435,7 +434,7 @@ void readableStreamDefaultControllerCallPullIfNeeded(JSGlobalObject* globalObjec
     // The fulfillment handler sees m_pullAgain and runs this pull from its microtask (see streamLinkMustDefer).
     if (mayDefer == MayDefer::Yes && controller->m_algorithms.linksAnotherStream() && streamLinkMustDefer(vm)) [[unlikely]] {
         controller->m_pullAgain = true;
-        return queueStreamsMicrotask(globalObject, runtime->onRSDefaultControllerPullFulfilled(), jsUndefined(), controller);
+        return runtime->queueJob(globalObject, JSStreamsRuntime::Job::onRSDefaultControllerPullFulfilled, jsUndefined(), controller);
     }
     JSPromise* pullPromise = performDefaultControllerPullAlgorithm(vm, globalObject, controller);
     RETURN_IF_EXCEPTION(scope, void());
@@ -444,7 +443,7 @@ void readableStreamDefaultControllerCallPullIfNeeded(JSGlobalObject* globalObjec
     // wrapper promise and performPromiseThen reactions while keeping the spec's microtask
     // boundary (m_pulling stays set until then, so pull-call count is unchanged).
     if (!pullPromise || pullPromise->status() == JSPromise::Status::Fulfilled)
-        return queueStreamsMicrotask(globalObject, runtime->onRSDefaultControllerPullFulfilled(), jsUndefined(), controller);
+        return runtime->queueJob(globalObject, JSStreamsRuntime::Job::onRSDefaultControllerPullFulfilled, jsUndefined(), controller);
     pullPromise->performPromiseThenWithContext(vm, globalObject, runtime->onRSDefaultControllerPullFulfilled(), runtime->onRSDefaultControllerPullRejected(), jsUndefined(), controller);
 }
 

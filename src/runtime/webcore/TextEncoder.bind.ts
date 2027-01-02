@@ -14,7 +14,7 @@ export const TextEncoder = b.class({
   construct: {},
   proto: {
     encoding: { getter: b.string.local, capability: "heap" },
-    encode: { args: { input: b.any }, returns: b.bufferSource, length: 1, ...js },
+    encode: { args: { input: b.any }, returns: b.bufferSource, length: 0, ...js },
     encodeInto: {
       args: { source: b.any, destination: b.any },
       returns: b.any.returning("object"),

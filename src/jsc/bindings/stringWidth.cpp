@@ -1048,6 +1048,8 @@ namespace StringWidth {
 // https://github.com/nodejs/node/blob/main/src/node_i18n.cc (GetColumnWidth)
 static uint32_t perCodePointColumnWidth(char32_t cp, bool ambiguousAsWide)
 {
+    if (isASCII(cp))
+        return isASCIIPrintable(cp);
     switch (u_getIntPropertyValue(static_cast<UChar32>(cp), UCHAR_EAST_ASIAN_WIDTH)) {
     case U_EA_FULLWIDTH:
     case U_EA_WIDE:

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_common.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1dd10190f02729fc74566c3328a01d6738fd628dae45459823472c568f445add.
+// Written against that file with the SHA-256 6ca76b7b78b2bd6d99770273093ebd2191e95f0d3f7f2819c9e196a93ee68046.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_common.js
@@ -89,7 +89,7 @@ function checkInvalidHeaderChar(val: $Node.HttpHeaderValue | Buffer, lenient: bo
   }
   if (lenient) {
     // eslint-disable-next-line no-control-regex
-    lenientHeaderCharRegex ??= /[\x00\x0a\x0d]|[^\x00-\xff]/;
+    lenientHeaderCharRegex ??= /[\x00\x0a\x0d\u0100-\uffff]/;
     return RegExpPrototypeExec.$call(lenientHeaderCharRegex, val) !== null;
   }
   strictHeaderCharRegex ??= /[^\t\x20-\x7e\x80-\xff]/;

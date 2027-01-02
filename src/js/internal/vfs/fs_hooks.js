@@ -279,7 +279,8 @@ function hookExists(binding) {
 
 // The native copy does not come down to the operations above.
 function hookCopy(binding) {
-  const { validateCpOptions, cpSyncFn } = require("internal/fs/cp-sync");
+  const { validateCpOptions, cpSyncFn, noteVirtualFileSystem } = require("internal/fs/cp-sync");
+  noteVirtualFileSystem();
   const { cp, cpSync } = binding;
   binding.cp = function (src, dest, recursive, errorOnExist, force, mode) {
     if (vfsState.handlers === null) return cp.$apply(binding, arguments);

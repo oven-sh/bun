@@ -452,7 +452,7 @@ JSValue createNodeTTYWrapObject(JSC::JSGlobalObject* globalObject)
     TTYWrapPrototype* prototype = TTYWrapPrototype::create(vm, globalObject, TTYWrapPrototype::createStructure(vm, globalObject));
     TTYWrapConstructor* constructor = TTYWrapConstructor::create(vm, globalObject, TTYWrapConstructor::createStructure(vm, globalObject, globalObject->functionPrototype()), prototype);
 
-    obj->putDirect(vm, Identifier::fromString(vm, "TTY"_s), constructor, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete);
+    obj->putDirect(vm, Identifier::fromString(vm, "TTY"_s), constructor, 0);
 
     return obj;
 }

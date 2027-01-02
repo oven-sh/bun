@@ -1,11 +1,75 @@
 import { deserialize, serialize } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, rss, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, rss, tempDir } from "harness";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import v8 from "node:v8";
 
 describe("structuredClone with Blob and File", () => {
+  describe.each([4095, 4096, 9 << 20])("of %d bytes", size => {
+    test("a clone has what a serialized copy has", () => {
+      const bytes = Buffer.alloc(size, "abc");
+      const file = new File([bytes], "é.txt", { type: "text/x-a", lastModified: 5 });
+      for (const blob of [
+        new Blob([bytes]),
+        new Blob([bytes, "d"], { type: "a/b" }),
+        new Blob([bytes]).slice(1),
+        file,
+      ]) {
+        const [clone, again] = structuredClone(structuredClone([blob, blob]));
+        expect(again).toBe(clone);
+        expect(clone.constructor).toBe(blob.constructor);
+        expect(Buffer.from(serialize(clone)).equals(Buffer.from(serialize(blob)))).toBe(true);
+      }
+    });
+
+    test("writing to the bytes read from one blob leaves the others alone", async () => {
+      const bytes = Buffer.alloc(size, "abc");
+      // Once the blobs are collected, a body is the only owner of its store.
+      const bodies = (blob => [structuredClone(blob), blob, structuredClone(blob)].map(it => new Response(it)))(
+        new Blob([bytes]),
+      );
+      Bun.gc(true);
+      for (const body of bodies) {
+        const read = await body.bytes();
+        expect(bytes.equals(read)).toBe(true);
+        read.fill(0);
+      }
+    });
+  });
+
   describe("Blob structured clone", () => {
+    test("clones do not copy the bytes", () => {
+      const blob = new Blob([Buffer.alloc(512 << 10, "a")]);
+      const before = rss();
+      const clones = Array.from({ length: 512 }, () => structuredClone(blob));
+      // Copies take 256 MB.
+      expect((rss() - before) / 1024 / 1024).toBeLessThan(isASAN ? 128 : 64);
+      expect(clones.map(it => it.size)).toEqual(Array(512).fill(blob.size));
+    });
+
+    test.skipIf(!isLinux)("clones of large blobs hold no file descriptor", () => {
+      const bytes = Buffer.alloc(8 << 20, "a");
+      Bun.gc(true);
+      const before = readdirSync("/proc/self/fd").length;
+      const clones = Array.from({ length: 12 }, () => structuredClone(new Blob([bytes])));
+      Bun.gc(true);
+      expect(readdirSync("/proc/self/fd").length - before).toBeLessThan(clones.length / 2);
+    });
+
+    test("reading a broadcast blob does not change it for another receiver", async () => {
+      const [sender, ...receivers] = Array.from({ length: 3 }, () => new BroadcastChannel("shared-blob"));
+      try {
+        const received = receivers.map(it => new Promise<Blob>(resolve => (it.onmessage = e => resolve(e.data))));
+        sender.postMessage(new Blob([Buffer.from("\uFEFF"), Buffer.alloc(5000, "a")]));
+        const [first, second] = await Promise.all(received);
+        await first.text();
+        expect(await second.slice(1, 5).text()).toBe("\uFFFD\uFFFDaa");
+      } finally {
+        for (const channel of [sender, ...receivers]) channel.close();
+      }
+    });
+
     test("slices and re-slices serialize only their own byte windows", async () => {
       const before = "BEFORE-WINDOW-0123456789";
       const middle = "public-window-payload";

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { tmpdirSync } from "harness";
+import { bunEnv, bunExe, tmpdirSync } from "harness";
 
 import { ok } from "node:assert/strict";
 
@@ -289,3 +289,30 @@ describe("WebAssembly.instantiateStreaming", () => {
     );
   });
 });
+
+describe.concurrent.each(["compileStreaming", "instantiateStreaming"])(
+  "WebAssembly.%s keeps the process alive",
+  name => {
+    test.each([
+      ["for a buffer", "bytes", "fulfilled"],
+      ["for a stream", "new ReadableStream({ start: it => (it.enqueue(bytes), it.close()) })", "fulfilled"],
+      ["until an invalid function is found", "bytes.with(-1, 255)", "CompileError"],
+      ["until a truncated module is refused", "bytes.slice(0, -1)", "CompileError"],
+      ["but not for a stream that never ends", "new ReadableStream({ start: it => it.enqueue(bytes) })", ""],
+    ])("%s", async (_, body, outcome) => {
+      const script = `
+      const bytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 11);
+      (async () => {
+        let outcome;
+        for (let i = 0; i < 20; i++) {
+          const response = new Response(${body}, { headers: { "Content-Type": "application/wasm" } });
+          outcome = await WebAssembly.${name}(response).then(() => "fulfilled", error => error.name);
+        }
+        console.log(outcome);
+      })();`;
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: outcome, stderr: "", exitCode: 0 });
+    });
+  },
+);

@@ -70,6 +70,7 @@ export default {
     checkSyntaxNatively = checker;
   },
   checkSyntax,
+  checkCommonJSSyntax: (source: string, name: string) => compile(source, name, Goal.CommonJS),
   checkModuleSyntax: (source: string, name: string) => compile(source, name, Goal.Module),
   containsModuleSyntax,
   withV8Message,

@@ -11,6 +11,11 @@ function isIPv4(s: string | null | undefined) {
 }
 
 function isIPv6(s: string | null | undefined) {
+  // A host name is not worth compiling the pattern for.
+  // The first group of an address has at most four digits.
+  if (typeof s === "string" && s[0] !== ":" && s[1] !== ":" && s[2] !== ":" && s[3] !== ":" && s[4] !== ":") {
+    return false;
+  }
   return (IPv6Reg ??= new RegExp(
     "^(?:" +
       `(?:${v6Seg}:){7}(?:${v6Seg}|:)|` +

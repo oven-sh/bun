@@ -921,3 +921,27 @@ test.concurrent.skipIf(!isWindows).each([
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "end\n", stderr: "", exitCode: 0 });
 });
+
+describe.each([
+  ["process.stdout", `process.stdout`],
+  [
+    "child.stdin",
+    `require("child_process").spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { stdio: ["pipe", 1, 2] }).stdin`,
+  ],
+])("%s.write()", (_, stream) => {
+  test.concurrent("uses the encoding", async () => {
+    const script = `
+      const stream = ${stream};
+      stream.write("61", "hex");
+      stream.write("Yg==", "base64", () => {});
+      stream.write("\\xc3\\xa9", "latin1");
+      stream.write("c", "utf16le");
+      stream.write(Buffer.from("64"), "hex");
+      stream.setDefaultEncoding("hex");
+      stream.write("65");
+      stream.write("66", "utf8");
+      stream.end();`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["abéc\x0064e66", "", 0]);
+  });
+});

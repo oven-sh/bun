@@ -383,3 +383,18 @@ describe.concurrent("as bun, the global console writes to the descriptor", () =>
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "300\n", stderr: "", exitCode: 0 });
   });
 });
+
+test.each(["log", "error"] as const)("Console#%s of one string does not ask for the color depth", method => {
+  const seen: string[] = [];
+  const stream = new Writable({
+    write(chunk, _encoding, callback) {
+      seen.push(String(chunk));
+      callback();
+    },
+  });
+  Object.defineProperty(stream, "isTTY", { get: () => void seen.push("isTTY") });
+  const inspectOptions = {};
+  new Console({ stdout: stream, inspectOptions })[method]("100%% %s");
+  expect(seen).toEqual(["100%% %s\n"]);
+  expect(Object.keys(inspectOptions)).toEqual([]);
+});

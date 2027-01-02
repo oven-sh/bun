@@ -408,8 +408,9 @@ IncomingMessage.prototype._destroy = function _destroy(err, cb) {
     // (node's _destroy null-socket check).
     this[kHandle] = undefined;
     handle.onabort = handle.ondata = undefined;
-    if (!handle.finished && shouldEmitAborted && this.socket) {
-      handle.abort();
+    if (!handle.finished && shouldEmitAborted) {
+      const socket = this.socket;
+      if (socket) handle.abort(!!socket.writableCorked);
     }
     const socket = this.socket;
     if (socket && !socket.destroyed && shouldEmitAborted) {

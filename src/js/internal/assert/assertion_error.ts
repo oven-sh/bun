@@ -232,6 +232,21 @@ function createErrDiff(actual, expected, operator, customMessage, diffType = "si
     } else {
       message = myersDiffMessage.message;
 
+      if (operator === "partialDeepStrictEqual" && colors.hasColors) {
+        // What only `actual` has is no mismatch here, so it is gray.
+        const { gray, green, red, white } = colors;
+        const inserted = `${green}+${white}`;
+        const insertedLength = inserted.length;
+        const lines = StringPrototypeSplit.$call(message, "\n");
+        for (let i = 0; i < lines.length; i++) {
+          if (StringPrototypeSlice.$call(lines[i], 0, insertedLength) === inserted) {
+            lines[i] = `${gray} ${StringPrototypeSlice.$call(lines[i], insertedLength)}${white}`;
+          }
+        }
+        message = ArrayPrototypeJoin.$call(lines, "\n");
+        header = `${gray}actual${white} ${red}- expected${white}`;
+      }
+
       if (myersDiffMessage.skipped) {
         skipped = true;
       }

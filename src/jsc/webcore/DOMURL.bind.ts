@@ -17,6 +17,7 @@ const inspectCustom = {
 
 const iterates = { returns: b.instance(() => URLSearchParamsIterator), capability: "heap", passThis: true } as const;
 const needs = (requiredArguments: number) => ({ requiredArguments, webIDL: false, checksTermination: true });
+const changes = { passThis: true, ...heap } as const;
 const size = { getter: b.u32, rustName: "size" } as const;
 
 export const URLSearchParams = b.class({
@@ -25,20 +26,22 @@ export const URLSearchParams = b.class({
   jsType: "WebCore::JSAsJSONType",
   outlivesFeature: true,
   memoryCost: true,
+  estimatedSize: true,
   construct: { args: { init: b.any }, length: 0, passStructure: "onDemand", ...js },
+  internalFields: { serialized: b.string.local },
   proto: {
-    append: { args: { name: kept, value: kept }, ...needs(2), throws: true },
-    delete: { args: { name: read, value: read.optional }, ...needs(1), ...heap },
+    append: { args: { name: kept, value: kept }, ...needs(2), ...changes },
+    delete: { args: { name: read, value: read.optional }, ...needs(1), ...changes },
     get: { args: { name: read }, returns: b.string.local.nullable, ...needs(1), ...heap },
     getAll: { args: { name: read }, returns: b.jsArray, ...needs(1), passThis: true, ...heap },
     has: { args: { name: read, value: read.optional }, returns: b.bool, ...needs(1), ...heap },
-    set: { args: { name: kept, value: kept }, ...needs(2), ...heap },
-    sort: {},
+    set: { args: { name: kept, value: kept }, ...needs(2), ...changes },
+    sort: { passThis: true },
     entries: iterates,
     keys: iterates,
     values: iterates,
     forEach: { args: { callback: b.any, thisArg: b.any }, length: 1, passThis: true, ...js },
-    toString: { returns: b.string.local, rustName: "to_js_string", ...heap },
+    toString: { returns: b.string.local, rustName: "to_js_string", passThis: true, ...heap },
     toJSON: { returns: b.object, rustName: "to_json", calledFromCpp: true, ...heap },
     length: { ...size, enumerable: false, configurable: false },
     size,

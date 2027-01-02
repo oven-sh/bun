@@ -1,7 +1,8 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import { targetsOfEventsCell } from "../../codegen/builtins/host/native-cells.ts";
 import * as table from "../../codegen/builtins/lib.ts";
 import { Event } from "./Event.bind.ts";
-import { EventTarget } from "./EventTarget.bind.ts";
+import { EventTarget, NodeEventTarget } from "./EventTarget.bind.ts";
 
 const eventHandler = { getter: b.any, capability: "heap", throws: true, passThis: true, setter: true } as const;
 const flag = b.bool.loose.default(false);
@@ -11,7 +12,7 @@ const firesEvents = table.createdIn(table.instance("MessageEvent"), table.native
 export const MessagePort = b.class({
   rustPath: "crate::webcore::MessagePortRef",
   rustTarget: "crate::webcore::MessagePort",
-  extends: EventTarget,
+  extends: NodeEventTarget,
   webIDL: true,
   construct: "illegal",
   errorCodeIfCalled: "ERR_CONSTRUCT_CALL_INVALID",
@@ -29,7 +30,17 @@ export const MessagePort = b.class({
       ...js,
     },
     start: { capability: "heap", passThis: true },
-    close: { rustName: "do_close", ...js },
+    close: {
+      args: { callback: b.any },
+      uses: {
+        this: [...table.retainedByNativeCode, table.storedIn(table.nativeCell(targetsOfEventsCell))],
+        callback: [table.everything],
+      },
+      length: 1,
+      rustName: "do_close",
+      passThis: true,
+      ...js,
+    },
     ref: { rustName: "do_ref" },
     unref: { rustName: "do_unref" },
     hasRef: { returns: b.bool },

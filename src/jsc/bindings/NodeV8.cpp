@@ -1,6 +1,7 @@
 // Native support for the parts of `node:v8` that need to observe the
 // JavaScriptCore heap directly.
 #include "root.h"
+#include "headers.h"
 
 #include "BunClientData.h"
 #include "BunHeapSampler.h"
@@ -20,7 +21,7 @@
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/JSString.h>
 #include <JavaScriptCore/ObjectConstructor.h>
-#include <JavaScriptCore/SubspaceInlines.h>
+#include <JavaScriptCore/PreventCollectionScope.h>
 #include <wtf/StdLibExtras.h>
 
 extern "C" void Bun__zeroStackBelow();
@@ -212,34 +213,39 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGenerateHeapSnapshotWithNumericValues, (JSGlo
 
 #pragma clang attribute pop
 
-static size_t globalObjectCount(VM& vm, JSGlobalObject* globalObject)
-{
-    size_t count = 0;
-    HeapIterationScope iterationScope(vm.heap);
-    for (Subspace* subspace : std::array<Subspace*, 2> { defaultGlobalObject(globalObject)->subspace(), WebCore::clientData(vm)->heapData().subspaces().m_subspaceForNodeVMGlobalObject }) {
-        if (subspace)
-            subspace->forEachLiveCell([&](HeapCell*, HeapCell::Kind) { count++; });
-    }
-    return count;
-}
-
 JSC_DEFINE_HOST_FUNCTION(jsFunctionGetHeapSizes, (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = JSC::getVM(globalObject);
     size_t limit = heapSizeLimit(vm);
-    size_t old = limit ? vm.heap.bytesCountedTowardSizeLimit() : vm.heap.size();
-    JSObject* sizes = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
-    auto put = [&](ASCIILiteral name, size_t value) {
-        sizes->putDirect(vm, Identifier::fromString(vm, name), jsNumber(value));
+    auto* clientData = WebCore::clientData(vm);
+    // The young limit only starts a concurrent collection, and the engine does not pace script by it.
+    // The wait grows with the heap, so only a small one is waited for.
+    size_t youngLimit = clientData->heapLimit.maxYoungGenerationSize;
+    size_t young = vm.heap.bytesAllocatedSinceLastCollection();
+    bool isSmall = vm.heap.bytesCountedTowardSizeLimit() + young < 32 * MB;
+    if (youngLimit && isSmall && young > youngLimit * JSC::Options::concurrentGCMaxHeadroom() && !vm.heap.isDeferred()) {
+        PreventCollectionScope waitForCollection(vm.heap);
+    }
+    // The same as process.memoryUsage().heapUsed: heap.size() walks every block.
+    size_t used = clientData->heapSizeAfterLastCollection();
+    if (!used)
+        used = vm.heap.blockBytesAllocated();
+    size_t old = limit ? vm.heap.bytesCountedTowardSizeLimit() : used;
+    size_t peakRSS = 0;
+    getPeakRSS(&peakRSS);
+    size_t capacity = vm.heap.capacity();
+    // In the order of HeapSize in node/v8.ts.
+    const JSValue sizes[] = {
+        jsNumber(limit),
+        jsNumber(old),
+        jsNumber(limit ? old : std::max(old, capacity)),
+        jsNumber(limit ? vm.heap.bytesAllocatedSinceLastCollection() : 0),
+        jsNumber(capacity),
+        jsNumber(vm.heap.extraMemorySize()),
+        jsNumber(clientData->globalObjectCount()),
+        jsNumber(peakRSS),
     };
-    put("limit"_s, limit);
-    put("old"_s, old);
-    put("oldCapacity"_s, limit ? old : vm.heap.capacity());
-    put("young"_s, limit ? vm.heap.bytesAllocatedSinceLastCollection() : 0);
-    put("capacity"_s, vm.heap.capacity());
-    put("external"_s, vm.heap.extraMemorySize());
-    put("contexts"_s, globalObjectCount(vm, globalObject));
-    return JSValue::encode(sizes);
+    return JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), sizes, std::size(sizes)));
 }
 
 __attribute__((minsize)) JSC::JSValue createNodeV8Binding(JSC::JSGlobalObject* globalObject)

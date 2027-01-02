@@ -10,7 +10,6 @@ const PromiseReject = Promise.$reject.bind(Promise);
 const PromisePrototypeThen = $Promise.prototype.$then;
 const ArrayPrototypePush = Array.prototype.push;
 const NumberIsNaN = Number.isNaN;
-const ObjectDefineProperty = Object.defineProperty;
 
 const kEmpty = Symbol("kEmpty");
 const kEof = Symbol("kEof");
@@ -331,7 +330,6 @@ function drop(this: $Node.Readable, number: number, options?: Options) {
     }
   }.$call(this);
 }
-ObjectDefineProperty(drop, "length", { __proto__: null, value: 1 });
 
 function take(this: $Node.Readable, number: number, options?: Options) {
   if (options != null) {
@@ -361,8 +359,8 @@ function take(this: $Node.Readable, number: number, options?: Options) {
     }
   }.$call(this);
 }
-ObjectDefineProperty(take, "length", { __proto__: null, value: 1 });
 
+// Each also needs a row in `operators` of readable.ts.
 export default {
   streamReturningOperators: {
     drop,

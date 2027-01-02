@@ -162,7 +162,9 @@ export const hasNoFunctionSource = `${cantBeUsed} because it was built with --no
 
 // A module of the library carries these out, and the image has the modules that the program uses. They print or write something for whoever started the program, which does the same without them.
 export const ignoredWithAWarning: Record<string, string[]> = {
-  ...themselves("--trace-env --trace-env-js-stack --trace-exit --trace-sync-io --trace-events-enabled --experimental-vfs"),
+  ...themselves(
+    "--trace-env --trace-env-js-stack --trace-exit --trace-sigint --trace-sync-io --trace-events-enabled --experimental-vfs",
+  ),
   "--trace-event-categories": ["--trace-event-categories=node", "--trace-event-categories node"],
   "--trace-event-file-pattern": ["--trace-event-file-pattern=trace.log"],
   ...themselves(
@@ -201,7 +203,10 @@ export const obeyedWhereTheProgramUsesTheFeature: Record<string, { forms: string
     forms: ["--fetch-preconnect=http://127.0.0.1:9", "--fetch-preconnect http://127.0.0.1:9"],
     program: "calls-fetch.ts",
   },
-  "--redis-preconnect": { forms: ["--redis-preconnect", "--redis_preconnect"], program: "constructs-a-redis-client.ts" },
+  "--redis-preconnect": {
+    forms: ["--redis-preconnect", "--redis_preconnect"],
+    program: "constructs-a-redis-client.ts",
+  },
 };
 export const obeyedWhereTheFeatureIsAllowed: Record<string, { forms: string[]; allow: Bun.Build.TrimFeature }> = {
   "-i": { forms: ["-i"], allow: "install" },

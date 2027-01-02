@@ -367,6 +367,7 @@ function applyReportOptions(getOptionValue) {
   applyReportOptions(getOptionValue);
   if (Bun.isMainThread) {
     if (getOptionValue("--entry-url")) require("internal/shared").emitExperimentalWarning("--entry-url");
+    if (getOptionValue("--trace-sigint")) $newCppFunction("TraceSigint.cpp", "jsFunctionSetTraceSigint", 1)(true);
     const signal = getOptionValue("--heapsnapshot-signal");
     if (signal) installHeapSnapshotSignalHandler(signal, getOptionValue("--diagnostic-dir"));
   }

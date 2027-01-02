@@ -6,6 +6,7 @@ use crate::webcore::jsc::{self as jsc, JSGlobalObject, JSString, JSValue};
 use bun_core::strings;
 use bun_jsc::HostReturn as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
+use bun_simdutf_sys::simdutf;
 use core::mem::MaybeUninit;
 use std::collections::TryReserveError;
 
@@ -137,12 +138,25 @@ impl TextDecoder {
         }
 
         let (pairs, rest) = remain.as_chunks::<2>();
-        for &[first, second] in pairs {
-            self.process_code_unit_utf16(
-                &mut output,
-                &mut saw_error,
-                Self::code_unit_from_bytes_utf16::<BIG_ENDIAN>(u16::from(first), u16::from(second)),
-            );
+        for block in pairs.chunks(512) {
+            let units = block.iter().map(|&pair| {
+                if BIG_ENDIAN {
+                    u16::from_be_bytes(pair)
+                } else {
+                    u16::from_le_bytes(pair)
+                }
+            });
+            if self.lead_surrogate.is_none() {
+                let start = output.len();
+                output.extend(units.clone());
+                if simdutf::validate::utf16le(&output[start..]) {
+                    continue;
+                }
+                output.truncate(start);
+            }
+            for unit in units {
+                self.process_code_unit_utf16(&mut output, &mut saw_error, unit);
+            }
         }
         if let [lead_byte] = *rest {
             self.lead_byte = Some(lead_byte);
@@ -255,11 +269,12 @@ impl TextDecoder {
             self.lead_byte = None;
             self.lead_surrogate = None;
         }
-        if stream {
-            self.decode_slice::<false>(heap, chunk)
+        let string = if stream {
+            self.decode_slice::<false>(heap, chunk)?
         } else {
-            self.decode_slice::<true>(heap, chunk)
-        }
+            self.decode_slice::<true>(heap, chunk)?
+        };
+        Ok(heap.did_decode_string(string))
     }
 
     /// An answer that is too long or cannot be allocated changes nothing that is carried to the next chunk, unless encoding_rs has read this one.
@@ -273,14 +288,13 @@ impl TextDecoder {
                 if buffer_slice.len() > bun_core::String::max_length() {
                     return Err(heap.string_too_long());
                 }
-                if strings::is_all_ascii(buffer_slice) {
+                // The "latin1" of TextDecoder is CP1252.
+                if strings::is_all_ascii(buffer_slice)
+                    || strings::is_cp1252_same_as_latin1(buffer_slice)
+                {
                     return heap.try_create_latin1_string(buffer_slice);
                 }
 
-                // It's unintuitive that we encode Latin1 as UTF16 even though the engine natively supports Latin1 strings...
-                // However, this is also what WebKit seems to do.
-                //
-                // => The reason we need to encode it is because TextDecoder "latin1" is actually CP1252, while WebKit latin1 is 8-bit utf-16
                 let out_length = strings::element_length_cp1252_into_utf16(buffer_slice);
                 let mut units: Vec<u16> = Vec::new();
                 units

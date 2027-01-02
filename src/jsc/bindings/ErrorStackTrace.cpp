@@ -121,7 +121,7 @@ JSCStackTrace JSCStackTrace::fromExisting(JSC::VM& vm, const WTF::Vector<JSC::St
 
     newFrames.reserveInitialCapacity(frameCount);
     for (size_t i = 0; i < frameCount; i++) {
-        if (JSC::Options::useV8StackTraces() && isFrameOmittedByV8(vm, existingFrames, i)) [[unlikely]]
+        if (JSC::Options::useV8StackTraces() && (isTimerDispatchFrame(existingFrames[i]) || isFrameOmittedByV8(vm, existingFrames, i))) [[unlikely]]
             continue;
         if (!isImplementationVisibilityPrivate(existingFrames.at(i))) {
             newFrames.constructAndAppend(vm, existingFrames.at(i));
@@ -299,6 +299,12 @@ JSC::LineColumn lineAndColumn(const JSC::StackFrame& frame)
         return { static_cast<unsigned>(position.line().oneBasedInt()), static_cast<unsigned>(position.column().oneBasedInt()) };
     }
     return frame.computeLineAndColumn();
+}
+
+String evalOrigin(const JSC::StackFrame& frame)
+{
+    auto* provider = frame.codeBlock() ? frame.codeBlock()->source().provider() : nullptr;
+    return provider && !provider->evalOrigin().isNull() && provider->sourceURLDirective().isEmpty() ? provider->evalOrigin() : String();
 }
 
 JSCStackFrame::JSCStackFrame(JSC::VM& vm, const JSC::StackFrame& frame)
@@ -983,6 +989,34 @@ NEVER_INLINE bool isFrameOmittedByV8(JSC::VM& vm, const WTF::Vector<JSC::StackFr
     return isNodeVMBinding && sourceURL(vm, frames[index + 1]) == "node:vm"_s;
 }
 
+// JSC calls this only while the stack is below its limit.
+void appendTimerDispatchFrame(JSC::VM& vm, JSC::JSCell* owner, WTF::Vector<JSC::StackFrame>& frames, size_t)
+{
+    // The inspector lists every frame of a JSC::Exception, which is no object.
+    if (frames.isEmpty() || !owner || !owner->isObject())
+        return;
+    JSValue receiver = frames.last().thisValue();
+    auto* codeBlock = frames.last().codeBlock();
+    if (!codeBlock || !receiver || !receiver.isObject())
+        return;
+    auto className = asObject(receiver)->classInfo()->className;
+    bool isTimeout = className == "Timeout"_s;
+    if (!isTimeout && className != "Immediate"_s)
+        return;
+    // What follows an `await` is called by the microtask queue.
+    if (isGeneratorOrAsyncFunctionBodyParseMode(codeBlock->unlinkedCodeBlock()->parseMode()))
+        return;
+    frames.append(JSC::StackFrame());
+    frames.last().setThisValue(vm, owner, jsBoolean(isTimeout));
+}
+
+// The positions are those of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/timers.js
+ASCIILiteral timerDispatchLine(const JSC::StackFrame& frame)
+{
+    bool isTimeout = frame.thisValue().asBoolean();
+    return isTimeout ? "\n    at listOnTimeout (node:internal/timers:685:17)"_s : "\n    at process.processImmediate (node:internal/timers:574:21)"_s;
+}
+
 static bool endsWithWord(StringView name, StringView word)
 {
     if (!name.endsWith(word))
@@ -1024,8 +1058,8 @@ NEVER_INLINE FrameNames frameNames(JSC::VM& vm, const JSC::StackFrame& frame)
     if (String url = (flags & FunctionNameFlags::Builtin) ? sourceURL(vm, frame) : String(); url.startsWith("internal:"_s))
         names.sourceURL = makeString("node:internal/"_s, StringView(url).substring(9));
 
-    if (auto* provider = codeBlock ? codeBlock->source().provider() : nullptr; provider && !provider->evalOrigin().isNull() && provider->sourceURLDirective().isEmpty()) {
-        names.evalOrigin = provider->evalOrigin();
+    names.evalOrigin = evalOrigin(frame);
+    if (!names.evalOrigin.isNull()) {
         names.sourceURL = makeStringWithFallback(names.evalOrigin, names.evalOrigin, ", <anonymous>"_s);
         if (name.isEmpty() || name == "anonymous"_s)
             name = "eval"_s;

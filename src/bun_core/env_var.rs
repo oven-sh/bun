@@ -527,6 +527,7 @@ new!(pub BUN_INTERNAL_CHECK_SCRIPTS: string, "BUN_INTERNAL_CHECK_SCRIPTS", {});
 // C++ Bun__WebView__hostMain. Never returns — no JSC, no VM.
 new!(pub BUN_INTERNAL_WEBVIEW_HOST: string, "BUN_INTERNAL_WEBVIEW_HOST", {});
 new!(pub NODE_OPTIONS: string, "NODE_OPTIONS", {});
+new!(pub NODE_PATH: string, "NODE_PATH", {});
 new!(pub BUN_INTERNAL_WATCHER_PID: unsigned, "BUN_INTERNAL_WATCHER_PID", {});
 new!(pub BUN_INTERNAL_WATCHER_FD: unsigned, "BUN_INTERNAL_WATCHER_FD", {});
 new!(pub NODE_PENDING_DEPRECATION: string, "NODE_PENDING_DEPRECATION", {});

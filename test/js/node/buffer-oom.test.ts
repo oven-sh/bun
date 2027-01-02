@@ -122,7 +122,7 @@ describe.skipIf(!isASAN && !isLinux)("TextDecoder reports an allocation that fai
 
   // The input is all zero bytes, which are ASCII.
   test.concurrent.skipIf(isASAN && !isDebug)(
-    "for the 8-bit string of all-ASCII bytes, which WTF allocates",
+    "for the 8-bit string of ASCII or Latin-1 bytes, which WTF allocates",
     async () => {
       const results = await underRefusal(`
       ${through}
@@ -133,6 +133,8 @@ describe.skipIf(!isASAN && !isLinux)("TextDecoder reports an allocation that fai
       await run("TextDecoderStream(utf-8)", () => through());
       await run("TextDecoderStream(utf-8, fatal)", () => through("utf-8", { fatal: true }));
       await run("TextDecoderStream(latin1)", () => through("latin1"));
+      input[0] = 0xe9;
+      await run("latin1, not ASCII", () => new TextDecoder("latin1").decode(input));
     `);
       expect(results).toEqual({
         "utf-8": allocationFailed,
@@ -142,6 +144,7 @@ describe.skipIf(!isASAN && !isLinux)("TextDecoder reports an allocation that fai
         "TextDecoderStream(utf-8)": allocationFailed,
         "TextDecoderStream(utf-8, fatal)": allocationFailed,
         "TextDecoderStream(latin1)": allocationFailed,
+        "latin1, not ASCII": allocationFailed,
       });
     },
   );
@@ -178,6 +181,7 @@ describe.skipIf(!isASAN && !isLinux)("TextDecoder reports an allocation that fai
 
       input[0] = 0xe9;
       await run("utf-8, not ASCII", () => new TextDecoder().decode(input));
+      input[0] = 0x80; // The euro sign, which needs a 16-bit string.
       await run("latin1, not ASCII", () => new TextDecoder("latin1").decode(input));
     `);
     expect(results).toEqual({

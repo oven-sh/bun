@@ -191,6 +191,13 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
       ["--node-options=--permission tool", {}, refused],
       ["'--node-options=--no-warnings --permission' tool", {}, refused],
       [`'--node-options=--permission "' tool`, {}, refused],
+      [`--node-options=--"permission" tool`, {}, refused],
+      [`'--node-options=--"permission" "' tool`, {}, refused],
+      ["tool", { BUN_OPTIONS: `--node-options='--"permission"'` }, refused],
+      ["'--node-options=\t--permission' tool", {}, refused],
+      [`--node-options=--title="--permission" tool a`, {}, { stdout: "a", stderr: "", exitCode: 0 }],
+      ["'--node-options=--title \\--permission' tool a", {}, { stdout: "a", stderr: "", exitCode: 0 }],
+      [`--node-options="--\\permission" tool`, {}, refused],
       [
         "--node-options=--experimental_permission=true tool",
         {},

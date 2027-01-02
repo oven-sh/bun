@@ -113,9 +113,10 @@ export const receiveMessageOnPort = inBinding("receiveMessageOnPort", {
   throws: true,
   checksTermination: true,
 });
+/** `undefined` if this end is closed or transferred. */
 export const isMessagePortActive = inBinding("isMessagePortActive", {
   args: { port: b.any },
-  returns: b.bool,
+  returns: b.bool.optional,
   capability: "none",
 });
 export const markAsUntransferable = inBinding("markAsUntransferable", { args: { value: b.object.otherAsNull } });

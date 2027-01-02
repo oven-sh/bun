@@ -131,7 +131,7 @@ void JSReadRequest::chunkSteps(JSGlobalObject* globalObject, JSValue chunk)
         auto* result = createIteratorResultObject(globalObject, chunk, false);
         RETURN_IF_EXCEPTION(scope, void());
         // Per spec, next()'s promise resolves from a queued microtask.
-        queueStreamsMicrotask(globalObject, JSStreamsRuntime::from(globalObject)->onAsyncIteratorResolveMicrotask(), result, promise);
+        JSStreamsRuntime::from(globalObject)->queueJob(globalObject, JSStreamsRuntime::Job::onAsyncIteratorResolveMicrotask, result, promise);
         return;
     }
     case ReadRequestKind::TextDecode:
@@ -208,7 +208,7 @@ void JSReadRequest::closeSteps(JSGlobalObject* globalObject, MayDefer mayDefer)
         RETURN_IF_EXCEPTION(scope, void());
         auto* result = createIteratorResultObject(globalObject, jsUndefined(), true);
         RETURN_IF_EXCEPTION(scope, void());
-        queueStreamsMicrotask(globalObject, JSStreamsRuntime::from(globalObject)->onAsyncIteratorResolveMicrotask(), result, promise);
+        JSStreamsRuntime::from(globalObject)->queueJob(globalObject, JSStreamsRuntime::Job::onAsyncIteratorResolveMicrotask, result, promise);
         return;
     }
     case ReadRequestKind::TextDecode:

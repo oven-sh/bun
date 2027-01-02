@@ -1491,3 +1491,33 @@ server.listen('s.sock', () => net.connect('s.sock').resume());
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "null number true\n", stderr: "", exitCode: 0 });
 });
+
+test.concurrent.skipIf(isWindows).each(["before", "after"])(
+  "unref() of a received handle %s listen() lets the process exit",
+  async when => {
+    using dir = tempDir("ipc-handle-unref", {
+      "main.js": `
+        const server = require("net").createServer();
+        if (process.send) {
+          process.once("message", (when, handle) => {
+            const hadRef = handle.hasRef();
+            if (when === "before") handle.unref();
+            server.listen(handle, () => {
+              if (when === "after") handle.unref();
+              console.log(hadRef, handle.hasRef());
+              process.disconnect();
+            });
+          });
+        } else {
+          server.listen(0, "127.0.0.1", () => {
+            const child = require("child_process").fork(__filename);
+            child.on("exit", code => process.exit(code ?? 1)).send(process.argv[2], server._handle);
+          });
+        }
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "main.js", when], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true false\n", stderr: "", exitCode: 0 });
+  },
+);

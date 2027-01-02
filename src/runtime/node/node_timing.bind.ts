@@ -8,4 +8,5 @@ export const didLoadPerfHooks = b.fn({});
 export const milestone = b.fn({ args: { index: b.u32 }, returns: b.f64 });
 /** `null` until the event loop has started. */
 export const loopTimes = b.fn({ returns: LoopTimes.nullable });
-export const loopCounters = b.fn({ returns: b.array(b.u64.asBigInt) });
+export const loopCounter = b.fn({ args: { index: b.u32 }, returns: b.f64 });
+export const loopCounterBigInt = b.fn({ args: { index: b.u32 }, returns: b.u64.asBigInt });

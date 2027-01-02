@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 13712ee39f905d9acaba034d095e23efaee82b295d1d105480e08454c1ad0205.
+// Written against that file with the SHA-256 6ce95cac8494f849fc51b9cc90a15df9e11f9e381e185afcbe7940deeb93c9b5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -119,6 +119,7 @@ function lowercaseHeaderName(name: string) {
 // is full instead of staying filled with names nobody sets again.
 const kMaxValidatedHeaderNames = 256;
 const kMaxValidatedHeaderNameLength = 64;
+// The other text keeps the same names in a Map.
 let validatedHeaderNames = { __proto__: null } as $Node.Dictionary<string | undefined>;
 let validatedHeaderNameCount = 0;
 function validatedLowercaseHeaderName(name: string) {
@@ -938,8 +939,10 @@ function isValidHeaderValue(value: unknown, options?: { httpValidation?: string 
   if (options !== undefined) {
     validateObject(options, "options");
     const { httpValidation } = options;
-    if (httpValidation !== undefined) validateOneOf(httpValidation, "options.httpValidation", ["strict", "relaxed"]);
     lenient = httpValidation === "relaxed";
+    if (!lenient && httpValidation !== undefined && httpValidation !== "strict") {
+      validateOneOf(httpValidation, "options.httpValidation", ["strict", "relaxed"]);
+    }
   }
   if (value === undefined || typeof value === "symbol") return false;
   return !checkInvalidHeaderChar(value as any, lenient);

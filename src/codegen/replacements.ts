@@ -217,6 +217,8 @@ const constants = {
   "WARNINGS_LOAD_NODE_EVENTS": "true",
   // `bun compile` replaces the value: false for a program that cannot load node:path, and so cannot have replaced its functions.
   "CAN_LOAD_NODE_PATH": "true",
+  // `bun compile` replaces the value: false for a program that has node:tls only because another module loads it.
+  "CAN_LOAD_NODE_TLS": "true",
   // `bun compile` replaces the value: true where these files are compiled ahead of time.
   "IS_COMPILED_AHEAD_OF_TIME": "false",
 };

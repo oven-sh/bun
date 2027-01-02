@@ -408,9 +408,24 @@ private:
             }
         }
 
+        /* A body callback usually runs the held checkpoint, but none follows a read of framing only or one that is not parsed. */
+        struct HeldCheckpoint {
+            void (*run)() = nullptr;
+            ~HeldCheckpoint() {
+                if (IsNodeHttp && run) [[unlikely]] {
+                    run();
+                }
+            }
+        } heldCheckpoint;
+
         if constexpr (IsNodeHttp) {
             if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS) && httpResponseData->socketData) [[unlikely]] {
-                httpContextData->nodeHttpHooks->onRawRead(httpResponseData->socketData, data, length);
+                /* In Node, the ticks of a 'data' listener run after the request has its body bytes. Here they wait for the read's first chunk, not for all. */
+                const bool holdsCheckpoint = httpResponseData->inStream && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED);
+                if (holdsCheckpoint) {
+                    heldCheckpoint.run = httpContextData->nodeHttpHooks->runHeldCheckpoint;
+                }
+                httpContextData->nodeHttpHooks->onRawRead(httpResponseData->socketData, data, length, holdsCheckpoint);
                 /* That ran JavaScript, which can close or upgrade the socket. */
                 if (isClosedOrUpgraded(s)) {
                     return s;

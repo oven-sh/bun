@@ -20,6 +20,9 @@ public:
     static void onScheduleWorkSoon(WebCore::JSVMClientData* clientData, Ref<JSC::DeferredWorkTimer::Ticket>&& ticket, JSC::DeferredWorkTimer::Task&& task);
     static void onCancelPendingWork(WebCore::JSVMClientData* clientData, JSC::DeferredWorkTimer::Ticket& ticket);
 
+    // The work that was added for `target` as AtSomePoint is now certain to be scheduled or cancelled.
+    static void keepEventLoopAliveFor(WebCore::JSVMClientData*, JSC::JSValue target);
+
     // After marking, before the sweep. Only its realm marks a ticket's cells, so the sweep frees
     // those of a realm that died. DeferredWorkTimer::cancelPendingWork(VM&) cancels such tickets
     // in the set it keeps, which is empty here: onAddPendingWork takes them.

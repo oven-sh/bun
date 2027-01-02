@@ -51,6 +51,7 @@ public:
     BUN_EXPORT Local<ArrayBuffer> Buffer();
     BUN_EXPORT size_t ByteOffset();
     BUN_EXPORT size_t ByteLength();
+    BUN_EXPORT bool HasBuffer() const;
 
 private:
     ArrayBufferView();

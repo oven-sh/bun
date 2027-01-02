@@ -438,7 +438,17 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     activeResources,
     ['if (!IS_COMPILED_AHEAD_OF_TIME && (err as any)?.code === "ERR_ACCESS_DENIED") throw err;', permitsNetwork],
   ],
-  "node/child_process.ts": [activeResources],
+  "node/child_process.ts": [
+    activeResources,
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME) return require("internal/shared").childProcessInternals.spawnSync!(options);',
+      arm("spawn-sync-hands-its-options-to-the-child.cjs"),
+    ],
+    [
+      'if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/shared").childProcessInternals.spawnSync = spawnSyncValidated;',
+      arm("spawn-sync-hands-its-options-to-the-child.cjs"),
+    ],
+  ],
   "internal/fs/cp-sync.ts": [
     [
       'const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',

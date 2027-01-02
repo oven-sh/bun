@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/CommonJS.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a3f35adc3dd1a3b924b2927ad77124568ab4597f455a059326b142a1485374b5.
+// Written against that file with the SHA-256 25201f9a567c612cf58c4c573eb97009ed0594574e86751cc117e227769a8183.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This file contains functions used for the CommonJS module loader
@@ -136,10 +136,9 @@ export function overridableRequire(
   if (out === -1) {
     try {
       out = $requireESM(id, this) as RequiredESMNamespace;
-    } catch (exception) {
-      // Since the ESM code is mostly JS, we need to handle exceptions here.
-      requireMap.$delete(id);
-      throw exception;
+    } finally {
+      // Not `catch`: throwing again would lose the place where the module threw.
+      if (out === -1) requireMap.$delete(id);
     }
 
     const namespace = out;

@@ -109,7 +109,7 @@ extern ssize_t sys_epoll_pwait2(int epfd, struct epoll_event* events, int maxeve
                               const struct timespec* timeout, const sigset_t* sigmask);
 
 /* Not static: ThinLTO would add a suffix to the name once us_internal_loop_wait is inlined into loop.c. */
-int bun_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const struct timespec *timeout) {
+int bun_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const struct timespec *timeout, uint64_t entered_ns) {
     int ret;
     sigset_t mask;
     sigemptyset(&mask);
@@ -120,7 +120,7 @@ int bun_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const 
     uint64_t deadline_ns = 0;
     const int has_deadline = timeout && (timeout->tv_sec | timeout->tv_nsec);
     if (has_deadline) {
-        deadline_ns = us_internal_monotonic_ns()
+        deadline_ns = (entered_ns ? entered_ns : us_internal_monotonic_ns())
                     + (uint64_t) timeout->tv_sec * 1000000000ULL
                     + (uint64_t) timeout->tv_nsec;
     }
@@ -180,12 +180,12 @@ extern int Bun__isEpollPwait2SupportedOnLinuxKernel();
 /* kevent(2) returns EINTR when a signal is caught (XNU kqueue_scan returns
  * EINTR on THREAD_INTERRUPTED; FreeBSD kqueue_scan maps ERESTART->EINTR), so
  * retry with the remaining time against an absolute monotonic deadline. */
-static int bun_kevent64_wait(int kqfd, struct kevent64_s *eventlist, int nevents, unsigned int flags, const struct timespec *timeout) {
+static int bun_kevent64_wait(int kqfd, struct kevent64_s *eventlist, int nevents, unsigned int flags, const struct timespec *timeout, uint64_t entered_ns) {
     int ret;
     uint64_t deadline_ns = 0;
     const int has_deadline = timeout && (timeout->tv_sec | timeout->tv_nsec);
     if (has_deadline) {
-        deadline_ns = us_internal_monotonic_ns()
+        deadline_ns = (entered_ns ? entered_ns : us_internal_monotonic_ns())
                     + (uint64_t) timeout->tv_sec * 1000000000ULL
                     + (uint64_t) timeout->tv_nsec;
     }
@@ -401,7 +401,7 @@ static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
     while (UNLIKELY(loop->num_ready_polls == LIBUS_MAX_READY_POLLS) && --drain_count != 0 && loop->num_polls > 0) {
 #ifdef LIBUS_USE_EPOLL
         static const struct timespec zero = {0, 0};
-        loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, &zero);
+        loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, &zero, 0);
 #else
         do {
             loop->num_ready_polls = kevent64(loop->fd, NULL, 0, loop->ready_polls, LIBUS_MAX_READY_POLLS, KEVENT_FLAG_IMMEDIATE, NULL);
@@ -423,13 +423,13 @@ int us_internal_loop_prepare_wait(struct us_loop_t *loop) {
     return 0;
 }
 
-void us_internal_loop_wait(struct us_loop_t *loop, const struct timespec *timeout, uint64_t now_ns, int will_idle) {
+void us_internal_loop_wait(struct us_loop_t *loop, const struct timespec *timeout, uint64_t now_ns, uint64_t entered_ns, int will_idle) {
     (void) now_ns;
 #ifdef LIBUS_USE_EPOLL
     /* A zero timespec already has a fast path in ep_poll (fs/eventpoll.c):
      * it sets timed_out=1 (line 1952) and returns before any scheduler
      * interaction (line 1975). No equivalent of KEVENT_FLAG_IMMEDIATE needed. */
-    loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, timeout);
+    loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, timeout, entered_ns);
 #else
     loop->num_ready_polls = bun_kevent64_wait(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS,
         /* When we won't idle (pending wakeups or zero timeout), use KEVENT_FLAG_IMMEDIATE.
@@ -439,7 +439,7 @@ void us_internal_loop_wait(struct us_loop_t *loop, const struct timespec *timeou
          *    and thread_block (line 8048), doing a full context switch cycle (~14us) even
          *    though the deadline is already in the past. */
         will_idle ? 0 : KEVENT_FLAG_IMMEDIATE,
-        timeout);
+        timeout, entered_ns);
 #endif
 
     /* Anything that stops a poll from here on scrubs this batch (us_internal_loop_update_pending_ready_polls). */

@@ -1,6 +1,8 @@
 //! This implements the JavaScript SourceMap class from Node.js.
 //! https://github.com/nodejs/node/blob/v26.12.1/lib/internal/source_map/source_map.js
 
+use bun_base64::zig_base64::STANDARD_ALPHABET_CHARS;
+use bun_core::strings::CodeUnits;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_sort::SharedSort;
@@ -72,6 +74,20 @@ pub(crate) fn read_source_map(
     JSValue::create_array_from_slice(global, &[json, base])
 }
 
+static DIGITS: [u8; 256] = {
+    let mut digits = [0; 256];
+    let mut digit = 0;
+    while digit < STANDARD_ALPHABET_CHARS.len() {
+        digits[STANDARD_ALPHABET_CHARS[digit] as usize] = digit as u8;
+        digit += 1;
+    }
+    digits
+};
+
+fn is_separator(c: u8) -> bool {
+    matches!(c, b',' | b';')
+}
+
 struct Mappings<'a> {
     text: &'a [u8],
     position: usize,
@@ -83,7 +99,23 @@ impl Mappings<'_> {
     }
 
     fn is_at_separator(&self) -> bool {
-        matches!(self.peek(), Some(b',' | b';'))
+        self.peek().is_some_and(is_separator)
+    }
+
+    /// The number of entries, unless the text is malformed.
+    fn count_segments(&self) -> usize {
+        let Some((&first, rest)) = self.text.split_first() else {
+            return 0;
+        };
+        // At most every other byte starts a segment, so a chunk's count fits a `u8`, which vectorizes best.
+        const CHUNK_LEN: usize = 256;
+        let mut count = usize::from(!is_separator(first));
+        for (before, chunk) in self.text.chunks(CHUNK_LEN).zip(rest.chunks(CHUNK_LEN)) {
+            let starts = (before.iter().zip(chunk))
+                .map(|(&before, &c)| u8::from(is_separator(before) & !is_separator(c)));
+            count += usize::from(starts.sum::<u8>());
+        }
+        count
     }
 
     /// What is not a base64 digit, the end of the text too, is read as a zero.
@@ -91,14 +123,7 @@ impl Mappings<'_> {
         let mut result: u32 = 0;
         let mut shift: u32 = 0;
         loop {
-            let digit = u32::from(match self.peek() {
-                Some(c @ b'A'..=b'Z') => c - b'A',
-                Some(c @ b'a'..=b'z') => c - b'a' + 26,
-                Some(c @ b'0'..=b'9') => c - b'0' + 52,
-                Some(b'+') => 62,
-                Some(b'/') => 63,
-                _ => 0,
-            });
+            let digit = u32::from(self.peek().map_or(0, |c| DIGITS[usize::from(c)]));
             self.position += 1;
             result = result.wrapping_add((digit & 31).wrapping_shl(shift));
             shift = shift.wrapping_add(5);
@@ -125,9 +150,16 @@ struct Run {
 impl Run {
     fn append(global: &JSGlobalObject, values: JSValue, list: JSValue) -> JsResult<Run> {
         let start = values.get_length(global)? as u32;
-        let len = list.get_length(global)?.min(u64::from(NO_VALUE - start)) as u32;
-        for i in 0..len {
-            values.put_index(global, start + i, list.get_index(global, i)?)?;
+        let length = length_of(global, list)?.min(NO_VALUE - start);
+        let mut len = 0;
+        while len < length {
+            let value = list.get_index(global, len)?;
+            // The `length` of an object is whatever the JSON says.
+            if value.is_undefined() && !list.is_array() {
+                break;
+            }
+            values.put_index(global, start + len, value)?;
+            len += 1;
         }
         Ok(Run { start, len })
     }
@@ -158,6 +190,13 @@ fn member(global: &JSGlobalObject, object: JSValue, name: &str) -> JsResult<JSVa
     Ok(object.get(global, name)?.unwrap_or(JSValue::UNDEFINED))
 }
 
+fn length_of(global: &JSGlobalObject, list: JSValue) -> JsResult<u32> {
+    if list.is_string() {
+        return Ok(list.get_length(global)? as u32);
+    }
+    Ok(member(global, list, "length")?.to_number(global)? as u32)
+}
+
 fn parse_map(
     global: &JSGlobalObject,
     map: JSValue,
@@ -167,7 +206,6 @@ fn parse_map(
     entries: &mut Vec<Entry>,
 ) -> JsResult<()> {
     let sources = member(global, map, "sources")?;
-    member(global, sources, "length")?;
     let sources = Run::append(global, values, sources)?;
     let names = member(global, map, "names")?;
     let names = if names.is_object() {
@@ -186,11 +224,21 @@ fn parse_map(
         return Ok(());
     }
     let mappings = mappings.to_bun_string(global)?;
-    let mappings = mappings.to_utf8();
-    let mut mappings = Mappings {
-        text: mappings.slice(),
-        position: 0,
+    let narrowed: Vec<u8>;
+    let text = match mappings.to_encoded_slice().code_units() {
+        CodeUnits::U8(units) => units,
+        CodeUnits::U16(units) => {
+            // Each code unit is one digit, and `u8::MAX` is not in the alphabet.
+            narrowed = (units.iter())
+                .map(|&unit| u8::try_from(unit).unwrap_or(u8::MAX))
+                .collect();
+            &narrowed
+        }
     };
+    let mut mappings = Mappings { text, position: 0 };
+    // The count is too high for malformed text.
+    const MAX_RESERVED_ENTRIES: usize = 1 << 20;
+    entries.reserve(mappings.count_segments().min(MAX_RESERVED_ENTRIES));
 
     let (mut source, mut original_line, mut original_column, mut name) = (0.0, 0.0, 0.0, 0.0);
     loop {
@@ -266,13 +314,8 @@ impl JSSourceMap {
         let mut entries = Vec::new();
         let sections = member(global, payload, "sections")?;
         if sections.to_boolean() {
-            let count = if sections.is_object() {
-                sections.get_length(global)?
-            } else {
-                0
-            };
-            for i in 0..count {
-                let section = sections.get_index(global, i as u32)?;
+            for i in 0..length_of(global, sections)? {
+                let section = sections.get_index(global, i)?;
                 let map = member(global, section, "map")?;
                 let offset = member(global, section, "offset")?;
                 let line = member(global, offset, "line")?.to_number(global)?;
@@ -282,10 +325,13 @@ impl JSSourceMap {
         } else {
             parse_map(global, payload, 0.0, 0.0, values, &mut entries)?;
         }
-        entries.shared_sort_by(|a, b| {
+        let by_position = |a: &Entry, b: &Entry| {
             (a.generated_line.total_cmp(&b.generated_line))
                 .then(a.generated_column.total_cmp(&b.generated_column))
-        });
+        };
+        if !entries.is_sorted_by(|a, b| by_position(a, b).is_le()) {
+            entries.shared_sort_by(by_position);
+        }
         let has_line_lengths = line_lengths.is_array() && line_lengths.get_length(global)? > 0;
 
         let this_value = structure.create(

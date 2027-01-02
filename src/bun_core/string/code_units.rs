@@ -183,7 +183,13 @@ pub fn copy_replacing_until<const OLD: u8, const NEW: u8>(
 
 #[inline]
 fn index_in_word(word: [u8; 8], character: u8) -> Option<usize> {
-    let found = find_in_chunk(u64::from_le_bytes(word), character);
+    index_of_any_in_word(word, [character])
+}
+
+#[inline]
+pub fn index_of_any_in_word<const N: usize>(word: [u8; 8], characters: [u8; N]) -> Option<usize> {
+    let word = u64::from_le_bytes(word);
+    let found = (characters.iter()).fold(0, |all, &it| all | find_in_chunk(word, it));
     (found != 0).then(|| found.trailing_zeros() as usize / 8)
 }
 
@@ -275,13 +281,6 @@ impl<'a> EncodedSlice<'a> {
             CodeUnits::U16(units) => {
                 (units.iter()).fold(false, |found, &unit| found | (unit == u16::from(character)))
             }
-        }
-    }
-
-    pub fn last_index_of_ascii(self, character: u8) -> Option<usize> {
-        match self.code_units() {
-            CodeUnits::U8(units) => strings::last_index_of_char_t(units, character),
-            CodeUnits::U16(units) => strings::last_index_of_char_t(units, character.into()),
         }
     }
 

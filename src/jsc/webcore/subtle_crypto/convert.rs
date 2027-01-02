@@ -11,7 +11,7 @@ use crate::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result};
 pub(super) use crate::generated_bindgen::subtle_crypto::CryptoMember as Member;
 use crate::generated_bindgen::subtle_crypto::KeyUsage;
 use crate::js_array_buffer::{JSArrayBuffer, JSArrayBufferView};
-use crate::webcore::webidl::{for_each_in_sequence, for_each_in_sequence_with};
+use crate::webcore::webidl::for_each_in_sequence_or;
 use crate::{ErrorCode, JSArray, JSObject, JSType};
 
 pub(super) const TOO_LARGE: &str = "Input data is too large";
@@ -21,6 +21,7 @@ pub(super) const TOO_LARGE: &str = "Input data is too large";
 pub(super) enum Place {
     Member(Member),
     Argument { method: &'static str, position: u8 },
+    Unnamed,
 }
 
 impl fmt::Display for Place {
@@ -45,6 +46,7 @@ impl fmt::Display for Place {
                     "Failed to execute '{method}' on 'SubtleCrypto': {position}{suffix} argument"
                 )
             }
+            Self::Unnamed => f.write_str("Value"),
         }
     }
 }
@@ -351,42 +353,35 @@ pub(super) fn usage_names(usages: Usages) -> impl Iterator<Item = &'static str> 
     each_usage().filter_map(move |(bit, _, name)| usages.contains(bit).then_some(name))
 }
 
-/// `sequence<KeyUsage>`, as an argument of `SubtleCrypto`.
+/// `sequence<KeyUsage>`.
 pub(super) fn usages<'a>(
     cx: &mut JsScope<'a>,
     sequence: JsLocal<'a>,
     place: Place,
 ) -> Result<'a, Usages> {
-    let object = sequence.downcast::<JSObject>();
-    let method = object.map(|it| it.iterator_property(cx)).transpose()?;
-    let Some((object, method)) = object.zip(method.flatten()) else {
-        return Err(place.invalid_type(&cx.heap, "cannot be converted to sequence."));
-    };
-    let method = method.as_callable().ok_or_else(|| {
-        cx.heap
-            .type_error(format_args!("Symbol.iterator property should be callable"))
-    })?;
+    let error = |heap: &JsHeap<'a>| place.invalid_type(heap, "cannot be converted to sequence.");
     let mut usages = Usages::empty();
-    for_each_in_sequence_with(cx, object, method, size_of::<u32>(), |cx, item| {
-        let usage = usage_named(item.to_wtf_string(cx)?.to_encoded_slice());
-        usages |= usage.ok_or_else(|| type_error(&cx.heap))?;
-        Ok(())
-    })?;
-    Ok(usages)
-}
-
-/// `sequence<KeyUsage>` for `toCryptoKey`, which takes only strings.
-pub(super) fn strict_usages<'a>(cx: &mut JsScope<'a>, sequence: JsLocal<'a>) -> Result<'a, Usages> {
-    let mut usages = Usages::empty();
-    for_each_in_sequence(cx, sequence, size_of::<u32>(), |cx, item| {
-        if !item.to_js().js_type().is_string_like() {
-            return Err(cx.heap.type_error(format_args!("value must be a string")));
+    let mut index = 0usize;
+    for_each_in_sequence_or(cx, sequence, size_of::<u32>(), &error, &mut |cx, item| {
+        if item.to_js().is_symbol() {
+            return Err(cx.heap.error_with_code(
+                ErrorCode::ERR_INVALID_ARG_TYPE,
+                format_args!("{place}[{index}] is a Symbol and cannot be converted to a string."),
+            ));
         }
-        let usage = usage_named(item.to_wtf_string(cx)?.to_encoded_slice());
-        usages |= usage.ok_or_else(|| {
+        let name = item.to_wtf_string(cx)?;
+        let name = name.to_encoded_slice();
+        usages |= usage_named(name).ok_or_else(|| {
+            let start = format!("{place}[{index}] '");
+            let message = [
+                EncodedSlice::latin1(start.as_bytes()),
+                name,
+                EncodedSlice::latin1(b"' is not a valid enum value of type KeyUsage."),
+            ];
             cx.heap
-                .type_error(format_args!("value must be enumeration (string)"))
+                .error_with_code_of_parts(ErrorCode::ERR_INVALID_ARG_VALUE, message)
         })?;
+        index += 1;
         Ok(())
     })?;
     Ok(usages)

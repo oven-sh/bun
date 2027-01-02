@@ -16,6 +16,11 @@ pub(crate) fn loop_times() -> Option<LoopTimes> {
     Some(LoopTimes { idle, active })
 }
 
-pub(crate) fn loop_counters() -> [u64; 3] {
-    VirtualMachine::get().node_timing.loop_counters()
+pub(crate) fn loop_counter(index: u32) -> f64 {
+    loop_counter_big_int(index) as f64
+}
+
+pub(crate) fn loop_counter_big_int(index: u32) -> u64 {
+    let counters = VirtualMachine::get().node_timing.loop_counters();
+    counters.get(index as usize).copied().unwrap_or(0)
 }

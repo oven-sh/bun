@@ -140,7 +140,7 @@ function attributesOf({ writable, enumerable, configurable }: PropertyDescriptor
   return `${writable} ${enumerable} ${configurable}`;
 }
 
-// Some data properties of the host make their value at each look: PerformanceObserver.supportedEntryTypes is another array each time.
+// Some data properties of the host make their value at each look.
 function makesItsValueAtEachLook(object: object, key: PropertyKey, { value }: PropertyDescriptor): boolean {
   const descriptor = Reflect.getOwnPropertyDescriptor(object, key);
   return descriptor !== undefined && Object.hasOwn(descriptor, "value") && !Object.is(descriptor.value, value);

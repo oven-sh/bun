@@ -17,6 +17,9 @@ public:
 
     BUN_EXPORT Local<Object> Global();
 
+    BUN_EXPORT void Enter();
+    BUN_EXPORT void Exit();
+
     JSC::VM& vm() const
     {
         return localToCell()->vm();

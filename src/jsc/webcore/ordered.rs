@@ -105,6 +105,11 @@ impl<T, const INLINE: usize> Ordered<T, INLINE> {
         Some(value)
     }
 
+    /// Whether what `next` has just returned for `cursor` is the last.
+    pub(super) fn ends_at(&self, cursor: &Cursor) -> bool {
+        cursor.index == self.entries.len()
+    }
+
     pub(super) fn next(&self, cursor: &mut Cursor) -> Option<(u64, &T)> {
         if let Some(before) = cursor.index.checked_sub(1)
             && (self.entries.get(before)).is_none_or(|it| it.0 + 1 != cursor.ids.start)

@@ -643,7 +643,7 @@ const EVP_CIPHER* fromNid(int nid)
 const char* customCipherName(const EVP_CIPHER* cipher)
 {
     auto* found = std::ranges::find(allNames, cipher, &Name::cipher);
-    return found == std::end(allNames) ? nullptr : found->name;
+    return found == std::end(allNames) ? nullptr : found->name.data();
 }
 
 bool takesWholeMessage(const EVP_CIPHER* cipher)

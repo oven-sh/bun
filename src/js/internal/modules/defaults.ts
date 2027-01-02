@@ -213,7 +213,13 @@ function getCWDURL() {
 }
 
 /** Set while a virtual file system is mounted. */
-let virtualFiles: { ownsPath(path: string): boolean; packageScope: typeof packageScopeOnDisk } | undefined;
+let virtualFiles:
+  | {
+      ownsPath(path: string): boolean;
+      packageScope: typeof packageScopeOnDisk;
+      packageJSONPath(specifier: string, parent: string): string | undefined;
+    }
+  | undefined;
 function setVirtualFiles(value: typeof virtualFiles) {
   virtualFiles = value;
 }
@@ -460,7 +466,9 @@ function findPackageJSON(specifier, base: string | URL = "data:") {
     parentURL = isAbsolute(base) ? pathToFileURL(base) : new URL(base);
   }
   if (specifier && specifier[0] !== "." && specifier[0] !== "/" && !URL.canParse(specifier)) {
-    return packageJSONPath(specifier, fileURLToPath(new URL("[import]", parentURL)));
+    const parent = fileURLToPath(new URL("[import]", parentURL));
+    const virtual = virtualFiles?.ownsPath(parent) ? virtualFiles.packageJSONPath(specifier, parent) : undefined;
+    return virtual ?? packageJSONPath(specifier, parent);
   }
   const path = fileURLToPath(new URL(specifier, parentURL));
   if (path.endsWith(sep)) return toNamespacedPath(packageScope(join(path, "[import]"))?.[0]);

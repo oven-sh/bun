@@ -11,6 +11,8 @@ const {
   mkdirSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
+  rmdirSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -181,22 +183,25 @@ interface SkippedPaths {
   skipped: true;
 }
 
-function checkPathsSync(src: string, dest: string, opts: CpOptions & { filter: undefined }): CheckedPaths;
-function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPaths | SkippedPaths;
-function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPaths | SkippedPaths {
-  if (opts.filter) {
-    const shouldCopy = opts.filter(src, dest);
-    if ($isPromise(shouldCopy)) {
-      throw $ERR_INVALID_RETURN_VALUE("boolean", "filter", shouldCopy);
-    }
-    if (!shouldCopy) return { __proto__: null, skipped: true };
+function passesFilter(src: string, dest: string, opts: CpOptions) {
+  if (!opts.filter) return true;
+  const shouldCopy = opts.filter(src, dest);
+  if ($isPromise(shouldCopy)) {
+    throw $ERR_INVALID_RETURN_VALUE("boolean", "filter", shouldCopy);
   }
+  return !!shouldCopy;
+}
+
+function checkPathsSync(src: string, dest: string, opts: CpOptions & { filter: undefined }): CheckedPaths;
+function checkPathsSync(src: string, dest: string, opts: CpOptions, inNewDir?: boolean): CheckedPaths | SkippedPaths;
+function checkPathsSync(src: string, dest: string, opts: CpOptions, inNewDir = false): CheckedPaths | SkippedPaths {
+  if (!passesFilter(src, dest, opts)) return { __proto__: null, skipped: true };
   if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {
     const { check } = require("internal/process/permission");
     check("fs.read", toNamespacedPath(Buffer.from(src).toString()));
     check("fs.write", toNamespacedPath(Buffer.from(dest).toString()));
   }
-  const { srcStat, destStat } = getStatsSync(src, dest, opts);
+  const { srcStat, destStat } = getStatsSync(src, dest, opts, inNewDir);
 
   if (destStat) {
     if (areIdentical(srcStat, destStat)) {
@@ -240,17 +245,16 @@ function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPath
   return { __proto__: null, srcStat, destStat, skipped: false };
 }
 
-function getStatsSync(src: string, dest: string, opts: CpOptions) {
-  let destStat: BigIntStats;
-  const statFunc = opts.dereference
-    ? (file: string) => statSync(file, { bigint: true })
-    : (file: string) => lstatSync(file, { bigint: true });
-  const srcStat = statFunc(src);
+function getStatsSync(src: string, dest: string, opts: CpOptions, inNewDir: boolean) {
+  const statFunc = opts.dereference ? statSync : lstatSync;
+  const srcStat = statFunc(src, { bigint: true });
+  let destStat: BigIntStats | undefined;
   try {
-    destStat = statFunc(dest);
+    // Unlike lstatSync(), a statSync() that does not throw for ENOENT hides ENOTDIR too.
+    const throwIfNoEntry = opts.dereference && !inNewDir;
+    destStat = statFunc(dest, { bigint: true, throwIfNoEntry }) as BigIntStats | undefined;
   } catch (err: any) {
-    if (err.code === "ENOENT") return { srcStat, destStat: null };
-    throw err;
+    if (err.code !== "ENOENT") throw err;
   }
   return { srcStat, destStat };
 }
@@ -398,12 +402,18 @@ function getStats(destStat: BigIntStats | null | undefined, src: string, dest: s
   });
 }
 
-function onFile(srcStat: Stats, destStat: BigIntStats | null | undefined, src: string, dest: string, opts: CpOptions) {
+function onFile(
+  srcStat: AnyStats,
+  destStat: BigIntStats | null | undefined,
+  src: string,
+  dest: string,
+  opts: CpOptions,
+) {
   if (!destStat) return copyFile(srcStat, src, dest, opts);
   return mayCopyFile(srcStat, src, dest, opts);
 }
 
-function mayCopyFile(srcStat: Stats, src: string, dest: string, opts: CpOptions) {
+function mayCopyFile(srcStat: AnyStats, src: string, dest: string, opts: CpOptions) {
   if (opts.force) {
     unlinkSync(dest);
     return copyFile(srcStat, src, dest, opts);
@@ -418,10 +428,11 @@ function mayCopyFile(srcStat: Stats, src: string, dest: string, opts: CpOptions)
   }
 }
 
-function copyFile(srcStat: Stats, src: string, dest: string, opts: CpOptions) {
+function copyFile(srcStat: AnyStats, src: string, dest: string, opts: CpOptions) {
   copyFileSync(src, dest, opts.mode);
-  if (opts.preserveTimestamps) handleTimestamps(srcStat.mode, src, dest);
-  return setDestMode(dest, srcStat.mode);
+  const srcMode = Number(srcStat.mode);
+  if (opts.preserveTimestamps) handleTimestamps(srcMode, src, dest);
+  return setDestMode(dest, srcMode);
 }
 
 function handleTimestamps(srcMode: number, src: string, dest: string) {
@@ -463,24 +474,110 @@ function onDir(srcStat: Stats, destStat: BigIntStats | null | undefined, src: st
       code: "EEXIST",
     });
   }
-  copyDir(src, dest, opts);
+  copyDir(src, dest, opts, false);
   if (opts.preserveTimestamps) setDestTimestamps(src, dest);
 }
 
+let hasVirtualFileSystem = false;
+function noteVirtualFileSystem() {
+  hasVirtualFileSystem = true;
+}
+
+// `NodeFS::cp_new_tree` sees only the disk, and asks for no permission below the two roots.
+function canCopyNewTreeNatively(opts: CpOptions) {
+  return (
+    process.platform === "linux" &&
+    !(opts.filter || opts.dereference || opts.preserveTimestamps || opts.verbatimSymlinks || opts.mode) &&
+    !(hasPermissionModel || hasVirtualFileSystem || Bun.isStandaloneExecutable)
+  );
+}
+
+// `NodeFS::cp_new_tree` says ENOTSUP to a special file, or ENXIO to a socket that was listed as a file.
+function newTreeError(err: any) {
+  if (err.code !== "ENOTSUP" && err.code !== "ENXIO") return err;
+  const { path, dest } = err;
+  const stats = lstatSync(path, { throwIfNoEntry: false });
+  const context = { path: dest, syscall: "cp", errno: EINVAL, code: "EINVAL" };
+  if (stats?.isSocket()) return fsCpSocketError({ message: `cannot copy a socket file: ${dest}`, ...context });
+  if (stats?.isFIFO()) return fsCpFifoPipeError({ message: `cannot copy a FIFO pipe: ${dest}`, ...context });
+  return err;
+}
+
 function mkDirAndCopy(srcMode: number, src: string, dest: string, opts: CpOptions) {
+  if (canCopyNewTreeNatively(opts)) {
+    const skipSpecialFiles = $bindgen("node_options_binding.bind.ts", "startedAsNode")();
+    try {
+      return require("internal/fs/binding").cpSync(src, dest, true, true, false, 0, true, skipSpecialFiles);
+    } catch (err) {
+      throw newTreeError(err);
+    }
+  }
   mkdirSync(dest);
-  copyDir(src, dest, opts);
+  copyDir(src, dest, opts, true);
   if (opts.preserveTimestamps) setDestTimestamps(src, dest);
   return setDestMode(dest, srcMode);
 }
 
-function copyDir(src: string, dest: string, opts: CpOptions) {
+// Whether to copy the target of the link `src`. See CopyDirRecursive in https://github.com/nodejs/node/blob/v26.12.1/src/node_file.cc
+function makeRoomForLinkTarget(src: string, dest: string, opts: CpOptions) {
+  const destStat = lstatSync(dest, { throwIfNoEntry: false });
+  if (!destStat) return true;
+  const srcStat = statSync(src);
+  // Throws EEXIST.
+  if (srcStat.isDirectory() && destStat.isFile()) mkdirSync(dest);
+  if (srcStat.isFile() && destStat.isDirectory()) {
+    if (!opts.force) {
+      // Only throws, for `errorOnExist`.
+      mayCopyFile(srcStat, src, dest, opts);
+      return false;
+    }
+    rmdirSync(dest);
+  }
+  return true;
+}
+
+// What an earlier copy without `dereference` leaves. checkPathsSync() reports the errors, after the filter.
+function areLinksToOneFile(src: string, dest: string) {
+  try {
+    if (!lstatSync(dest, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+    const srcStat = statSync(src, { bigint: true });
+    return srcStat.isFile() && !!areIdentical(srcStat, statSync(dest, { bigint: true }));
+  } catch {
+    return false;
+  }
+}
+
+function copyDir(src: string, dest: string, opts: CpOptions, isNew: boolean) {
   for (const dirent of readdirSync(src, { withFileTypes: true })) {
     const { name } = dirent;
+    // Without a filter, Node walks the tree natively and passes over these (CpSyncCopyDir in src/node_file.cc).
+    if (
+      !opts.filter &&
+      (dirent.isSocket() || dirent.isFIFO() || dirent.isCharacterDevice() || dirent.isBlockDevice()) &&
+      $bindgen("node_options_binding.bind.ts", "startedAsNode")()
+    )
+      continue;
     const srcItem = join(src, name);
     const destItem = join(dest, name);
-    const { destStat, skipped } = checkPathsSync(srcItem, destItem, opts);
-    if (!skipped) getStats(destStat, srcItem, destItem, opts);
+    if (opts.dereference && dirent.isSymbolicLink() && areLinksToOneFile(srcItem, destItem)) {
+      // From the real path, since `srcItem` may lead through the link that is replaced.
+      if (passesFilter(srcItem, destItem, opts)) {
+        mayCopyFile(statSync(srcItem), realpathSync.native(srcItem), destItem, opts);
+      }
+      continue;
+    }
+    if (
+      opts.dereference &&
+      !opts.filter &&
+      dirent.isSymbolicLink() &&
+      $bindgen("node_options_binding.bind.ts", "startedAsNode")() &&
+      !makeRoomForLinkTarget(srcItem, destItem, opts)
+    )
+      continue;
+    const { srcStat, destStat, skipped } = checkPathsSync(srcItem, destItem, opts, isNew);
+    if (skipped) continue;
+    if (srcStat.isFile()) onFile(srcStat, destStat, srcItem, destItem, opts);
+    else getStats(destStat, srcItem, destItem, opts);
   }
 }
 
@@ -545,6 +642,9 @@ export default {
   cpSyncFn,
   validateCpOptions,
   tryNativeFastPathSync,
+  noteVirtualFileSystem,
+  canCopyNewTreeNatively,
+  newTreeError,
   errno: { EEXIST, EISDIR, EINVAL, ENOTDIR },
   fsCpDirToNonDirError,
   fsCpEExistError,

@@ -28,6 +28,7 @@ const store = {
   args: { name: b.string.usv.wtf, value: b.any, filename: b.any.ifPassed },
   requiredArguments: 2,
   length: 2,
+  passThis: true,
   ...js,
 } as const;
 const iterates = { returns: b.instance(() => FormDataIterator), capability: "heap", passThis: true } as const;
@@ -39,6 +40,7 @@ export const FormData = b.class({
   jsType: "WebCore::JSDOMWrapperType",
   outlivesFeature: true,
   memoryCost: true,
+  estimatedSize: true,
   construct: {},
   static: { from: { function: from, ...locked } },
   proto: {

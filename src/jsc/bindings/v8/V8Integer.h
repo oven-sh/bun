@@ -19,4 +19,9 @@ public:
     BUN_EXPORT int32_t Value() const;
 };
 
+class Uint32 : public Integer {
+public:
+    BUN_EXPORT uint32_t Value() const;
+};
+
 } // namespace v8

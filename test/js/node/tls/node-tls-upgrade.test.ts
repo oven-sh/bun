@@ -934,3 +934,22 @@ test("sends a write made before the wrapped net.Socket connects once", async () 
     closeAll(peer, sockets);
   }
 });
+
+test("_write() and _writeGeneric() of a subclass run once for a write in the tick that wraps the socket", async () => {
+  class Framed extends tls.TLSSocket {
+    _write(chunk: string, encoding: BufferEncoding, callback: () => void) {
+      super._write(`[${chunk}]`, encoding, callback);
+    }
+    _writeGeneric(writev: boolean, chunk: string, ...rest: unknown[]) {
+      // @ts-expect-error
+      super._writeGeneric(writev, `(${chunk})`, ...rest);
+    }
+  }
+  await using server = net.createServer(socket => {
+    new Framed(socket, { isServer: true, secureContext: tls.createSecureContext(certs) }).resume().end("banner");
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const client = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+  expect((await Array.fromAsync(client)).join("")).toBe("([banner])");
+});

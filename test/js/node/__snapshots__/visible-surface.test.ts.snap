@@ -3522,7 +3522,7 @@ util[TextEncoder][prototype][constructor] c-w function
 util[TextEncoder][prototype][constructor] = util[TextEncoder]
 util[TextEncoder][prototype][encoding] cea accessor get=function set=undefined
 util[TextEncoder][prototype][encode] cew function
-util[TextEncoder][prototype][encode]: function native name="encode" length=1 above=Function extensible=true
+util[TextEncoder][prototype][encode]: function native name="encode" length=0 above=Function extensible=true
 util[TextEncoder][prototype][encode][length] c-- number
 util[TextEncoder][prototype][encode][name] c-- string
 util[TextEncoder][prototype][encodeInto] cew function
@@ -3792,7 +3792,7 @@ worker_threads[MessagePort][prototype][start]: function native name="start" leng
 worker_threads[MessagePort][prototype][start][length] c-- number
 worker_threads[MessagePort][prototype][start][name] c-- string
 worker_threads[MessagePort][prototype][close] cew function
-worker_threads[MessagePort][prototype][close]: function function name="close" length=1 above=Function extensible=true
+worker_threads[MessagePort][prototype][close]: function native name="close" length=1 above=Function extensible=true
 worker_threads[MessagePort][prototype][close][length] c-- number
 worker_threads[MessagePort][prototype][close][name] c-- string
 worker_threads[MessagePort][prototype][ref] cew function
@@ -3808,10 +3808,6 @@ worker_threads[MessagePort][prototype][hasRef]: function native name="hasRef" le
 worker_threads[MessagePort][prototype][hasRef][length] c-- number
 worker_threads[MessagePort][prototype][hasRef][name] c-- string
 worker_threads[MessagePort][prototype][Symbol(Symbol.toStringTag)] c-- string
-worker_threads[MessagePort][prototype][Symbol(kCreateEvent)] --- function
-worker_threads[MessagePort][prototype][Symbol(kCreateEvent)]: function function name="value" length=2 above=Function extensible=true
-worker_threads[MessagePort][prototype][Symbol(kCreateEvent)][length] c-- number
-worker_threads[MessagePort][prototype][Symbol(kCreateEvent)][name] c-- string
 worker_threads[MessagePort][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
 worker_threads[MessagePort][prototype][Symbol(nodejs.util.inspect.custom)]: function function name="value" length=3 above=Function extensible=true
 worker_threads[MessagePort][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number

@@ -75,7 +75,14 @@ export default b.declarations(
     "DecompressionStream",
   ),
 
-  extendAll(["MessageChannel", "StructuredClone", "Events"], "BroadcastChannel", "MessageChannel", "MessagePort"),
+  extendAll(
+    ["MessageChannel", "StructuredClone", "Events"],
+    "%NodeEventTarget%",
+    "BroadcastChannel",
+    "MessageChannel",
+    "MessagePort",
+    ...nativeBindings("Bindgen", "EventTarget.bind.ts", "NodeEventTarget"),
+  ),
   extendAll(["Dialogs"], "alert", "confirm", "prompt"),
   extendAll(
     ["PostMessage", "StructuredClone"],
@@ -138,16 +145,7 @@ export default b.declarations(
   extendAll(["Events"], "CloseEvent", "CustomEvent", "ErrorEvent", "Event", "MessageEvent"),
   extendAll(
     ["Events"],
-    ...nativeBindings(
-      "Bindgen",
-      "EventTarget.bind.ts",
-      "addNodeStyleListener",
-      "callAbortListener",
-      "emitEvent",
-      "eventNames",
-      "removeListenersOfType",
-      "weakHandlerSymbol",
-    ),
+    ...nativeBindings("Bindgen", "EventTarget.bind.ts", "callAbortListener", "eventNames", "weakHandlerSymbol"),
   ),
   extendAll(abortSignalFeatures, "AbortSignal", "AbortController"),
   extendAll(["Headers"], "Headers"),

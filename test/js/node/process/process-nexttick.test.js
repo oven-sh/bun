@@ -5,6 +5,16 @@ import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, bunRun, tempDir } from "harness";
 const isBun = !!process.versions.bun;
 
+it.concurrent("nextTick() and emit('error') keep an integer next to a fraction an integer", async () => {
+  const script = `
+    const show = value => console.log(require("bun:jsc").describe(value));
+    new (require("events"))().on("error", show).emit("error", 10, 0.5);
+    process.nextTick(show, 10, 1, 2, 0.5);`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv });
+  expect(await proc.stdout.text()).toBe("Int32: 10\nInt32: 10\n");
+  expect(await proc.exited).toBe(0);
+});
+
 it("a callback whose exception a listener takes leaves no store to the next callback", async () => {
   const script = `
     const storage = new (require("async_hooks").AsyncLocalStorage)();
@@ -1248,16 +1258,18 @@ describe.each([[[]], [["--bun", "node"]]])("the entry point throws: bun %j", pre
     ["a tick", `process.nextTick(() => { throw new Error("later"); });`],
     ["a microtask", `queueMicrotask(() => { throw new Error("later"); });`],
     ["a rejection", `Promise.reject(new Error("later"));`],
-  ])("and %s ends the run", (_, pending) => {
+  ])("and %s ends the run", (kind, pending) => {
     const code = `${pending} throw new Error("first");`;
     // `node` stops at the throw of a script.
     const scriptTicks = isNode ? ["first"] : ["first", "later"];
+    // Only microtasks come ahead of the rejection of a module.
+    const moduleTicks = kind === "a microtask" ? ["first", "later"] : scriptTicks;
     it.concurrent.each([
       [".js", { "a.js": code }, ["a.js"], scriptTicks],
       [".cjs", { "a.cjs": code }, ["a.cjs"], scriptTicks],
       ["-e", {}, ["-e", code], scriptTicks],
-      [".mjs", { "a.mjs": code }, ["a.mjs"], ["first", "later"]],
-      ["behind an await", { "a.mjs": `await 0; ${code}` }, ["a.mjs"], ["first", "later"]],
+      [".mjs", { "a.mjs": code }, ["a.mjs"], moduleTicks],
+      ["behind an await", { "a.mjs": `await 0; ${code}` }, ["a.mjs"], moduleTicks],
     ])("%s", async (_, files, args, errors) => {
       expect(await run(files, args)).toEqual({ stdout: "", errors, exitCode: 1 });
     });

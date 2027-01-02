@@ -20,7 +20,6 @@ use super::transfer_list::type_error;
 use crate::bindgen::{
     Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, StrongWrapper,
 };
-use crate::bun_string_jsc::{ErrorKind, error_instance};
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::performance::{
     MarkOrTime, PerformanceEntryType as EntryType, PerformanceJSON, PerformanceMarkOptions,
@@ -191,8 +190,8 @@ fn no_such_mark<'a>(cx: &mut JsScope<'a>, name: Name<'a>) -> JsResult<Error<'a>>
     message.append_string(&bun_core::String::from_wtf(name.to_atom()));
     message.append_latin1(b"' exists");
     let message = message.to_string(global)?.to_bun_string(global)?;
-    let error = error_instance(&message, global, ErrorKind::SyntaxError);
-    Ok(Error::from_value(JsLocal::new(&cx.heap, error)))
+    let code = crate::DOMExceptionCode::SyntaxError;
+    Ok(cx.heap.dom_exception(code, format_args!("{message}")))
 }
 
 /// `performance.nodeTiming` has it, or -1.

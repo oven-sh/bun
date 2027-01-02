@@ -25,7 +25,7 @@ extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
 extern "C" void* Bun__NodeHTTPSocket__create(const void* handlers, us_socket_t* socket, bool ssl, bool rejectUnauthorized);
 extern "C" void Bun__NodeHTTPSocket__onOpen(const SocketHandleRef&);
 extern "C" void Bun__NodeHTTPSocket__onHandshake(void* handle, int success, us_bun_verify_error_t verifyError);
-extern "C" void Bun__NodeHTTPSocket__onData(const SocketHandleRef&, FfiSlice<char> data);
+extern "C" void Bun__NodeHTTPSocket__onData(const SocketHandleRef&, FfiSlice<char> data, bool holdsCheckpoint);
 extern "C" void Bun__NodeHTTPSocket__onEnd(const SocketHandleRef&);
 extern "C" void Bun__NodeHTTPSocket__onWritable(const SocketHandleRef&);
 extern "C" void Bun__NodeHTTPSocket__forgetConnection(const SocketHandleRef&);
@@ -650,10 +650,10 @@ void JSNodeHTTPServerSocket::onDrain()
     }
 }
 
-void JSNodeHTTPServerSocket::onRawRead(const char* data, int length)
+void JSNodeHTTPServerSocket::onRawRead(const char* data, int length, bool holdsCheckpoint)
 {
     if (m_socketHandle) {
-        Bun__NodeHTTPSocket__onData(socketHandleRef(), { data, static_cast<size_t>(length) });
+        Bun__NodeHTTPSocket__onData(socketHandleRef(), { data, static_cast<size_t>(length) }, holdsCheckpoint);
     }
 }
 

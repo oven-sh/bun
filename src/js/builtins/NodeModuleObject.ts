@@ -10,9 +10,11 @@ export function _initPaths() {
   const prefixDir =
     process.platform === "win32" ? path.resolve(process.execPath, "..") : path.resolve(process.execPath, "..", "..");
 
-  const paths = [path.resolve(prefixDir, "lib", "node")];
+  // As in global_folders() of the resolver.
+  const isTrusted = $bindgen("node_options_binding.bind.ts", "trustsWorkingDirectory")();
+  const paths = isTrusted ? [path.resolve(prefixDir, "lib", "node")] : [];
 
-  if (homeDir) {
+  if (homeDir && isTrusted) {
     paths.unshift(path.resolve(homeDir, ".node_libraries"));
     paths.unshift(path.resolve(homeDir, ".node_modules"));
   }

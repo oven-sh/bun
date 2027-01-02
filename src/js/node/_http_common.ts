@@ -99,7 +99,7 @@ let lenientHeaderCharRegex;
 function checkInvalidHeaderChar(val: string, lenient: boolean = false) {
   if (lenient) {
     // eslint-disable-next-line no-control-regex
-    lenientHeaderCharRegex ??= /[\x00\x0a\x0d]|[^\x00-\xff]/;
+    lenientHeaderCharRegex ??= /[\x00\x0a\x0d\u0100-\uffff]/;
     return RegExpPrototypeExec.$call(lenientHeaderCharRegex, val) !== null;
   }
   strictHeaderCharRegex ??= /[^\t\x20-\x7e\x80-\xff]/;

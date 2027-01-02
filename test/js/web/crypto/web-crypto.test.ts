@@ -40,6 +40,14 @@ it("crypto.subtle setter should not throw", () => {
   expect(globalThis.crypto.subtle).toBe(subtle);
 });
 
+it("Crypto.prototype has its members, all configurable, before `crypto` is read", async () => {
+  const script = `console.log(["subtle", "getRandomValues", "randomUUID"].map(
+    name => Object.getOwnPropertyDescriptor(Crypto.prototype, name)?.configurable).join())`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true,true,true\n", stderr: "", exitCode: 0 });
+});
+
 it("getRandomValues and randomUUID have the lengths of the IDL", () => {
   expect(crypto.getRandomValues.length).toBe(1);
   expect(crypto.randomUUID.length).toBe(0);
@@ -3052,6 +3060,37 @@ it.each(["ECDSA", "ECDH"])("%s: a pkcs8 key that came with a compressed point le
   expect(exported.subarray(-65).toString("hex")).toBe(
     "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
   );
+});
+
+it.each<[string, string, any]>([
+  ["[1] 'foo' is not a valid enum value of type KeyUsage.", "ERR_INVALID_ARG_VALUE", ["encrypt", "foo"]],
+  ["[0] is a Symbol and cannot be converted to a string.", "ERR_INVALID_ARG_TYPE", [Symbol()]],
+  [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: 1 }],
+  [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: () => 1 }],
+  [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: () => ({}) }],
+  [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: () => ({ next: () => 1 }) }],
+])("keyUsages%s (%#)", async (reason, code, usages) => {
+  const error = (context: string) => ({ name: "TypeError", code, message: context + reason });
+  const imported = crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, usages);
+  await expect(imported).rejects.toMatchObject(error("Failed to execute 'importKey' on 'SubtleCrypto': 5th argument"));
+  const made = crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, true, usages);
+  await expect(made).rejects.toMatchObject(error("Failed to execute 'generateKey' on 'SubtleCrypto': 3rd argument"));
+  expect(() => createSecretKey(Buffer.alloc(16)).toCryptoKey("AES-GCM", true, usages)).toThrow(
+    expect.objectContaining(error("Value")),
+  );
+  expect(() => createSecretKey(Buffer.alloc(16)).toCryptoKey("unknown", true, usages)).toThrow(
+    expect.objectContaining({ name: "NotSupportedError", message: "Unrecognized algorithm name" }),
+  );
+});
+
+it("keyUsages can be any iterable, and an invalid one is not closed", async () => {
+  const importWith = (usages: any) => crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, usages);
+  expect((await importWith(new Set(["encrypt", "decrypt"]))).usages).toEqual(["encrypt", "decrypt"]);
+  const usages = (function* () {
+    yield* ["encrypt", "foo", "decrypt"];
+  })();
+  await expect(importWith(usages)).rejects.toMatchObject({ code: "ERR_INVALID_ARG_VALUE" });
+  expect([...usages]).toEqual(["decrypt"]);
 });
 
 describe("what a script can do in the middle of a call", () => {

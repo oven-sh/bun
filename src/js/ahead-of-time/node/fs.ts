@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2bad9bca658332f1bd3663ea6b4d0ac1530c8002f2a29d1d4883ac74bbd15795.
+// Written against that file with the SHA-256 52064a73ad086dd6d6d8ffd31a6ccdf3bb2a2cab8d0dcc3a3591661c3d49dc86.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -46,7 +46,7 @@ const appendFileWithoutFlushSync =
 
 const constants = $processBindingConstants.fs;
 
-const { asyncWrap, guardCallback, kCustomPromisifyArgsSymbol, readOption } = require("internal/shared");
+const { asyncWrap, guardCallback, kCustomPromisifyArgsSymbol, loaded, readOption } = require("internal/shared");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -1635,6 +1635,7 @@ var exports = {
     materializeStream("ReadStream", value);
   },
   get WriteStream() {
+    loaded.fsWrite = write;
     return materializeStream("WriteStream", require("internal/fs/streams").WriteStream);
   },
   set WriteStream(value) {
@@ -1653,6 +1654,7 @@ var exports = {
     materializeStream("Utf8Stream", value);
   },
   get FileWriteStream() {
+    loaded.fsWrite = write;
     return materializeStream("FileWriteStream", require("internal/fs/streams").WriteStream);
   },
   set FileWriteStream(value) {

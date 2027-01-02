@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 52ddc1a5db1e3a0007beec126e01954e830d51be4188d9d5ee17b293aeecb7a5.
+// Written against that file with the SHA-256 9283f0e157c66030b05e9c567aa1e730b31760304d284fcf619067aa3ee82ba6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -704,6 +704,7 @@ const isNamedPipeSocket: (socket: SocketHandle | null) => boolean = $bindgen(
   "isNamedPipeSocket",
 );
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
+const recycleReadBuffer = $bindgen("socket_body.bind.ts", "recycleReadBuffer");
 
 const bunTlsSymbol: typeof netSymbols.bunTlsSymbol = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::buntls::") as typeof netSymbols.bunTlsSymbol)
@@ -785,13 +786,14 @@ const kOnreadDeliver = Symbol("kOnreadDeliver");
 function noop() {}
 function onUpgradeAttachedWrite(
   this: $Node.Socket,
+  writeGeneric: $Node.Socket["_writeGeneric"],
   chunk: Chunk,
   encoding: BufferEncoding,
   callback: WriteCallback,
   onClose: () => void,
 ) {
   this.off("close", onClose);
-  this._write(chunk, encoding, callback);
+  writeGeneric.$call(this, false, chunk, encoding, callback);
 }
 
 function onUpgradeWriteClose(this: $Node.Socket, callback: WriteCallback) {
@@ -1566,6 +1568,8 @@ const SocketHandlers = {
       i += 1 + n;
     }
     let result;
+    const hadWrite = self[kPreHandshakeWrite];
+    self[kPreHandshakeWrite] = true;
     const queued = self.writableLength;
     try {
       result = cb.$call(self, { servername: servername ?? false, protocols });
@@ -1576,6 +1580,8 @@ const SocketHandlers = {
       // 'tlsClientError'.
       if (self) self[kALPNError] = err;
       return undefined;
+    } finally {
+      leaveHandshakeCallback(self, hadWrite);
     }
     if (result !== undefined && !ArrayPrototypeIncludes.$call(protocols, result)) {
       // Node: the callback selected a protocol the client did not offer -
@@ -2210,6 +2216,7 @@ const OnreadHandlers = {
       return;
     }
     self[kOnreadDeliver](buffer);
+    if (buffer.length >= 4096 && self[kOnreadTail] === undefined) recycleReadBuffer(socket, buffer);
   },
 };
 
@@ -3564,19 +3571,29 @@ Socket.prototype._write = function _write(
   return this._writeGeneric(false, chunk, encoding, callback);
 };
 
-function joinChunks(data): { chunk: Chunk; encoding: any } {
+function joinChunks(data, goesToHandle: boolean): { chunk: Chunk | Uint8Array[]; encoding: any } {
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
+  let total = 0;
   for (let i = 0; i < data.length; i++) {
-    if (data[i].chunk.length !== 0 && ++count === 1) only = data[i];
+    const length = data[i].chunk.length;
+    total += length;
+    if (length !== 0 && ++count === 1) only = data[i];
   }
   if (count === 1 && typeof only.chunk === "string") return only;
+  // As in Node, whoever wraps _writeGeneric() can still read a batch that has a string or has to wait.
+  const buffers = goesToHandle && data.allBuffers ? data : $newArrayWithSize(data.length);
+  // The handle's join costs more for each chunk than Buffer.concat(), and less for each byte.
+  let joinsNatively = goesToHandle && total >= 4096 + 256 * data.length && $isJSArray(buffers);
   for (let i = 0; i < data.length; i++) {
     const { chunk, encoding } = data[i];
-    data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+    buffers[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+    // Buffer.concat() has the errors for anything else, and for a buffer that was detached.
+    joinsNatively &&= typeof chunk === "string" || (isUint8Array(chunk) && chunk.length !== 0);
   }
-  return { chunk: Buffer.concat(data), encoding: "buffer" };
+  if (joinsNatively) return { chunk: buffers, encoding: "buffers" };
+  return { chunk: Buffer.concat(buffers), encoding: "buffer" };
 }
 
 // Node writes through this, and @mswjs/interceptors replaces it to read what a connection that it takes over is sent.
@@ -3588,13 +3605,13 @@ Socket.prototype._writeGeneric = function _writeGeneric(
   callback: WriteCallback,
 ) {
   $debug("Socket.prototype._writeGeneric");
-  let chunk: Chunk = data;
-  if (writev) ({ chunk, encoding } = joinChunks(data));
+  let chunk: Chunk | Uint8Array[] = data;
+  if (writev) ({ chunk, encoding } = joinChunks(data, !this.connecting && !!this._handle));
   // If we are still connecting, then buffer this for later.
   // The Writable logic will buffer up any more writes while
   // waiting for this one to be done.
   if (this.connecting) {
-    this._pendingData = chunk;
+    this._pendingData = chunk as Chunk;
     this._pendingEncoding = encoding;
     function onClose() {
       callback($ERR_SOCKET_CLOSED_BEFORE_CONNECTION());
@@ -3614,10 +3631,13 @@ Socket.prototype._writeGeneric = function _writeGeneric(
     // adopts the fd a tick later, so hold the write until it lands rather
     // than failing it as a closed socket.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L590-L608
-    this._pendingData = chunk;
+    this._pendingData = chunk as Chunk;
     this._pendingEncoding = encoding;
     const onClose = onUpgradeWriteClose.bind(this, callback);
-    this.once(kUpgradeAttached, onUpgradeAttachedWrite.bind(this, chunk, encoding, callback, onClose));
+    this.once(
+      kUpgradeAttached,
+      onUpgradeAttachedWrite.bind(this, _writeGeneric, chunk as Chunk, encoding, callback, onClose),
+    );
     this.once("close", onClose);
     return;
   }

@@ -27,7 +27,14 @@ function lazyGlob() {
   return (_lazyGlob ??= require("internal/fs/glob"));
 }
 
-const { asyncWrap, fsModule, guardCallback, kCustomPromisifyArgsSymbol, readOption } = require("internal/shared");
+const {
+  asyncWrap,
+  fsModule,
+  guardCallback,
+  kCustomPromisifyArgsSymbol,
+  loaded,
+  readOption,
+} = require("internal/shared");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -1545,6 +1552,7 @@ var exports = {
     materializeStream("ReadStream", value);
   },
   get WriteStream() {
+    loaded.fsWrite = write;
     return materializeStream("WriteStream", require("internal/fs/streams").WriteStream);
   },
   set WriteStream(value) {
@@ -1563,6 +1571,7 @@ var exports = {
     materializeStream("Utf8Stream", value);
   },
   get FileWriteStream() {
+    loaded.fsWrite = write;
     return materializeStream("FileWriteStream", require("internal/fs/streams").WriteStream);
   },
   set FileWriteStream(value) {

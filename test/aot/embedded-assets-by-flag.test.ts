@@ -1012,10 +1012,12 @@ try {
         [`app/server/main.${kind}`]: `${head}
 const tidy = it => it.replaceAll("\\\\", "/");
 const isFile = at => {
+  let quiet = "threw";
   try {
-    return fs.statSync(at, { throwIfNoEntry: false })?.isFile() ?? null;
+    quiet = fs.statSync(at, { throwIfNoEntry: false });
+    return (quiet ?? fs.statSync(at)).isFile();
   } catch (error) {
-    return error.code;
+    return quiet ? "quiet " + error.code : error.code === "ENOENT" ? null : error.code;
   }
 };
 const ask = async at => [fs.existsSync(at), isFile(at), await Bun.file(at).exists()];

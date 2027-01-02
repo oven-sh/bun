@@ -3495,7 +3495,7 @@ pub fn is_bootstrap_flag(argument: &[u8]) -> bool {
     if !argument.starts_with(b"--") {
         return false;
     }
-    const PREFIXES: [&[u8]; 10] = [
+    const PREFIXES: [&[u8]; 11] = [
         b"--heapsnapshot-",
         b"--report-",
         b"--experimental-loader",
@@ -3504,6 +3504,7 @@ pub fn is_bootstrap_flag(argument: &[u8]) -> bool {
         b"--trace-event",
         b"--trace-env",
         b"--trace-exit",
+        b"--trace-sigint",
         b"--trace-sync-io",
         b"--stack-trace-limit",
     ];

@@ -1,7 +1,7 @@
 // Functions of compiled programs alone: native code makes them where the program was compiled, and `bun run` never enters them.
 
 type NeedsWholeStream = () => never;
-type WriteToSink = (fd: number, data: unknown) => number | boolean | Promise<unknown>;
+type WriteToSink = (fd: number, data: unknown, encoding: unknown) => number | boolean | Promise<unknown>;
 type GetWindowSize = (fd: number, size: number[]) => boolean;
 type ServedByLightStream = Record<"values" | "methods", string[]>;
 
@@ -25,7 +25,7 @@ export function getLightStdioWriteStreams(
   // queued by the first read of it comes earlier than any other. And node:events puts its EventEmitter.prototype above the prototype of `process`.
   const nextTick = process.nextTick;
   require("node:events");
-  // And all of node:stream puts its operators on Readable.prototype, which a program that has loaded a part of it reaches.
+  // And all of node:stream puts its functions on Stream, which a program that has loaded a part of it reaches.
   const streams = require("internal/streams/load_all");
   streams.rest?.();
   const served: ServedByLightStream = streams.servedByLightOutputs;
@@ -61,7 +61,7 @@ export function getLightStdioWriteStreams(
     // For a stream that was never ended, destroyed or listened to.
     function writeToThis(data: any, encoding?: unknown, cb?: unknown): boolean {
       if (typeof encoding === "function") cb = encoding;
-      const maybePromise = writeToSink(fd, data);
+      const maybePromise = writeToSink(fd, data, encoding);
       if (!$isPromise(maybePromise)) {
         if (typeof cb === "function") cb(null);
         return true;

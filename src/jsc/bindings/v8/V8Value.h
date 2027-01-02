@@ -24,6 +24,8 @@ public:
     BUN_EXPORT bool IsInt32() const;
     BUN_EXPORT bool IsBigInt() const;
     BUN_EXPORT bool IsUint8Array() const;
+    BUN_EXPORT bool IsArrayBufferView() const;
+    BUN_EXPORT Maybe<int64_t> IntegerValue(Local<Context> context) const;
     BUN_EXPORT Maybe<uint32_t> Uint32Value(Local<Context> context) const;
 
     BUN_EXPORT MaybeLocal<String> ToString(Local<Context> context) const;

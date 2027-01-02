@@ -180,6 +180,12 @@ int Object::InternalFieldCount() const
     return fields ? static_cast<int>(fields->size()) : 0;
 }
 
+// A node:vm context is not a v8::Context, so its objects also get the isolate's only one.
+Local<Context> Object::GetCreationContextChecked(Isolate* isolate)
+{
+    return isolate->GetCurrentContext();
+}
+
 int Object::GetIdentityHash()
 {
     // V8 only guarantees a non-zero value that is stable for the object's

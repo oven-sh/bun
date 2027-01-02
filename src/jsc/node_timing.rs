@@ -5,10 +5,11 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use bun_core::node_module_flags::pretends_to_be_node;
 use bun_uws::LoopMetrics;
 
 use crate::JSGlobalObject;
-use crate::virtual_machine::VirtualMachine;
+use crate::virtual_machine::{VirtualMachine, VmThread};
 
 #[derive(Clone, Copy)]
 pub enum Milestone {
@@ -60,11 +61,12 @@ pub struct NodeTiming {
 }
 
 impl NodeTiming {
-    pub(crate) fn new(shared_with_parent: Option<Arc<LoopUtilization>>) -> Self {
+    pub(crate) fn new(thread: VmThread, shared_with_parent: Option<Arc<LoopUtilization>>) -> Self {
+        let is_node = pretends_to_be_node() && !matches!(thread, VmThread::Auxiliary);
         Self {
             milestones: [const { Cell::new(NOT_REACHED) }; 6],
             loop_count: Cell::new(0),
-            wants_metrics: Cell::new(shared_with_parent.is_some()),
+            wants_metrics: Cell::new(is_node || shared_with_parent.is_some()),
             is_observed: Cell::new(false),
             utilization: shared_with_parent.unwrap_or_default(),
         }

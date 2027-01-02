@@ -19,6 +19,7 @@ use super::transfer_list;
 use crate::bindgen::{Callable, IntoError as _, JsHeap, JsLocal, JsScope, JsWrapper, Result};
 use crate::event_loop::EventLoopKeepAlive;
 use crate::generated_bindgen::event::EventName;
+use crate::generated_bindgen::event_target::ListenerToAdd;
 use crate::generated_bindgen::message_port::{js_MessageEvent, js_MessagePort as js};
 use crate::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use crate::{
@@ -716,8 +717,18 @@ impl Drop for CloseEventTask {
 }
 
 impl MessagePort {
-    pub(crate) fn do_close(&self, cx: &mut JsScope<'_>) -> Completion {
-        self.close(cx)
+    pub(crate) fn do_close<'a>(
+        &self,
+        this: Object<'a>,
+        cx: &mut JsScope<'a>,
+        callback: JsLocal<'a>,
+    ) -> Result<'a, ()> {
+        if let Some(callback) = callback.as_callable().and_then(|_| callback.downcast()) {
+            let kind = EventName::Close.to_js_string(&cx.heap);
+            let listener = ListenerToAdd::Object(callback);
+            EventTarget::once(this.as_value().as_value(), cx, kind, listener)?;
+        }
+        Ok(self.close(cx)?)
     }
 
     pub(crate) fn get_onmessage<'a>(

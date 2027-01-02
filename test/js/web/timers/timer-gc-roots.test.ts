@@ -28,6 +28,35 @@ describe.concurrent("Strong handles are backed by StrongRootBlock", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("slots freed in any block are reused, and the timers left fire in order", async () => {
+    const src = `
+      const { heapStats } = require("bun:jsc");
+      const blocks = () => (Bun.gc(true), heapStats().objectTypeCounts.StrongRootBlock);
+      const N = 6000, expected = new Set(), fired = [];
+      let count = 0;
+      function arm() {
+        const n = count++;
+        expected.add(n);
+        return [n, +setTimeout(() => fired.push(n), 1)];
+      }
+      const timers = Array.from({ length: N }, arm);
+      function replace(picks) {
+        const picked = [...timers.keys()].filter(picks);
+        for (const i of picked) expected.delete(timers[i][0]), clearTimeout(timers[i][1]);
+        for (const i of picked) timers[i] = arm();
+      }
+      // Whole blocks, from the middle and from both ends of the list.
+      for (const picks of [i => i > 1500 && i < 4000, i => i < 2000, i => i < 2000]) replace(picks);
+      const before = blocks();
+      replace(i => i % 2);
+      const grown = blocks() > before;
+      process.on("exit", () => console.log(grown, fired.length === N, fired.join() === [...expected].join()));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv });
+    expect(await proc.stdout.text()).toBe("false true true\n");
+    expect(await proc.exited).toBe(0);
+  });
+
   test("heapStats still reports protected Timeout counts", async () => {
     const src = `
       const { heapStats } = require("bun:jsc");

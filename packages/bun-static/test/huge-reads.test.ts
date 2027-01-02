@@ -168,6 +168,39 @@ describe.skipIf(!hasTier || isASAN)("a large Bun.file in a server without the sy
     120_000,
   );
 
+  test.skipIf(targetsASAN || !Bun.which("cc")).each(["follows", "refuses"])(
+    "bytes ask for the pages of one step at a time, and the kernel %s that",
+    async kernel => {
+      // It prints a + for each request whose pages have all been written by the end of the step.
+      const watcher = `#include <sys/mman.h>
+      #include <sys/prctl.h>
+      #include <sys/syscall.h>
+      #include <unistd.h>
+      enum { POPULATE_WRITE = 23, follows = POPULATE_WRITE, refuses = -1 };
+      __attribute__((constructor)) static void begin(void) { prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0); }
+      int madvise(void* start, size_t size, int advice) {
+        static __thread char *at, *end;
+        int is_request = advice == POPULATE_WRITE && size >= 2 << 20;
+        if (at) {
+          while (at < end && *at) at++;
+          write(1, at == end ? "+" : "-", 1), at = 0;
+        }
+        if (is_request) at = start, end = at + size;
+        return syscall(SYS_madvise, start, size, is_request ? ${kernel} : advice);
+      }`;
+      await Bun.write(join(String(directory), "watcher.c"), watcher);
+      await run(["cc", "-shared", "-fPIC", "watcher.c", "-o", "watcher.so"]);
+      // The bytes of the smaller one do not start at a page.
+      for (const size of [15e6, SIZE + 1]) {
+        await write(size);
+        const output = await run(["./main", "bytes"], { LD_PRELOAD: "./watcher.so" });
+        expect(output.replace(/^\++/, "")).toBe(await run([bunExe(), "main.mjs", "bytes"]));
+        expect(output.indexOf("{")).toBeGreaterThanOrEqual(size >> 22);
+      }
+    },
+    120_000,
+  );
+
   test("each kind of content is as in Bun", async () => {
     const ends: [string | number[], string | number[]][] = [
       ['"', '"'],

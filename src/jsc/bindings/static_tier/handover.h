@@ -24,3 +24,13 @@ OUTLINE void hand_over_long(P to, P from, u64 bytes, u64 all) {
   hand_over_by(from, bytes, all, [&](u64 at, u64 end) { return memcpy(to + at, from + at, end - at), to + end - 1; });
 }
 INLINE void hand_over(P to, P from, u64 bytes, u64 all = 0) { LIKELY(bytes <= MAX_SMALL) ? copy_bytes(to, from, bytes) : hand_over_long(to, from, bytes, all ?: bytes); }
+// A zeroed cell mostly has small pages. With a fault for each, the loop would fall far behind the threads that are reading other files.
+// So after a step with many faults, one call brings in the pages that the next is about to write, and no others.
+RARE void hand_over_file(P to, P from, u64 bytes, u64 all) {
+  i64 faults_before = INT64_MAX;
+  hand_over_by(from, bytes, all ?: bytes, [&](u64 at, u64 end) {
+    if (rusage usage; end - at == HUGE_PAGE && !getrusage(RUSAGE_THREAD, &usage) && usage.ru_minflt - std::exchange(faults_before, usage.ru_minflt) > 16)
+      advise_pages((u64)to + at, (u64)to + end, POPULATE_WRITE);
+    return memcpy(to + at, from + at, end - at), to + end - 1;
+  });
+}

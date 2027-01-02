@@ -89,15 +89,16 @@ static void native_take_status(void) {
   if (auto x = native_result_bytes(0); x && x->size() == sizeof s) memcpy(&s, x->data(), sizeof s);
   keep_status(s);
 }
-INLINE void take_result_bytes(u64 n, P to, u64 all) {
+INLINE void take_result_bytes(u64 n, P to, u64 all, B is_file = false) {
   auto x = native_result_bytes(n);
   if (!x) return;
-  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n])) hand_over(BYTES_OF(to), (P)x->data(), x->size(), all);
+  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n]))
+    UNLIKELY(is_file && x->size() > 3 * HUGE_PAGE) ? hand_over_file(BYTES_OF(to), (P)x->data(), x->size(), all) : hand_over(BYTES_OF(to), (P)x->data(), x->size(), all);
   else std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to));
   native_state().results[n] = Natives::Buffer();
 }
 static void native_take_bytes(u64 n, P to) { take_result_bytes(n, to, 0); }
-static void native_take_read_bytes(P to) { take_result_bytes(0, to, bytes_of_burst()); }
+static void native_take_read_bytes(P to) { take_result_bytes(0, to, bytes_of_burst(), true); }
 
 // As Buffer.prototype.write, with a BufferEncodingType.
 static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding) {

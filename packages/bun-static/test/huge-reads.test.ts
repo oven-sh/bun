@@ -189,7 +189,8 @@ describe.skipIf(!hasTier || isASAN)("a large Bun.file in a server without the sy
         return syscall(SYS_madvise, start, size, is_request ? ${kernel} : advice);
       }`;
       await Bun.write(join(String(directory), "watcher.c"), watcher);
-      await run(["cc", "-shared", "-fPIC", "watcher.c", "-o", "watcher.so"]);
+      // With the default model, a recent toolchain asks for a newer libc than the system may have.
+      await run(["cc", "-shared", "-fPIC", "-ftls-model=initial-exec", "watcher.c", "-o", "watcher.so"]);
       // The bytes of the smaller one do not start at a page.
       for (const size of [15e6, SIZE + 1]) {
         await write(size);

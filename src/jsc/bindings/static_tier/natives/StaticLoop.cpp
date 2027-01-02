@@ -1138,6 +1138,8 @@ struct Pool {
     bool isEnding = false;
     // See yieldsToEngine.
     bool isEngineStarting = false;
+    // The engine may be waiting for the last thread, which only leaves an empty queue.
+    bool makesWayForEngine() const { return isEngineStarting && !mustShrink; }
     // The descriptors from this one up have been found free, and are enough for the engine and the jobs so far. With 0, they have to be counted again.
     int lowestCounted = 0;
     // For the paused threads, which count as idle.
@@ -1241,8 +1243,7 @@ static void unlockAndWake(std::unique_lock<std::mutex>& locker)
 static int descriptorsOf(const Job& job)
 {
     auto function = nameOf(job[1].as<unsigned>());
-    // Its thread may be about to suspend it. Then it has opened its files.
-    if (isComputation(job) || function.starts_with("code") || function == "imageRun" || __atomic_load_n(&job.suspended, __ATOMIC_RELAXED))
+    if (isComputation(job) || function.starts_with("code") || function == "imageRun")
         return 0;
     // A lookup may have a socket for each name server.
     if (!function.starts_with("file"))
@@ -1251,7 +1252,8 @@ static int descriptorsOf(const Job& job)
     // One for each level of a tree.
     if (name == "glob"_s || name == "cp"_s || ((name == "readdir"_s || name.startsWith("rm"_s)) && job[5].number))
         return 32;
-    return job[3].text.isNull() && !job[3].bytes.data() && !name.startsWith("copy"_s) ? 0 : 2;
+    // A copy to a descriptor opens its source, and a write may duplicate it in order to wait.
+    return job[3].text.isNull() && !job[3].bytes.data() && !name.endsWith("Blob"_s) ? 0 : 2;
 }
 // These two with the lock. The kernel gives out the highest numbers last.
 static bool findsMoreDescriptors(int wanted)
@@ -1265,8 +1267,11 @@ static bool findsMoreDescriptors(int wanted)
 // Whether so many are left once the running jobs have theirs.
 static bool leavesDescriptors(int wanted)
 {
-    for (auto& job : pool().running)
-        wanted += descriptorsOf(job);
+    for (auto& job : pool().running) {
+        // These yield before they go on. The thread of a job suspends it without the lock.
+        if (!job.isStarved && !__atomic_load_n(&job.suspended, __ATOMIC_RELAXED))
+            wanted += descriptorsOf(job);
+    }
     if (rlimit limit {}; wanted > 0)
         getrlimit(RLIMIT_NOFILE, &limit), pool().lowestCounted = std::min<rlim_t>(limit.rlim_cur, INT_MAX);
     return findsMoreDescriptors(wanted);
@@ -1276,8 +1281,7 @@ constexpr int descriptorsOfEngine = 4;
 // Any thread could take those once they are closed. So a job that might do that stays in the queue until the engine has started.
 static bool yieldsToEngine(const Job& job)
 {
-    // The engine may be waiting for the last thread, which only leaves an empty queue.
-    if (!pool().isEngineStarting || pool().mustShrink)
+    if (!pool().makesWayForEngine())
         return false;
     int own = descriptorsOf(job);
     return own && !findsMoreDescriptors(own) && !leavesDescriptors(own + descriptorsOfEngine);
@@ -1285,15 +1289,17 @@ static bool yieldsToEngine(const Job& job)
 static void makeWayForEngine(bool isStarting)
 {
     std::unique_lock locker(pool().lock);
+    // A change that stays in the queue does not get its moment meanwhile. See finishChanges.
+    static Seconds ageOfChange;
+    if (isStarting)
+        ageOfChange = MonotonicTime::now() - lastChange.load();
+    else if (lastChange.load() && ageOfChange < 100_ms)
+        lastChange = std::max(lastChange.load(), MonotonicTime::now() - ageOfChange);
     if (!(pool().isEngineStarting = isStarting))
         return unlockAndWake(locker);
     // The running jobs may take those that it does not need. It does not wait long for them, since an "open" that hangs already has its number.
-    for (int left = 500; left && !leavesDescriptors(-descriptorsOfEngine); left--) {
+    for (int left = 500; left && !leavesDescriptors(-descriptorsOfEngine); left--)
         locker.unlock(), usleep(100), locker.lock();
-        // A change in the queue has not had its moment yet. See finishChanges.
-        if (MonotonicTime::now() < lastChange.load() + 100_ms)
-            lastChange = MonotonicTime::now();
-    }
     pool().lowestCounted = 0;
 }
 
@@ -2063,7 +2069,7 @@ bool awaitDescriptor(MonotonicTime lastTry)
     std::unique_lock locker(pool().lock);
     SetForScope scope(jobOfThread->isStarved, true);
     auto mayClose = [&](auto& it) { return !it.job->isStarved && MonotonicTime::now() < std::min(it.start + 1_s, lastTry + 100_ms); };
-    while (pace.lastEnd < lastTry && std::ranges::any_of(pace.active, mayClose))
+    while (pace.lastEnd < lastTry ? std::ranges::any_of(pace.active, mayClose) : pool().makesWayForEngine())
         locker.unlock(), usleep(100), locker.lock();
     return pace.lastEnd >= lastTry;
 }

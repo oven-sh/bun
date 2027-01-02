@@ -1,18 +1,21 @@
 /**
  * Automatically generates tasks from package.json scripts.
  */
+import * as path from "node:path";
 import * as vscode from "vscode";
 import { debugCommand } from "../debug";
 import { BunTask } from "./tasks";
 
 /**
- * Parses tasks defined in the package.json.
+ * Parses tasks defined in the package.json of a directory, by default the first workspace folder.
  */
-export async function providePackageJsonTasks(): Promise<BunTask[]> {
+export async function providePackageJsonTasks(
+  dir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+): Promise<BunTask[]> {
   //
   const scripts: Record<string, string> = await (async () => {
     try {
-      const file = vscode.Uri.file(vscode.workspace.workspaceFolders[0]?.uri.fsPath + "/package.json");
+      const file = vscode.Uri.file(path.join(dir, "package.json"));
 
       // Load contents of package.json, no need to check if file exists, we return null if it doesn't
       const contents = await vscode.workspace.fs.readFile(file);
@@ -90,6 +93,7 @@ function registerCodeLensProvider(context: vscode.ExtensionContext) {
       {
         provideCodeLenses(document: vscode.TextDocument) {
           const { range } = extractScriptsFromPackageJson(document);
+          const cwd = path.dirname(document.uri.fsPath);
 
           const codeLenses: vscode.CodeLens[] = [];
           codeLenses.push(
@@ -97,13 +101,13 @@ function registerCodeLensProvider(context: vscode.ExtensionContext) {
               title: "$(breakpoints-view-icon) Bun: Debug",
               tooltip: "Debug a script using bun",
               command: "extension.bun.codelens.run",
-              arguments: [{ type: "debug" }],
+              arguments: [{ type: "debug", cwd }],
             }),
             new vscode.CodeLens(range, {
               title: "$(debug-start) Bun: Run",
               tooltip: "Run a script using bun",
               command: "extension.bun.codelens.run",
-              arguments: [{ type: "run" }],
+              arguments: [{ type: "run", cwd }],
             }),
           );
           return codeLenses;
@@ -114,40 +118,45 @@ function registerCodeLensProvider(context: vscode.ExtensionContext) {
       },
     ),
     // Register the commands that are executed when clicking the CodeLens buttons
-    vscode.commands.registerCommand("extension.bun.codelens.run", async ({ type }: { type: "debug" | "run" }) => {
-      const tasks = (await vscode.tasks.fetchTasks({ type: "bun" })) as BunTask[];
-      if (tasks.length === 0) return;
+    vscode.commands.registerCommand(
+      "extension.bun.codelens.run",
+      async ({ type, cwd }: { type: "debug" | "run"; cwd: string }) => {
+        const tasks = await providePackageJsonTasks(cwd);
+        if (tasks.length === 0) return;
 
-      const pick = await vscode.window.showQuickPick(
-        tasks
-          .filter(task => task.detail.endsWith("package.json"))
-          .map(task => ({
+        const pick = await vscode.window.showQuickPick(
+          tasks.map(task => ({
             label: task.name,
             detail: task.detail,
           })),
-      );
-      if (!pick) return;
+        );
+        if (!pick) return;
 
-      const task = tasks.find(task => task.name === pick.label);
-      if (!task) return;
+        const task = tasks.find(task => task.name === pick.label);
+        if (!task) return;
 
-      const command = type === "debug" ? "extension.bun.codelens.debug.task" : "extension.bun.codelens.run.task";
+        const command = type === "debug" ? "extension.bun.codelens.debug.task" : "extension.bun.codelens.run.task";
 
-      vscode.commands.executeCommand(command, {
-        script: task.definition.script,
-        name: task.name,
-      });
-    }),
+        vscode.commands.executeCommand(command, {
+          script: task.definition.script,
+          name: task.name,
+          cwd,
+        });
+      },
+    ),
   );
 }
 
-function getActiveTerminal(name: string) {
-  return vscode.window.terminals.filter(terminal => terminal.name === name);
+function getActiveTerminal(name: string, cwd: string) {
+  return vscode.window.terminals.filter(
+    terminal => terminal.name === name && (terminal.creationOptions as vscode.TerminalOptions).cwd === cwd,
+  );
 }
 
 interface CommandArgs {
   script: string;
   name: string;
+  cwd: string;
 }
 
 /**
@@ -159,12 +168,13 @@ function registerHoverProvider(context: vscode.ExtensionContext) {
     vscode.languages.registerHoverProvider("json", {
       provideHover(document, position) {
         const { scripts } = extractScriptsFromPackageJson(document);
+        const cwd = path.dirname(document.uri.fsPath);
 
         return {
           contents: scripts.map(script => {
             if (!script.range.contains(position)) return null;
 
-            const command = encodeURI(JSON.stringify({ script: script.command, name: script.name }));
+            const command = encodeURIComponent(JSON.stringify({ script: script.command, name: script.name, cwd }));
 
             const markdownString = new vscode.MarkdownString(
               `[Debug](command:extension.bun.codelens.debug.task?${command}) | [Run](command:extension.bun.codelens.run.task?${command})`,
@@ -176,24 +186,24 @@ function registerHoverProvider(context: vscode.ExtensionContext) {
         };
       },
     }),
-    vscode.commands.registerCommand("extension.bun.codelens.debug.task", async ({ script, name }: CommandArgs) => {
+    vscode.commands.registerCommand("extension.bun.codelens.debug.task", async ({ script, name, cwd }: CommandArgs) => {
       if (script.startsWith("bun run ")) script = script.slice(8);
       if (script.startsWith("bun ")) script = script.slice(4);
 
-      debugCommand(script);
+      debugCommand(script, cwd);
     }),
-    vscode.commands.registerCommand("extension.bun.codelens.run.task", async ({ script, name }: CommandArgs) => {
+    vscode.commands.registerCommand("extension.bun.codelens.run.task", async ({ script, name, cwd }: CommandArgs) => {
       if (script.startsWith("bun run ")) script = script.slice(8);
 
       name = `Bun Task: ${name}`;
-      const terminals = getActiveTerminal(name);
+      const terminals = getActiveTerminal(name, cwd);
       if (terminals.length > 0) {
         terminals[0].show();
         terminals[0].sendText(`bun run ${script}`);
         return;
       }
 
-      const terminal = vscode.window.createTerminal({ name });
+      const terminal = vscode.window.createTerminal({ name, cwd });
       terminal.show();
       terminal.sendText(`bun run ${script}`);
     }),

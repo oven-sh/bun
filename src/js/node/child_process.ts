@@ -1566,7 +1566,7 @@ class ChildProcess extends EventEmitter {
       if (has_ipc) {
         this.send = this.#send;
         this.disconnect = this.#disconnect;
-        this.channel = new Control();
+        this.channel = new Control(this);
         Object.defineProperty(this, "_channel", {
           get() {
             return this.channel;
@@ -1999,8 +1999,22 @@ function abortChildProcess(child: ChildProcess, killSignal: string | number | un
 }
 
 class Control extends EventEmitter {
-  constructor() {
+  #child;
+
+  constructor(child) {
     super();
+    this.#child = child;
+  }
+
+  // Node exposes ref()/unref() on the IPC channel (child.channel) to control
+  // whether it keeps the parent event loop alive. Bun's IPC channel is backed
+  // by the subprocess handle, so delegate to the ChildProcess.
+  ref() {
+    this.#child.ref();
+  }
+
+  unref() {
+    this.#child.unref();
   }
 }
 

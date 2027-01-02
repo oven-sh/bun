@@ -62,6 +62,7 @@ describe.concurrent.skipIf(!canSplit || isASAN || targetsASAN || !Bun.which("cc"
     ["are split by a rest", "inference", "rest", {}, 5, 200],
     ["are split a few at a time by a program that never waits", "inference", "work", {}, 2, 200],
     ["are not tried again and again if the kernel refuses", "inference", "work", { REFUSES: "1" }, 2, 200],
+    ["are left to the kernel near a limit", "inference", "rest", { BUN_STATIC_MEMORY_MB: "75" }, 0, 0],
     ["keep the pages with zeros that are in use", "inference", "rest", { REWRITES: "1" }, 5, 200],
     ["are left alone once they are filled again", "inference", "refill", {}, 0, 200],
     ["stay with --without splinters", "inference,splinters", "rest", {}, 0, 0],

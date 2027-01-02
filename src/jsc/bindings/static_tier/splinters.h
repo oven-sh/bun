@@ -77,10 +77,13 @@ INLINE void forget_splinters(u64 start) { note_splinters(start, start + HUGE_PAG
 // As MADV_DONTNEED, for where there may be huge pages.
 static int release_pages(P at, u64 size) { return madvise(at, size, MADV_DONTNEED) ?: (note_splinters((u64)at, (u64)at + size), 0); }
 
+// See pressure.h.
+static B leaves_splits_to_kernel(void);
 // A short slice: those first that free the most, and only if that is at least so many bytes.
 OUTLINE void split_huge_pages(u64 least) {
   constexpr Seconds SLICE = 400_us;
   SetForScope keeps(errno, +errno);
+  if (leaves_splits_to_kernel()) return split_due = {}, (void)(splits_for_rest = false);
   auto start = MonotonicTime::now();
   Seconds took;
   u64 least_kept = has_many_splinters() ? Splinters::LEAST : 0;

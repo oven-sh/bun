@@ -5963,6 +5963,9 @@ impl NodeFS {
             if is_device(stat_.st_mode as Mode) {
                 return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
             }
+            if sys::S::ISDIR(stat_.st_mode as u32) {
+                return Err(sys::Error::from_code(E::EISDIR, sys::Tag::copyfile));
+            }
             if !sys::S::ISREG(stat_.st_mode as u32) {
                 return Err(sys::Error {
                     errno: SystemErrno::ENOTSUP as _,

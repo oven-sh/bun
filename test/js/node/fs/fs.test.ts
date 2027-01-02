@@ -924,6 +924,8 @@ describe("writeFile with a preallocate-sized buffer", () => {
   });
 });
 
+const copyDirectoryCode = isWindows ? "EPERM" : isMacOS ? "ENOTSUP" : isFreeBSD ? "EOPNOTSUPP" : "EISDIR";
+
 describe("copyFileSync", () => {
   it("should work for files < 128 KB", () => {
     const tempdir = tmpdirTestMkdir();
@@ -1002,6 +1004,20 @@ describe("copyFileSync", () => {
       copyFileSync(file, other);
       expect(readFileSync(other).equals(contents)).toBe(true);
     });
+  });
+
+  // Node opens the destination first, so it reports that error instead, or deletes the file.
+  it.concurrent("refuses a directory and leaves the destination alone", async () => {
+    using dir = tempDir("copy-directory", { "src/.keep": "", existing: "kept" });
+    const [src, existing, missing] = ["src", "existing", "missing"].map(name => join(String(dir), name));
+
+    for (const dest of [existing, missing]) {
+      const error = { code: copyDirectoryCode, syscall: "copyfile", path: src, dest };
+      expect(() => copyFileSync(src, dest)).toThrow(expect.objectContaining(error));
+      await expect(fs.promises.copyFile(src, dest)).rejects.toMatchObject(error);
+    }
+    expect(readFileSync(existing, "utf8")).toBe("kept");
+    expect(existsSync(missing)).toBe(false);
   });
 
   it("FICLONE option does not error ever", () => {
@@ -1145,7 +1161,7 @@ it.concurrent("copyFile to an empty destination path fails with ENOENT in the pr
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   // An error for the source is still reported first.
-  expect(stdout).toBe(`ENOENT\n${isWindows ? "EPERM" : "ENOTSUP"}\n`);
+  expect(stdout).toBe(`ENOENT\n${copyDirectoryCode}\n`);
   expect(exitCode).toBe(0);
 });
 

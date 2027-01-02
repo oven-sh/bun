@@ -31,6 +31,8 @@ function openCounters(): [string, () => number] {
       ? ["total_active_anon", "total_inactive_anon", "total_rss", "total_shmem"]
       : ["active_anon", "inactive_anon", "anon", "shmem"];
   function read() {
+    // That of a container ends with its program.
+    if (path && !existsSync(path)) return 0;
     const counters = text(path ?? "/proc/meminfo");
     const [active, inactive, mapped, inFiles] = names.map(name => field(counters, name));
     return (active + inactive - mapped - inFiles) * (path ? 1 : 1024);

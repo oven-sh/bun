@@ -753,8 +753,11 @@ export abstract class BaseDebugAdapter<T extends Inspector = Inspector>
       );
     }
 
-    const oldBreakpoints = this.#getBreakpoints(sourceToId(source));
-    const breakpoints = await Promise.all(
+    if (unsetOld) {
+      await this.#unsetOldBreakpoints(source, requests);
+    }
+
+    return Promise.all(
       requests.map(async request => {
         const oldBreakpoint = this.#getBreakpointByLocation(source, request);
         if (oldBreakpoint) {
@@ -793,18 +796,6 @@ export abstract class BaseDebugAdapter<T extends Inspector = Inspector>
         return breakpoints[0];
       }),
     );
-
-    if (unsetOld) {
-      await Promise.all(
-        oldBreakpoints.map(({ breakpointId }) => {
-          if (!breakpoints.some(({ breakpointId: id }) => breakpointId === id)) {
-            return this.#unsetBreakpoint(breakpointId);
-          }
-        }),
-      );
-    }
-
-    return breakpoints;
   }
 
   async #setBreakpointsById(
@@ -817,8 +808,11 @@ export abstract class BaseDebugAdapter<T extends Inspector = Inspector>
       return requests.map(() => invalidBreakpoint());
     }
 
-    const oldBreakpoints = this.#getBreakpoints(sourceToId(source));
-    const breakpoints = await Promise.all(
+    if (unsetOld) {
+      await this.#unsetOldBreakpoints(source, requests);
+    }
+
+    return Promise.all(
       requests.map(async request => {
         const oldBreakpoint = this.#getBreakpointByLocation(source, request);
         if (oldBreakpoint) {
@@ -847,18 +841,20 @@ export abstract class BaseDebugAdapter<T extends Inspector = Inspector>
         });
       }),
     );
+  }
 
-    if (unsetOld) {
-      await Promise.all(
-        oldBreakpoints.map(({ breakpointId }) => {
-          if (!breakpoints.some(({ breakpointId: id }) => breakpointId === id)) {
-            return this.#unsetBreakpoint(breakpointId);
-          }
-        }),
-      );
-    }
-
-    return breakpoints;
+  /**
+   * Removes the breakpoints that are not in the request. This has to happen before new breakpoints
+   * are set, because the debugger rejects a second breakpoint at the same location.
+   */
+  async #unsetOldBreakpoints(source: Source, requests: DAP.SourceBreakpoint[]): Promise<void> {
+    const keep = new Set(requests.map(request => this.#getBreakpointByLocation(source, request)?.breakpointId));
+    const oldBreakpoints = this.#getBreakpoints(sourceToId(source));
+    await Promise.all(
+      oldBreakpoints
+        .filter(({ breakpointId }) => !keep.has(breakpointId))
+        .map(({ breakpointId }) => this.#unsetBreakpoint(breakpointId)),
+    );
   }
 
   async #unsetBreakpoint(breakpointId: string): Promise<void> {
@@ -967,7 +963,13 @@ export abstract class BaseDebugAdapter<T extends Inspector = Inspector>
       sourceId = this.#bunEvalPath;
     }
     const [breakpoint] = this.#getBreakpoints(sourceId).filter(
-      ({ source, request }) => source && sourceToId(source) === sourceId && request?.line === location.line,
+      ({ source, request }) =>
+        source &&
+        sourceToId(source) === sourceId &&
+        request?.line === location.line &&
+        request.condition === location.condition &&
+        request.hitCondition === location.hitCondition &&
+        request.logMessage === location.logMessage,
     );
     return breakpoint;
   }

@@ -84,10 +84,11 @@ function runFileCommand(resource?: vscode.Uri): void {
   }
 }
 
-export function debugCommand(command: string) {
+export function debugCommand(command: string, cwd: string = DEBUG_CONFIGURATION.cwd) {
   vscode.debug.startDebugging(undefined, {
     ...DEBUG_CONFIGURATION,
     program: command,
+    cwd,
     runtime: getRuntime(),
   });
 }

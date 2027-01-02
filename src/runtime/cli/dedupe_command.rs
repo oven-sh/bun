@@ -11,6 +11,7 @@ pub(crate) struct DedupeCommand;
 impl DedupeCommand {
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
         let cli = CommandLineArguments::parse(Subcommand::Dedupe)?;
+        crate::cli::dev_engines::check_unless_global(&cli);
 
         // positionals[0] is "dedupe" itself
         if cli.positionals.len() > 1 {

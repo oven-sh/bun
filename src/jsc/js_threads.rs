@@ -60,6 +60,16 @@ unsafe extern "C" {
     );
     safe fn Bun__JSThreads__leaveBlocking(token: u64);
     fn Bun__JSThreads__runBlocking(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
+    #[cfg(unix)]
+    fn Bun__JSThreads__runAllowingCollection(
+        function: *mut c_void,
+        call: unsafe extern "C" fn(*mut c_void),
+    );
+    #[cfg(unix)]
+    fn Bun__JSThreads__runWithoutLocks(
+        function: *mut c_void,
+        call: unsafe extern "C" fn(*mut c_void),
+    );
     safe fn Bun__JSThreads__lockCell(value: JSValue, shared: bool) -> Option<NonNull<AtomicU8>>;
     safe fn Bun__JSThreads__lockWord(word: &AtomicU8);
     fn Bun__JSThreads__unlockWord(word: NonNull<AtomicU8>);
@@ -111,21 +121,60 @@ pub fn are_refused() -> bool {
 /// Calls `f` as if inside a [`Blocking`], which has to copy the stack. It does not keep `errno`.
 #[inline]
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    in_scope(Scope::Blocking, f)
+}
+
+/// For a system call that can wait for the disk. Like an allocation, it lets a collection run, unless a
+/// [`Locker`] is held. Nothing is detached, and no destructor of this thread's cells runs. `f` may read the
+/// bytes of a value that is kept alive, but nothing else of the JavaScript heap. It does not keep `errno`.
+#[cfg(unix)]
+#[inline]
+pub fn allowing_collection<R>(f: impl FnOnce() -> R) -> R {
+    in_scope(Scope::AllowingCollection, f)
+}
+
+/// Lets go of every [`Locker`] meanwhile, like a call to JavaScript.
+#[cfg(unix)]
+#[inline]
+pub fn without_locks<R>(f: impl FnOnce() -> R) -> R {
+    in_scope(Scope::WithoutLocks, f)
+}
+
+#[derive(Copy, Clone)]
+enum Scope {
+    Blocking,
+    #[cfg(unix)]
+    AllowingCollection,
+    #[cfg(unix)]
+    WithoutLocks,
+}
+
+#[inline]
+fn in_scope<R>(scope: Scope, f: impl FnOnce() -> R) -> R {
     #[inline(never)]
-    fn run(mut function: &mut dyn FnMut()) {
+    fn run(scope: Scope, mut function: &mut dyn FnMut()) {
         unsafe extern "C" fn call(function: *mut c_void) {
             // SAFETY: it is the argument below.
             unsafe { (*function.cast::<&mut dyn FnMut()>())() };
         }
+        let function = (&raw mut function).cast();
         // SAFETY: C++ calls it on this thread before it returns.
-        unsafe { Bun__JSThreads__runBlocking((&raw mut function).cast(), call) };
+        unsafe {
+            match scope {
+                Scope::Blocking => Bun__JSThreads__runBlocking(function, call),
+                #[cfg(unix)]
+                Scope::AllowingCollection => Bun__JSThreads__runAllowingCollection(function, call),
+                #[cfg(unix)]
+                Scope::WithoutLocks => Bun__JSThreads__runWithoutLocks(function, call),
+            }
+        }
     }
 
     if !enabled() {
         return f();
     }
     let (mut f, mut result) = (Some(f), None);
-    run(&mut || result = f.take().map(|f| f()));
+    run(scope, &mut || result = f.take().map(|f| f()));
     result.expect("it is called once")
 }
 

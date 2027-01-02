@@ -1240,7 +1240,11 @@ impl BlobExt for Blob {
         {
             return Err(global_this.throw_value(err.to_js(global_this)));
         }
-        match start_file_sink(&cx, &store.data.as_file().pathlike, Default::default()) {
+        let start = || start_file_sink(&cx, &store.data.as_file().pathlike, Default::default());
+        // With the lock of this Blob held, no collection could run while the file is opened.
+        #[cfg(unix)]
+        let start = || jsc::js_threads::without_locks(start);
+        match start() {
             Ok(sink) => Ok(sink.to_js(global_this)),
             Err(err) => Err(global_this.throw_value(err.to_js(global_this))),
         }
@@ -3365,8 +3369,12 @@ pub(crate) fn write_file_internal(
             _ => None,
         },
     };
+    let refuse = node::fs::refuse_embedded_write;
+    // It looks for the directory on the disk.
+    #[cfg(unix)]
+    let refuse = |path| jsc::js_threads::allowing_collection(|| refuse(path));
     if let Some(PathOrFileDescriptor::Path(path)) = destination
-        && let Some(err) = node::fs::refuse_embedded_write(path.slice())
+        && let Some(err) = refuse(path.slice())
     {
         return Ok(JSPromise::rejected_promise(cx.global(), err.to_js(cx.global())).to_js());
     }
@@ -3406,6 +3414,7 @@ pub(crate) fn write_file_internal(
                 if buffer_view.byte_len < 256 * 1024 {
                     short_write =
                         write_bytes_to_file_fast(cx.global(), pathlike, buffer_view.byte_slice());
+                    data.ensure_still_alive();
                 }
             }
             match short_write {
@@ -3876,8 +3885,11 @@ fn write_bytes_to_file_fast(
 
 #[cfg(not(windows))]
 fn write_short(fd: Fd, bytes: &[u8], can_block: bool) -> bun_sys::Result<usize> {
-    if can_block && jsc::js_threads::shares_vm() {
-        let write = || bun_sys::write(fd, bytes);
+    let write = || bun_sys::write(fd, bytes);
+    if !can_block {
+        return jsc::js_threads::allowing_collection(write);
+    }
+    if jsc::js_threads::shares_vm() {
         #[cfg(target_os = "linux")]
         if node::node_fs_binding::is_short_and_local(fd, Some(bytes.len() as u64)) {
             return jsc::js_threads::blocking(write);
@@ -3889,8 +3901,8 @@ fn write_short(fd: Fd, bytes: &[u8], can_block: bool) -> bun_sys::Result<usize> 
         // SAFETY: it only makes a system call. `bytes` is a copy.
         return unsafe { jsc::js_threads::blocking_elsewhere_with_hint(has_room, write) };
     }
-    let _blocking = can_block.then(bun_core::js_threads::Blocking::enter);
-    bun_sys::write(fd, bytes)
+    let _blocking = bun_core::js_threads::Blocking::enter();
+    write()
 }
 
 #[cfg(not(windows))]
@@ -3910,13 +3922,12 @@ fn write_bytes_to_file_fast(
         PathOrFileDescriptor::Fd(fd) => JobFd::Borrowed(*fd),
         PathOrFileDescriptor::Path(path) => {
             let mut file_path = bun_paths::Path::new();
-            match bun_sys::File::open(
-                path.slice_z(&mut file_path),
-                // we deliberately don't use O_TRUNC here
-                // it's a perf optimization
-                bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
-                WRITE_PERMISSIONS,
-            ) {
+            let path_z = path.slice_z(&mut file_path);
+            // we deliberately don't use O_TRUNC here
+            // it's a perf optimization
+            let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK;
+            let open = || bun_sys::File::open(path_z, flags, WRITE_PERMISSIONS);
+            match jsc::js_threads::allowing_collection(open) {
                 Ok(file) => {
                     node::fs::note_opened_for_write(path.slice(), true);
                     JobFd::opened(file)
@@ -3924,6 +3935,12 @@ fn write_bytes_to_file_fast(
                 Err(err) if err.get_errno() == bun_sys::E::ENOENT => return ShortWrite::NotStarted,
                 Err(err) => return rejected(err),
             }
+        }
+    };
+
+    let close = |file: JobFd| {
+        if !pathlike.is_fd() {
+            jsc::js_threads::allowing_collection(|| drop(file));
         }
     };
 
@@ -3941,14 +3958,18 @@ fn write_bytes_to_file_fast(
                 is_full = true;
                 break;
             }
-            Err(err) => return rejected(err),
+            Err(err) => {
+                close(file);
+                return rejected(err);
+            }
         }
     }
 
     // we only truncate if it's a path
     // if it's a file descriptor, we assume they want manual control over that behavior
     if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
-        let _ = bun_sys::ftruncate(file.get(), i64::try_from(written).expect("int cast"));
+        let length = i64::try_from(written).expect("int cast");
+        let _ = jsc::js_threads::allowing_collection(|| bun_sys::ftruncate(file.get(), length));
     }
 
     if is_full {
@@ -3958,6 +3979,7 @@ fn write_bytes_to_file_fast(
             rest: bytes[written..].to_vec(),
         });
     }
+    close(file);
     ShortWrite::Settled(JSPromise::resolved_promise_value(
         global_this,
         JSValue::js_number(written as f64),

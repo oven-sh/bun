@@ -68,6 +68,19 @@ extern "C" void Bun__JSThreads__runBlocking(void* function, void (*call)(void*))
     BlockingScope::runCall([&] { call(function); });
 }
 
+#if !OS(WINDOWS)
+extern "C" void Bun__JSThreads__runAllowingCollection(void* function, void (*call)(void*))
+{
+    BlockingScope::run(WhileBlocked::Collect, [&] { call(function); });
+}
+
+extern "C" void Bun__JSThreads__runWithoutLocks(void* function, void (*call)(void*))
+{
+    SuspendLocksScope suspendLocks;
+    call(function);
+}
+#endif
+
 extern "C" NEVER_INLINE ThreadLocks::Word* Bun__JSThreads__lockCell(EncodedJSValue encodedValue, bool shared)
 {
     JSValue value = JSValue::decode(encodedValue);

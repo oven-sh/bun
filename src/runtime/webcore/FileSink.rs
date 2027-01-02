@@ -686,6 +686,11 @@ impl FileSink {
                 is_pollable,
             )
         };
+        #[cfg(unix)]
+        let open = || match options.input_path {
+            PathOrFileDescriptor::Path(_) => bun_jsc::js_threads::allowing_collection(open),
+            PathOrFileDescriptor::Fd(_) => open(),
+        };
         if let PathOrFileDescriptor::Path(path) = &options.input_path
             && let Some(error) =
                 crate::node::fs::refuse_open_for_write(path.slice(), options.flags())

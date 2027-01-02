@@ -1977,10 +1977,11 @@ pub(crate) fn open_stream(
 ) -> bun_sys::Result<Fd> {
     let open = || shell_openat(dir, path, flags, perm);
     #[cfg(unix)]
-    if bun_core::js_threads::enabled()
-        && bun_sys::fstatat(dir, path).is_ok_and(|it| bun_sys::S::ISFIFO(it.st_mode as _))
-    {
-        return bun_core::js_threads::run_write(open);
+    if bun_core::js_threads::enabled() {
+        let is_fifo =
+            || bun_sys::fstatat(dir, path).is_ok_and(|it| bun_sys::S::ISFIFO(it.st_mode as _));
+        return bun_jsc::js_threads::allowing_collection(|| (!is_fifo()).then(open))
+            .unwrap_or_else(|| bun_core::js_threads::run_write(open));
     }
     open()
 }

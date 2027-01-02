@@ -350,16 +350,17 @@ impl<'a> Cmd<'a> {
     /// Resolves argv[0] to a builtin or falls through to subprocess spawn
     /// (still gated).
     fn transition_to_exec(interp: &mut Interpreter, this: NodeId) -> Yield {
-        // Empty/null argv[0] → exit
-        // with the exit code from a sole command-substitution (stashed by
-        // `child_done` from `Expansion::out_exit_code`), else 0.
+        // No argv at all (e.g. a sole `$(exit 1)` or an unset variable that
+        // vanishes) → exit with the sole command-substitution's stashed exit
+        // code, else 0. An empty argv[0] is a real word and falls through to
+        // command-not-found.
         let me = interp.as_cmd(this);
-        let first_arg = me.args.first().map_or(&b""[..], |a| trim_suffix(a, b"\0"));
-        if first_arg.is_empty() {
+        if me.args.is_empty() {
             let exit = me.exit_code.unwrap_or(0);
             let parent = me.base.parent;
             return interp.child_done(parent, this, exit);
         }
+        let first_arg = trim_suffix(&me.args[0], b"\0");
 
         if let Some(kind) = BuiltinKind::from_argv0(first_arg) {
             log!("Cmd {} exec builtin={:?}", this, kind);

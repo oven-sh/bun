@@ -941,6 +941,19 @@ describe("bunshell", () => {
     TestBuilder.command`$(exit 0) && echo hi`.stdout("hi\n").runAsTest("empty command subst");
     TestBuilder.command`$(exit 1) && echo hi`.exitCode(1).runAsTest("empty command subst 2");
     TestBuilder.command`FOO="" $FOO`.runAsTest("empty var");
+    TestBuilder.command`"" test && echo DEPLOY`
+      .exitCode(1)
+      .stderr("bun: command not found: \n")
+      .runAsTest("empty string literal as command name");
+    const empty = "";
+    TestBuilder.command`${empty} test && echo DEPLOY`
+      .exitCode(1)
+      .stderr("bun: command not found: \n")
+      .runAsTest("empty interpolated string as command name");
+    TestBuilder.command`${empty} && echo DEPLOY`
+      .exitCode(1)
+      .stderr("bun: command not found: \n")
+      .runAsTest("empty command name short-circuits with &&");
   });
 
   describe("tilde_expansion", () => {
